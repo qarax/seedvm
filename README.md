@@ -34,8 +34,9 @@ loopback).
 
 ## Requirements
 
-- A Linux host with `/dev/kvm` and an Intel CPU from Skylake to Coffee Lake.
-  Only an i7-8750H has been tested.
+- A Linux host with `/dev/kvm` and an Intel CPU of the Skylake family (Skylake,
+  Kaby Lake, Coffee Lake, Comet Lake). Only an i7-8750H has been tested. Newer
+  Intel CPUs and AMD are not supported yet.
 - Permission to count guest kernel events:
 
       sudo sysctl -w kernel.perf_event_paranoid=1
@@ -227,6 +228,7 @@ The soak takes hours.
 
 ## Licence
 
-The Rust code is licensed under either of the [MIT licence](LICENSE-MIT) or
-the [Apache License 2.0](LICENSE-APACHE), at your option. The kernel patches
-in `kernel/patches/` are derived from Linux and licensed under GPL-2.0.
+seedvm is licensed under either of the [MIT licence](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), at your option. The exception is
+`kernel/patches/`: the patches are derived from Linux and licensed under
+GPL-2.0.
