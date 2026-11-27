@@ -1,7 +1,9 @@
 //! The execution trace: one record per guest-caused exit or stop, folded
-//! into a chained BLAKE3 hash (each step hashes the previous hash and the
-//! record, so the whole state is 32 bytes and a snapshot can carry it) and
-//! optionally written to a log for `seedvm diff`.
+//! into a chained BLAKE3 hash and optionally written to a log for `seedvm
+//! diff`. Records are folded in batches of `BATCH`: each step hashes the
+//! previous hash and the batch's records, so a record costs a copy rather
+//! than a hash of its own, and the state a snapshot carries is the 32-byte
+//! hash and the records of the batch not yet complete.
 //!
 //! The hash covers everything in a record except the retired-instruction
 //! count, which is recorded only so its stability can be compared with the
@@ -17,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use kvm_bindings::kvm_regs;
 
 use crate::codec::{Dec, Enc};
+use crate::machine;
 
 /// Why the VMM stopped the guest at a branch count (a Stop record's addr).
 pub const STOP_TIMER: u64 = 1;
@@ -162,23 +165,76 @@ impl Record {
     }
 }
 
+/// Records per step of the chained hash.
+const BATCH: usize = 64;
+
+/// One chained hash: its state and the records of the current batch.
+#[derive(Clone)]
+struct Chain {
+    state: [u8; 32],
+    batch: Vec<u8>,
+}
+
+impl Chain {
+    fn new() -> Self {
+        Chain { state: [0; 32], batch: Vec::with_capacity(BATCH * HASHED) }
+    }
+
+    fn add(&mut self, record: &[u8]) {
+        self.batch.extend_from_slice(record);
+        if self.batch.len() == BATCH * HASHED {
+            self.fold();
+        }
+    }
+
+    fn fold(&mut self) {
+        let mut h = blake3::Hasher::new();
+        h.update(&self.state);
+        h.update(&self.batch);
+        self.state = *h.finalize().as_bytes();
+        self.batch.clear();
+    }
+
+    /// The hash of every record added: the last, incomplete batch folded in.
+    fn finish(mut self) -> [u8; 32] {
+        if !self.batch.is_empty() {
+            self.fold();
+        }
+        self.state
+    }
+
+    fn encode(&self, e: &mut Enc) {
+        e.bytes(&self.state);
+        e.bytes(&self.batch);
+    }
+
+    fn decode(d: &mut Dec) -> Result<Self> {
+        let state =
+            d.bytes()?.try_into().map_err(|_| anyhow::anyhow!("a trace hash in the snapshot is not 32 bytes"))?;
+        let batch = d.bytes()?;
+        if !batch.len().is_multiple_of(HASHED) || batch.len() >= BATCH * HASHED {
+            bail!("the snapshot's trace batch is {} bytes", batch.len());
+        }
+        let mut chain = Chain::new();
+        chain.state = state;
+        chain.batch.extend_from_slice(batch);
+        Ok(chain)
+    }
+}
+
+/// The bytes of a record that are hashed.
+const HASHED: usize = (WORDS - 1) * 8;
+
 pub struct Trace {
-    all: [u8; 32],
-    visible: [u8; 32],
+    all: Chain,
+    visible: Chain,
     exits: u64,
     log: Option<BufWriter<File>>,
 }
 
-fn chain(state: &mut [u8; 32], words: &[u8]) {
-    let mut h = blake3::Hasher::new();
-    h.update(state);
-    h.update(words);
-    *state = *h.finalize().as_bytes();
-}
-
 impl Trace {
     pub fn new() -> Self {
-        Trace { all: [0; 32], visible: [0; 32], exits: 0, log: None }
+        Trace { all: Chain::new(), visible: Chain::new(), exits: 0, log: None }
     }
 
     /// Writes every record from now on to `path`.
@@ -193,9 +249,15 @@ impl Trace {
         self.exits
     }
 
+    /// Whether records go to a log (which is the only place their instruction
+    /// counts go).
+    pub fn logging(&self) -> bool {
+        self.log.is_some()
+    }
+
     pub fn record(&mut self, record: &Record) -> Result<()> {
         let bytes = record.to_bytes();
-        chain(&mut self.all, &bytes[..(WORDS - 1) * 8]);
+        self.all.add(&bytes[..HASHED]);
         if record.kind != ExitKind::Stop || record.addr & VISIBLE != 0 {
             let mut visible = record.clone();
             if visible.kind == ExitKind::Stop {
@@ -203,7 +265,7 @@ impl Trace {
             }
             // The sequence number counts the invisible records too.
             visible.seq = 0;
-            chain(&mut self.visible, &visible.to_bytes()[..(WORDS - 1) * 8]);
+            self.visible.add(&visible.to_bytes()[..HASHED]);
         }
         self.exits += 1;
         if let Some(log) = &mut self.log {
@@ -217,20 +279,17 @@ impl Trace {
         if let Some(mut log) = self.log {
             log.flush().context("writing the trace log")?;
         }
-        Ok((self.all, self.visible))
+        Ok((self.all.finish(), self.visible.finish()))
     }
 
     pub fn encode(&self, e: &mut Enc) {
-        e.bytes(&self.all);
-        e.bytes(&self.visible);
+        self.all.encode(e);
+        self.visible.encode(e);
         e.u64(self.exits);
     }
 
     pub fn decode(d: &mut Dec) -> Result<Self> {
-        let hash = |d: &mut Dec| -> Result<[u8; 32]> {
-            d.bytes()?.try_into().map_err(|_| anyhow::anyhow!("a trace hash in the snapshot is not 32 bytes"))
-        };
-        Ok(Trace { all: hash(d)?, visible: hash(d)?, exits: d.u64()?, log: None })
+        Ok(Trace { all: Chain::decode(d)?, visible: Chain::decode(d)?, exits: d.u64()?, log: None })
     }
 }
 
@@ -309,9 +368,6 @@ pub fn diff(a: &Path, b: &Path) -> Result<bool> {
     }
 }
 
-/// `seedvm console`: each line the guest wrote to its console, with the
-/// branch count and exit number at which its first byte was written (for
-/// choosing where to stop a run).
 /// Prints every exit of a log as "branches<TAB>seq<TAB>kind<TAB>addr".
 pub fn exits(log: &Path) -> Result<()> {
     let mut reader = LogReader::open(log)?;
@@ -321,22 +377,90 @@ pub fn exits(log: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn console(log: &Path) -> Result<()> {
+/// `seedvm console`: each line the guest wrote to its console, with the
+/// branch count and exit number of the console write its first byte came in
+/// (for choosing where to stop a run). `output` is what the run printed,
+/// its standard output: the log says how many of those bytes each console
+/// write carried.
+pub fn console(log: &Path, output: &Path) -> Result<()> {
+    let text = std::fs::read(output).with_context(|| format!("reading {}", output.display()))?;
     let mut reader = LogReader::open(log)?;
-    let mut line = Vec::new();
-    let mut start = None;
+    let (mut at, mut line, mut start) = (0, Vec::new(), None);
     while let Some(r) = reader.next()? {
-        if r.kind == ExitKind::IoOut && r.addr == 0x3f8 {
-            start.get_or_insert((r.branches, r.seq));
-            let byte = r.data as u8;
-            if byte == b'\n' {
-                let (branches, seq) = start.take().unwrap();
-                println!("{branches}\t{seq}\t{}", String::from_utf8_lossy(&line).trim_end_matches('\r'));
-                line.clear();
-            } else {
-                line.push(byte);
+        if r.kind == ExitKind::IoOut && r.addr == u64::from(machine::SEEDVM_CONSOLE) {
+            let len = (r.data & 0xfff) as usize;
+            let Some(bytes) = text.get(at..at + len) else {
+                bail!("{} ends before the console writes {} logs", output.display(), log.display());
+            };
+            at += len;
+            for &byte in bytes {
+                start.get_or_insert((r.branches, r.seq));
+                if byte == b'\n' {
+                    let (branches, seq) = start.take().unwrap();
+                    println!("{branches}\t{seq}\t{}", String::from_utf8_lossy(&line));
+                    line.clear();
+                } else {
+                    line.push(byte);
+                }
             }
         }
     }
+    if at != text.len() {
+        bail!("{} holds {} bytes, the console writes {} logs {at}", output.display(), text.len(), log.display());
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(seq: u64) -> Record {
+        Record {
+            seq,
+            kind: if seq.is_multiple_of(7) { ExitKind::Stop } else { ExitKind::IoIn },
+            addr: if seq.is_multiple_of(14) { STOP_PROBE } else { STOP_TIMER },
+            size: 4,
+            data: seq * 3,
+            injected: 0,
+            regs: [seq; 18],
+            branches: seq * 1000,
+            vtime: seq * 2000,
+            instructions: seq * 5000,
+        }
+    }
+
+    #[test]
+    fn a_trace_carried_through_a_snapshot_ends_with_the_same_hashes() {
+        let mut straight = Trace::new();
+        for seq in 0..300 {
+            straight.record(&record(seq)).unwrap();
+        }
+        let mut first = Trace::new();
+        for seq in 0..130 {
+            first.record(&record(seq)).unwrap();
+        }
+        let mut e = Enc::default();
+        first.encode(&mut e);
+        let mut resumed = Trace::decode(&mut Dec::new(&e.0)).unwrap();
+        for seq in 130..300 {
+            resumed.record(&record(seq)).unwrap();
+        }
+        assert_eq!(resumed.exits(), 300);
+        assert_eq!(resumed.finish().unwrap(), straight.finish().unwrap());
+    }
+
+    #[test]
+    fn every_record_counts() {
+        let hashes = |skip: u64| {
+            let mut t = Trace::new();
+            (0..100).filter(|s| *s != skip).for_each(|seq| t.record(&record(seq)).unwrap());
+            t.finish().unwrap()
+        };
+        assert_ne!(hashes(3).0, hashes(99).0);
+        assert_ne!(hashes(99).0, hashes(1000).0);
+        // A probe stop is left out of the second hash only.
+        assert_ne!(hashes(14).0, hashes(1000).0);
+        assert_eq!(hashes(14).1, hashes(1000).1);
+    }
 }

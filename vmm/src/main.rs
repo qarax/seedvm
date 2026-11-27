@@ -37,7 +37,7 @@ const USAGE: &str = "usage:
   seedvm index IMAGE
   seedvm diff LOG_A LOG_B
   seedvm memdiff DUMP_A DUMP_B
-  seedvm console LOG
+  seedvm console LOG OUTPUT
   seedvm exits LOG";
 
 fn parse_stalls(value: &str) -> Result<StallPlan> {
@@ -167,8 +167,8 @@ fn real_main() -> Result<ExitCode> {
             Ok(if same { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
         Some("console") => {
-            let (Some(log), None) = (args.next(), args.next()) else { bail!("{USAGE}") };
-            trace::console(log.as_ref())?;
+            let (Some(log), Some(output), None) = (args.next(), args.next(), args.next()) else { bail!("{USAGE}") };
+            trace::console(log.as_ref(), output.as_ref())?;
             Ok(ExitCode::SUCCESS)
         }
         Some("exits") => {

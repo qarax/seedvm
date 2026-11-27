@@ -3,14 +3,10 @@
 //! Every device is a state machine driven by guest port accesses and by
 //! virtual time; nothing here reads the host clock or any other host state.
 
-use std::cell::Cell;
-use std::convert::Infallible;
 use std::io::{Stdout, Write, stdout};
 
-use anyhow::{Result, bail};
-use vm_memory::GuestMemoryMmap;
-use vm_superio::serial::{NoEvents, SerialState};
-use vm_superio::{Serial, Trigger};
+use anyhow::{Context, Result, bail};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::block::{self, Disk, VirtioBlk};
 use crate::cmos::{self, Cmos};
@@ -19,43 +15,32 @@ use crate::pic::{self, Pic};
 use crate::timer::{self, EventTimer};
 use crate::walltime::ExitClass;
 
-const SERIAL_BASE: u16 = 0x3f8;
-const SERIAL_IRQ: u8 = 4;
 const TIMER_IRQ: u8 = 0;
-/// The seedvm paravirtual device (the guest side is kernel patch 0003); its
-/// timer ports are in timer.rs.
+/// The seedvm paravirtual device (the guest side is kernel patches 0003 and
+/// 0006); its timer ports are in timer.rs.
 const SEEDVM_CLOCK: u16 = 0xde0;
 const SEEDVM_POWER_OFF: u16 = 0xde4;
+/// 32-bit write: console output. The high 20 bits are the guest-physical
+/// address of a page-aligned buffer, the low 12 the number of bytes in it.
+pub const SEEDVM_CONSOLE: u16 = 0xdf0;
 
-/// The serial port's interrupt output, latched until the machine forwards it
-/// to the PIC as an edge on IRQ4.
-#[derive(Default)]
-struct IrqEdge(Cell<bool>);
-
-impl Trigger for IrqEdge {
-    type E = Infallible;
-
-    fn trigger(&self) -> Result<(), Infallible> {
-        self.0.set(true);
-        Ok(())
-    }
-}
-
-/// The serial console: stdout, counting what the guest has written.
-pub struct Console {
+/// The console: stdout, counting what the guest has written.
+struct Console {
     out: Stdout,
     written: u64,
 }
 
-impl Write for Console {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.out.write(buf)?;
-        self.written += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.out.flush()
+impl Console {
+    /// Writes out the buffer a console port write describes.
+    fn write(&mut self, value: u32, memory: &GuestMemoryMmap) -> Result<()> {
+        let (addr, len) = (u64::from(value & !0xfff), (value & 0xfff) as usize);
+        let mut buf = [0u8; 4096];
+        memory
+            .read_slice(&mut buf[..len], GuestAddress(addr))
+            .with_context(|| format!("reading the {len}-byte console buffer at {addr:#x}"))?;
+        self.out.write_all(&buf[..len]).context("writing the console output")?;
+        self.written += len as u64;
+        Ok(())
     }
 }
 
@@ -70,7 +55,7 @@ pub struct Machine {
     pub pic: Pic,
     timer: EventTimer,
     cmos: Cmos,
-    serial: Serial<IrqEdge, NoEvents, Console>,
+    console: Console,
     /// The disk, when the run has one.
     pub block: Option<VirtioBlk>,
 }
@@ -88,7 +73,7 @@ pub fn port_class(port: u16) -> ExitClass {
     match port {
         pic::MASTER_CMD | pic::MASTER_DATA | pic::SLAVE_CMD | pic::SLAVE_DATA => ExitClass::Pic,
         cmos::INDEX | cmos::DATA => ExitClass::Cmos,
-        SERIAL_BASE..=0x3ff => ExitClass::Serial,
+        SEEDVM_CONSOLE => ExitClass::Console,
         SEEDVM_CLOCK => ExitClass::Clock,
         timer::ARM | timer::STOP => ExitClass::Timer,
         SEEDVM_POWER_OFF => ExitClass::PowerOff,
@@ -103,38 +88,21 @@ impl Machine {
             pic: Pic::new(),
             timer: EventTimer::new(timer_slack),
             cmos: Cmos::default(),
-            serial: Serial::new(IrqEdge::default(), Console { out: stdout(), written: 0 }),
+            console: Console { out: stdout(), written: 0 },
             block,
         }
     }
 
     /// Bytes the guest has written to its console so far.
     pub fn console_bytes(&self) -> u64 {
-        self.serial.writer().written
+        self.console.written
     }
 
-    /// Every device's state but the disk overlay, which travels apart. (The
-    /// serial port's interrupt latch is always clear between accesses, so it
-    /// is not part of it.)
+    /// Every device's state but the disk overlay, which travels apart.
     pub fn encode(&self, e: &mut Enc) {
         self.pic.encode(e);
         self.timer.encode(e);
         self.cmos.encode(e);
-        let s = self.serial.state();
-        for v in [
-            s.baud_divisor_low,
-            s.baud_divisor_high,
-            s.interrupt_enable,
-            s.interrupt_identification,
-            s.line_control,
-            s.line_status,
-            s.modem_control,
-            s.modem_status,
-            s.scratch,
-        ] {
-            e.u8(v);
-        }
-        e.bytes(&s.in_buffer);
         e.u64(self.console_bytes());
         e.bool(self.block.is_some());
         if let Some(b) = &self.block {
@@ -146,28 +114,14 @@ impl Machine {
     /// that it is the snapshot's.
     pub fn decode(d: &mut Dec, disk: Option<Disk>) -> Result<Self> {
         let (pic, timer, cmos) = (Pic::decode(d)?, EventTimer::decode(d)?, Cmos::decode(d)?);
-        let state = SerialState {
-            baud_divisor_low: d.u8()?,
-            baud_divisor_high: d.u8()?,
-            interrupt_enable: d.u8()?,
-            interrupt_identification: d.u8()?,
-            line_control: d.u8()?,
-            line_status: d.u8()?,
-            modem_control: d.u8()?,
-            modem_status: d.u8()?,
-            scratch: d.u8()?,
-            in_buffer: d.bytes()?.to_vec(),
-        };
         let console = Console { out: stdout(), written: d.u64()? };
-        let serial = Serial::from_state(&state, IrqEdge::default(), NoEvents, console)
-            .map_err(|e| anyhow::anyhow!("restoring the serial port: {e:?}"))?;
         let block = match (d.bool()?, disk) {
             (true, Some(disk)) => Some(VirtioBlk::decode(d, disk)?),
             (false, None) => None,
             (true, None) => bail!("the snapshot has a disk: resume it with --disk"),
             (false, Some(_)) => bail!("the snapshot has no disk: resume it without --disk"),
         };
-        Ok(Machine { pic, timer, cmos, serial, block })
+        Ok(Machine { pic, timer, cmos, console, block })
     }
 
     /// Fires the timer if virtual time `now` has reached its deadline;
@@ -193,12 +147,6 @@ impl Machine {
 
     pub fn timer_slack(&self) -> u64 {
         self.timer.slack()
-    }
-
-    fn forward_serial_irq(&mut self) {
-        if self.serial.interrupt_evt().0.replace(false) {
-            self.pic.pulse(SERIAL_IRQ);
-        }
     }
 
     fn block_at(&mut self, addr: u64) -> Option<&mut VirtioBlk> {
@@ -234,11 +182,6 @@ impl Machine {
                 byte(port, data)?;
                 data[0] = self.cmos.read(port, now)?;
             }
-            SERIAL_BASE..=0x3ff => {
-                byte(port, data)?;
-                data[0] = self.serial.read((port - SERIAL_BASE) as u8);
-                self.forward_serial_irq();
-            }
             SEEDVM_CLOCK => match data.len() {
                 // The low 32 bits; the guest clocksource has a 32-bit mask.
                 4 => data.copy_from_slice(&(now as u32).to_le_bytes()),
@@ -249,7 +192,7 @@ impl Machine {
         Ok(())
     }
 
-    pub fn io_out(&mut self, port: u16, data: &[u8], now: u64) -> Result<Effect> {
+    pub fn io_out(&mut self, port: u16, data: &[u8], now: u64, memory: &GuestMemoryMmap) -> Result<Effect> {
         match port {
             pic::MASTER_CMD | pic::MASTER_DATA | pic::SLAVE_CMD | pic::SLAVE_DATA => {
                 self.pic.write(port, byte(port, data)?)?
@@ -263,13 +206,10 @@ impl Machine {
                 self.timer.stop();
             }
             cmos::INDEX | cmos::DATA => self.cmos.write(port, byte(port, data)?)?,
-            SERIAL_BASE..=0x3ff => {
-                let value = byte(port, data)?;
-                self.serial
-                    .write((port - SERIAL_BASE) as u8, value)
-                    .map_err(|e| anyhow::anyhow!("serial port write: {e:?}"))?;
-                self.forward_serial_irq();
-            }
+            SEEDVM_CONSOLE => match data {
+                [a, b, c, d] => self.console.write(u32::from_le_bytes([*a, *b, *c, *d]), memory)?,
+                _ => bail!("{}-byte write to the seedvm console port", data.len()),
+            },
             SEEDVM_POWER_OFF => {
                 byte(port, data)?;
                 return Ok(Effect::PowerOff);

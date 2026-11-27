@@ -50,7 +50,7 @@ say "kernel $(sha256sum <"$kernel" | cut -c1-16), initramfs $(sha256sum <"$initr
 
 # 1.
 boot plain 1 "${base[@]}" --log "$out/plain.log"
-"$vmm" console "$out/plain.log" >"$out/plain.console"
+"$vmm" console "$out/plain.log" "$out/plain.serial" >"$out/plain.console"
 rm -f "$out/plain.log"
 line() { # TEXT: branch count at which the console line containing TEXT began
 	awk -F'\t' -v t="$1" 'index($3, t) { print $1; exit }' "$out/plain.console"

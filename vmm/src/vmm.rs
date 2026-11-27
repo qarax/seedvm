@@ -50,7 +50,8 @@ ioctl_iow_nr!(KVM_INTERRUPT, KVMIO, 0x86, kvm_interrupt);
 /// A disk is announced as a virtio-mmio device at its registers and IRQ.
 fn cmdline(append: &str, disk: bool) -> String {
     let lpj = 10_000_000 / NS_PER_BRANCH;
-    let mut line = format!("console=ttyS0 lpj={lpj} panic=-1 reboot=t random.trust_bootloader=on random.trust_cpu=off");
+    let mut line =
+        format!("console=seedvm0 lpj={lpj} panic=-1 reboot=t random.trust_bootloader=on random.trust_cpu=off");
     if disk {
         line += &format!(" virtio_mmio.device={}K@{:#x}:{}", block::MMIO_SIZE >> 10, block::MMIO_BASE, block::IRQ);
     }
@@ -213,7 +214,7 @@ fn handle_exit(
             (access, Effect::None)
         }
         VcpuExit::IoOut(port, data) => {
-            let effect = machine.io_out(port, data, now)?;
+            let effect = machine.io_out(port, data, now, memory)?;
             let access =
                 Access { kind: ExitKind::IoOut, addr: port.into(), size: data.len() as u64, data: le_value(data) };
             (access, effect)
@@ -527,8 +528,9 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     pin_to_cpu(args.cpu)?;
     let Vm { vcpu, memory, identity, msrs, .. } = vm;
     let mut vcpu = vcpu;
+    // The special registers are synced only while stepping, which is the
+    // only time they are needed (exact.rs decodes and scrubs through them).
     vcpu.set_sync_valid_reg(SyncReg::Register);
-    vcpu.set_sync_valid_reg(SyncReg::SystemRegister);
     exact::route_kicks(&vcpu)?;
     let mut regs = vcpu.get_regs().context("KVM_GET_REGS")?;
     let mut sregs = vcpu.get_sregs().context("KVM_GET_SREGS")?;
@@ -561,11 +563,14 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
             counters.disarm()?;
             if !stepper.active() {
                 stepper.start(&vcpu, &regs)?;
+                sregs = vcpu.get_sregs().context("KVM_GET_SREGS")?;
+                vcpu.set_sync_valid_reg(SyncReg::SystemRegister);
             }
             stepper.before_step(&vcpu, &memory, &regs, &sregs)?;
         } else {
             if stepper.active() {
                 stepper.stop(&vcpu)?;
+                vcpu.clear_sync_valid_reg(SyncReg::SystemRegister);
             }
             match target {
                 Some(t) => counters.arm(t - MARGIN, counts.branches)?,
@@ -594,7 +599,10 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
             }
         };
         let synced = vcpu.sync_regs();
-        (regs, sregs) = (synced.regs, synced.sregs);
+        regs = synced.regs;
+        if stepping {
+            sregs = synced.sregs;
+        }
         let seq = trace.exits();
 
         if let Some(t) = target {
@@ -653,11 +661,11 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                     } else {
                         String::new()
                     };
-                    format!(
-                        "at exit #{seq}, rip {:#x}, virtual time {now} ns{detail}\nstack: {}",
-                        regs.rip,
-                        stack_words(&memory, sregs.cr3, regs.rsp)
-                    )
+                    let stack = match vcpu.get_sregs() {
+                        Ok(s) => stack_words(&memory, s.cr3, regs.rsp),
+                        Err(e) => format!("unknown (KVM_GET_SREGS: {e})"),
+                    };
+                    format!("at exit #{seq}, rip {:#x}, virtual time {now} ns{detail}\nstack: {stack}", regs.rip)
                 })?;
                 if !stepping {
                     tail = Phase::Exit(access.class());
@@ -709,7 +717,9 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                     // and a snapshot stop records nothing; then the run does
                     // what it would have done here without the stop.
                     if reasons & STOP_PROBE != 0 {
-                        counts.instructions = counters.instructions()?;
+                        if trace.logging() {
+                            counts.instructions = counters.instructions()?;
+                        }
                         trace.record(&Record {
                             seq,
                             kind: ExitKind::Stop,
@@ -753,7 +763,11 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
 
             // An exit the VMM handled or an injection may have taken TF away.
             stepper.disturbed();
-            counts.instructions = counters.instructions()?;
+            // The instruction count drives nothing; it is read for the log
+            // (to compare with the branch count) and at the end.
+            if trace.logging() {
+                counts.instructions = counters.instructions()?;
+            }
             trace.record(&Record {
                 seq: trace.exits(),
                 kind,
@@ -801,6 +815,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     }
 
     wall.charge(tail);
+    world.counts.instructions = counters.instructions()?;
     let ending = Instant::now();
     let World { trace, counts, clock, machine, .. } = world;
     let timer_slack = machine.timer_slack();

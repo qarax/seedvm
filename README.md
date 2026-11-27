@@ -41,6 +41,9 @@ loopback).
 
       sudo sysctl -w kernel.perf_event_paranoid=1
 
+  and to read that count from user space with RDPMC, which Linux allows by
+  default (`/sys/bus/event_source/devices/cpu/rdpmc` must not be 0).
+
 - Rust via rustup (the toolchain and musl target are pinned in
   `rust-toolchain.toml`).
 - For the guest kernel build: gcc, make, flex, bison, bc, libelf headers,
@@ -99,7 +102,9 @@ and Python; about 50 MB of downloads, cached under `out/rootfs/`):
     rootfs/build.sh                    # root filesystem -> out/rootfs.ext4 and its index
 
 Every download is pinned by sha256 in `rootfs/lock` and comes from Alpine's
-official mirror, and two builds give byte-identical images.
+official mirror, and two builds give byte-identical images. To change the
+package set, edit `rootfs/packages` and regenerate the lock with
+`python3 rootfs/resolve.py`.
 
 A disk image needs an index next to it, `IMAGE.index`: a hash of each 64 KiB
 of the image, written by `seedvm index IMAGE` (`rootfs/build.sh` runs it, so
@@ -107,9 +112,7 @@ build the VMM first). A run reads only the index at start and checks each
 part of the image the first time the guest reads it, so a big image costs
 nothing up front; if the image changed after it was indexed, the run stops
 with an error at the first changed part it reads. Snapshots know an image by
-the hash of its index. To change the
-package set, edit `rootfs/packages` and regenerate the lock with
-`python3 rootfs/resolve.py`.
+the hash of its index.
 
 Run a workload from it. The init mounts the image, runs
 `/seedvm/workloads/NAME.sh` (from `rootfs/files/`) and powers off:
@@ -167,14 +170,16 @@ taken with; anything else is refused with a message saying what differs. It
 carries the run's timer slack, so a resume cannot change it. A resume checks
 the memory file against its hash before the guest runs, reading only the pages
 the file stores, on several cores, and then maps it, so guest RAM is read in
-only as the guest touches it.
+only as the guest touches it. With the snapshot's files in the host's page
+cache, a snapshot of 1 GiB of RAM and a disk starts in under 100 ms; read from
+disk, it takes as long as reading the pages it stores.
 
 ## When two runs differ
 
 Record both runs with `--log`, then:
 
     target/release/seedvm diff A.log B.log        # the first exit where they differ
-    target/release/seedvm console A.log           # console lines with their branch counts
+    target/release/seedvm console A.log A.out     # console lines with their branch counts (A.out: what the run printed)
     target/release/seedvm exits A.log             # every exit
     target/release/seedvm memdiff A.mem B.mem     # pages that differ (from --memory-dump)
 
@@ -200,8 +205,8 @@ Record both runs with `--log`, then:
   reads the CPU's timestamp counter; when a program reads it (the Go runtime
   does), the kernel answers with virtual time. The CPU's random-number
   instructions are hidden. Entropy comes from the seed.
-- **No in-kernel device emulation.** The interrupt controller, timer, serial
-  port, clock and disk live in the VMM, which keeps all state in one place for
+- **No in-kernel device emulation.** The interrupt controller, timer, console,
+  clock and disk live in the VMM, which keeps all state in one place for
   snapshots. A disk request completes inside the exit that submits it.
 - **Unknown means stop.** An I/O port, MSR or exit the VMM has not been taught
   about ends the run with an error naming it.
@@ -209,7 +214,7 @@ Record both runs with `--log`, then:
 ## Guest kernel
 
 Linux 6.16.9 with a minimal single-CPU configuration (`kernel/seedvm.config`,
-which also says why each option is there) and five patches:
+which also says why each option is there) and seven patches:
 
 | Patch | What it does |
 |---|---|
@@ -218,6 +223,8 @@ which also says why each option is there) and five patches:
 | 0003 | Adds a clock, a timer and power-off that talk to the VMM. |
 | 0004 | Any debug exception panics, so a single-stepping bug cannot pass silently. |
 | 0005 | User-space timestamp-counter reads return virtual time. |
+| 0006 | A console that hands the VMM a whole buffer per exit, instead of a serial port's two exits per byte. |
+| 0007 | The interrupt controller acknowledges interrupts by itself (auto-EOI), so an interrupt costs no exits for it. |
 
 The build fails if the kernel image still contains a timestamp-counter read, or
 if an exception entry path could escape the VMM's single-stepping.
@@ -241,9 +248,15 @@ The soak takes hours.
 - No network device: programs in the guest talk over loopback only.
 - Debugging inside the guest (ptrace single-step, hardware watchpoints) is not
   supported and stops the VMM with an error. So does 32-bit guest code.
-- Each exact stop costs 6 to 9 ms of host time. A guest that computes for long
+- Each exact stop costs 5 to 8 ms of host time. A guest that computes for long
   stretches without exits (CPU-bound code) turns most timer deadlines into
   stops, which makes it markedly slower than one that makes exits often.
+- Every exit and single-step is a return from the guest to the VMM, and much
+  of its cost is the host kernel's. On the tested host (Linux 7.3, i7-8750H),
+  a return costs about 6 µs, of which the speculative-execution mitigations
+  take about 1.8 µs: an IBPB before every return to user space (VMSCAPE), the
+  L1 data cache flush on entering the guest (L1TF), and page-table isolation.
+  A host without them runs stops and exits about 30% faster.
 - Snapshots are tied to the kernel image, the disk image and the host CPU model.
 - Virtual time comes from one hardware counter. On the tested CPU, two
   counters on the same event were seen to disagree by a branch at certain

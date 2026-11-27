@@ -104,7 +104,7 @@ done
 # 2.
 opts=(--memory 1024 --disk "$rootfs")
 boot pg-ref 1 "${opts[@]}" --append seedvm.workload=postgres --log "$out/pg-ref.log"
-"$vmm" console "$out/pg-ref.log" >"$out/pg-ref.console"
+"$vmm" console "$out/pg-ref.log" "$out/pg-ref.serial" >"$out/pg-ref.console"
 rm -f "$out/pg-ref.log"
 line() { # TEXT: branch count at which the console line containing TEXT began
 	awk -F'\t' -v t="$1" 'index($3, t) { print $1; exit }' "$out/pg-ref.console"

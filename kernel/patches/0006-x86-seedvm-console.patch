@@ -1,0 +1,153 @@
+x86: add the seedvm console
+
+A console for printk and /dev/console that hands the VMM a whole buffer in
+one port write: the physical address of a page-aligned buffer and the number
+of bytes in it. On the 8250 every byte cost two exits (a line status read
+and the data write), and the boot log alone is some 7 KB; an OUTSB would not
+help, because KVM emulates it one byte per exit. The console's tty is
+output only and passes bytes as written (no CR before LF).
+
+--- a/arch/x86/kernel/seedvm.c	2026-11-27 22:49:39.437624805 +0200
++++ b/arch/x86/kernel/seedvm.c	2026-11-27 22:49:39.461624869 +0200
+@@ -9,20 +9,27 @@
+  * Port 0xde8, 32-bit write: raise IRQ0 once virtual time has advanced by
+  *   this many nanoseconds (replacing any earlier request).
+  * Port 0xdec, 8-bit write: cancel the request.
++ * Port 0xdf0, 32-bit write: console output. The high 20 bits are the
++ *   physical address of a page-aligned buffer, the low 12 the number of bytes
++ *   in it.
+  */
+ #include <linux/clockchips.h>
+ #include <linux/clocksource.h>
++#include <linux/console.h>
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/notifier.h>
+ #include <linux/reboot.h>
++#include <linux/tty.h>
++#include <linux/tty_driver.h>
+ #include <asm/time.h>
+ 
+ #define SEEDVM_PORT_CLOCK	0xde0
+ #define SEEDVM_PORT_POWER_OFF	0xde4
+ #define SEEDVM_PORT_TIMER_ARM	0xde8
+ #define SEEDVM_PORT_TIMER_STOP	0xdec
++#define SEEDVM_PORT_CONSOLE	0xdf0
+ 
+ static u64 seedvm_clock_read(struct clocksource *cs)
+ {
+@@ -84,3 +91,113 @@
+ 	return clocksource_register_hz(&seedvm_clocksource, NSEC_PER_SEC);
+ }
+ core_initcall(seedvm_init);
++
++/*
++ * The console, for printk and as /dev/console. A port exit is what output
++ * costs, so one 32-bit write hands the VMM a whole buffer (an OUTSB would be
++ * emulated one byte per exit). Interrupts are off while the buffer is used.
++ */
++static char seedvm_console_page[PAGE_SIZE] __page_aligned_bss;
++
++static void seedvm_console_out(const u8 *s, size_t n)
++{
++	unsigned long flags;
++
++	while (n) {
++		size_t chunk = min_t(size_t, n, PAGE_SIZE - 1);
++
++		local_irq_save(flags);
++		memcpy(seedvm_console_page, s, chunk);
++		outl((u32)__pa_symbol(seedvm_console_page) | chunk, SEEDVM_PORT_CONSOLE);
++		local_irq_restore(flags);
++		s += chunk;
++		n -= chunk;
++	}
++}
++
++static struct tty_driver *seedvm_tty_driver;
++static struct tty_port seedvm_tty_port;
++static const struct tty_port_operations seedvm_tty_port_ops;
++
++static int seedvm_tty_open(struct tty_struct *tty, struct file *filp)
++{
++	return tty_port_open(&seedvm_tty_port, tty, filp);
++}
++
++static void seedvm_tty_close(struct tty_struct *tty, struct file *filp)
++{
++	tty_port_close(&seedvm_tty_port, tty, filp);
++}
++
++static ssize_t seedvm_tty_write(struct tty_struct *tty, const u8 *buf, size_t count)
++{
++	seedvm_console_out(buf, count);
++	return count;
++}
++
++static unsigned int seedvm_tty_write_room(struct tty_struct *tty)
++{
++	return PAGE_SIZE;
++}
++
++static const struct tty_operations seedvm_tty_ops = {
++	.open		= seedvm_tty_open,
++	.close		= seedvm_tty_close,
++	.write		= seedvm_tty_write,
++	.write_room	= seedvm_tty_write_room,
++};
++
++static void seedvm_console_write(struct console *con, const char *s, unsigned int n)
++{
++	seedvm_console_out(s, n);
++}
++
++static struct tty_driver *seedvm_console_device(struct console *con, int *index)
++{
++	*index = 0;
++	return seedvm_tty_driver;
++}
++
++static struct console seedvm_console = {
++	.name	= "seedvm",
++	.write	= seedvm_console_write,
++	.device	= seedvm_console_device,
++	.flags	= CON_PRINTBUFFER,
++	.index	= -1,
++};
++
++static int __init seedvm_console_init(void)
++{
++	register_console(&seedvm_console);
++	return 0;
++}
++console_initcall(seedvm_console_init);
++
++/* /dev/seedvm0, what /dev/console opens: output only, bytes as written. */
++static int __init seedvm_tty_init(void)
++{
++	struct tty_driver *driver;
++	int err;
++
++	driver = tty_alloc_driver(1, TTY_DRIVER_REAL_RAW);
++	if (IS_ERR(driver))
++		return PTR_ERR(driver);
++	driver->driver_name = "seedvm";
++	driver->name = "seedvm";
++	driver->type = TTY_DRIVER_TYPE_SYSTEM;
++	driver->init_termios = tty_std_termios;
++	driver->init_termios.c_oflag &= ~ONLCR;
++	tty_set_operations(driver, &seedvm_tty_ops);
++	tty_port_init(&seedvm_tty_port);
++	seedvm_tty_port.ops = &seedvm_tty_port_ops;
++	tty_port_link_device(&seedvm_tty_port, driver, 0);
++	err = tty_register_driver(driver);
++	if (err) {
++		tty_driver_kref_put(driver);
++		tty_port_destroy(&seedvm_tty_port);
++		return err;
++	}
++	seedvm_tty_driver = driver;
++	return 0;
++}
++device_initcall(seedvm_tty_init);

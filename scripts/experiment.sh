@@ -178,7 +178,7 @@ say "  probe stops: $(values probes "$table_f" | tr '\n' ' ')"
 # G.
 boot g0 1 --append seedvm.scale=0 --log "$out/g0.log"
 "$vmm" exits "$out/g0.log" >"$out/g0.exits"
-console_at=$("$vmm" console "$out/g0.log" | awk -F'\t' 'NR == 1 { print $1 }')
+console_at=$("$vmm" console "$out/g0.log" "$out/g0.serial" | awk -F'\t' 'NR == 1 { print $1 }')
 rm -f "$out/g0.log"
 # Snapshot stops without --snapshots only stop.
 boot g1 1 --append seedvm.scale=0 --snapshot-at "$(seq 128 128 "$console_at" | paste -sd,)"

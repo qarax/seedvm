@@ -18,7 +18,8 @@ pub enum ExitClass {
     /// Arming or cancelling the seedvm timer.
     Timer,
     Pic,
-    Serial,
+    /// Writes to the seedvm console.
+    Console,
     Cmos,
     PowerOff,
     /// The disk's virtio-mmio registers.
@@ -33,7 +34,7 @@ const CLASSES: [(ExitClass, &str); 10] = [
     (ExitClass::Clock, "clock"),
     (ExitClass::Timer, "timer"),
     (ExitClass::Pic, "pic"),
-    (ExitClass::Serial, "serial"),
+    (ExitClass::Console, "console"),
     (ExitClass::Cmos, "cmos"),
     (ExitClass::PowerOff, "power_off"),
     (ExitClass::Virtio, "virtio"),

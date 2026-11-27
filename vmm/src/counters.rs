@@ -127,11 +127,95 @@ pub struct Counts {
 /// A period no run reaches: the alarm, disarmed.
 const NEVER: u64 = u64::MAX >> 2;
 
+/// The first page of a perf event's mmap (struct perf_event_mmap_page), as
+/// far as reading the counter with RDPMC needs it.
+#[repr(C)]
+struct PerfMmapPage {
+    version: u32,
+    compat_version: u32,
+    lock: u32,
+    index: u32,
+    offset: i64,
+    time_enabled: u64,
+    time_running: u64,
+    capabilities: u64,
+    pmc_width: u16,
+}
+
+const CAP_USER_RDPMC: u64 = 1 << 2;
+
+/// Reads an event's count from user space: the perf mmap page gives the
+/// hardware counter and the offset to add to it, under a sequence lock.
+struct UserCounter {
+    page: *const PerfMmapPage,
+}
+
+impl UserCounter {
+    fn map(file: &File, name: &str) -> Result<Self> {
+        // SAFETY: maps the event's first page read-only; perf allows that
+        // page alone for any event. The mapping lives as long as the process.
+        let page =
+            unsafe { libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+        if page == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("mapping the {name} counter"));
+        }
+        let counter = UserCounter { page: page.cast() };
+        // SAFETY: the page is mapped and perf has filled it in.
+        let capabilities = unsafe { std::ptr::read_volatile(&(*counter.page).capabilities) };
+        if capabilities & CAP_USER_RDPMC == 0 {
+            bail!(
+                "the {name} counter cannot be read from user space (RDPMC); \
+                 /sys/bus/event_source/devices/cpu/rdpmc must not be 0"
+            );
+        }
+        Ok(counter)
+    }
+
+    /// The count; an error if the event is not on the PMU, which for a
+    /// pinned event of this thread, read while the thread runs, means perf
+    /// took it off (its error state).
+    fn read(&self, name: &str) -> Result<u64> {
+        let p = self.page;
+        loop {
+            // SAFETY: the page stays mapped; perf updates it under `lock`,
+            // and the loop retries until a read sees no update.
+            let (seq, index, offset, width) = unsafe {
+                let seq = std::ptr::read_volatile(&(*p).lock);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                (
+                    seq,
+                    std::ptr::read_volatile(&(*p).index),
+                    std::ptr::read_volatile(&(*p).offset),
+                    std::ptr::read_volatile(&(*p).pmc_width),
+                )
+            };
+            if index == 0 {
+                bail!("the {name} counter was taken off the PMU");
+            }
+            let (lo, hi): (u32, u32);
+            // SAFETY: RDPMC of the counter perf says this event is on;
+            // cap_user_rdpmc says user space may.
+            unsafe {
+                std::arch::asm!("rdpmc", in("ecx") index - 1, out("eax") lo, out("edx") hi, options(nomem, nostack))
+            };
+            // The counter is pmc_width bits wide and counts up from a
+            // negative start (the alarm's period): sign-extend it.
+            let raw = (((u64::from(hi) << 32 | u64::from(lo)) << (64 - width)) as i64 >> (64 - width)) as u64;
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: as above.
+            if unsafe { std::ptr::read_volatile(&(*p).lock) } == seq {
+                return Ok((offset as u64).wrapping_add(raw));
+            }
+        }
+    }
+}
+
 /// The counters, offset by the counts a snapshot was taken at, so they
 /// continue where the snapshotted run left off, and the alarm.
 pub struct GuestCounters {
     base: Counts,
     branches: Counter,
+    branches_user: UserCounter,
     instructions: Counter,
     /// The branch count at which the armed alarm overflows.
     armed: Option<u64>,
@@ -153,16 +237,21 @@ impl GuestCounters {
                 return Err(std::io::Error::last_os_error()).context("routing the branch alarm's overflow to SIGIO");
             }
         }
+        let branches_user = UserCounter::map(&file, "retired conditional branches")?;
         Ok(GuestCounters {
             base,
+            branches_user,
             branches: Counter { file, name: "retired conditional branches" },
             instructions: Counter::open("retired instructions", PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS)?,
             armed: None,
         })
     }
 
+    /// Read with RDPMC, which needs no system call: this is read after every
+    /// return from KVM_RUN. It agreed with read() at every return over the
+    /// workloads, probe and perturbed runs when it was introduced.
     pub fn branches(&mut self) -> Result<u64> {
-        Ok(self.base.branches + self.branches.read()?)
+        Ok(self.base.branches + self.branches_user.read(self.branches.name)?)
     }
 
     pub fn instructions(&mut self) -> Result<u64> {
