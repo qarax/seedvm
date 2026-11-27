@@ -13,7 +13,7 @@ for m in 1 2 3; do
 	etcd --name "m$m" --data-dir "$data/m$m" \
 		--listen-client-urls "http://127.0.0.1:$((port + 2379))" --advertise-client-urls "http://127.0.0.1:$((port + 2379))" \
 		--listen-peer-urls "http://127.0.0.1:$((port + 2380))" --initial-advertise-peer-urls "http://127.0.0.1:$((port + 2380))" \
-		--initial-cluster "$cluster" --initial-cluster-state new --initial-cluster-token detvm \
+		--initial-cluster "$cluster" --initial-cluster-state new --initial-cluster-token seedvm \
 		--log-level error >"$data/m$m.log" 2>&1 &
 	pids="$pids $!"
 done

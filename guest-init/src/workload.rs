@@ -1,5 +1,5 @@
 //! Runs an unmodified program from the root filesystem: the kernel command
-//! line names it (detvm.workload=NAME), and /detvm/workloads/NAME.sh on the
+//! line names it (seedvm.workload=NAME), and /seedvm/workloads/NAME.sh on the
 //! root filesystem (/dev/vda, ext4) says how to run it.
 //!
 //! This init stays PID 1: it mounts the root filesystem and the API
@@ -56,7 +56,7 @@ fn exit_status(status: libc::c_int) -> String {
 }
 
 pub fn run(name: &str) {
-    println!("detvm-init: workload {name}");
+    println!("seedvm-init: workload {name}");
     mount(c"devtmpfs", c"/dev", c"devtmpfs", 0);
     mount(c"/dev/vda", c"/newroot", c"ext4", 0);
     mount(c"proc", c"/newroot/proc", c"proc", 0);
@@ -72,7 +72,7 @@ pub fn run(name: &str) {
     }
     loopback_up();
 
-    let script = CString::new(format!("/detvm/workloads/{name}.sh")).unwrap();
+    let script = CString::new(format!("/seedvm/workloads/{name}.sh")).unwrap();
     let argv = [c"sh".as_ptr(), script.as_ptr(), std::ptr::null()];
     let envp = [
         c"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".as_ptr(),
@@ -102,7 +102,7 @@ pub fn run(name: &str) {
             break status;
         }
     };
-    println!("detvm-init: workload {name} exited with {}", exit_status(status));
+    println!("seedvm-init: workload {name} exited with {}", exit_status(status));
     // SAFETY: plain syscalls; kill(-1) spares PID 1.
     unsafe {
         libc::kill(-1, libc::SIGKILL);

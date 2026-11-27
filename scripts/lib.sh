@@ -2,7 +2,7 @@
 # results directory) and $cpu.
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-vmm=$repo/target/release/detvm
+vmm=$repo/target/release/seedvm
 kernel=$repo/out/vmlinux
 initramfs=$repo/out/initramfs.cpio
 
@@ -17,7 +17,7 @@ report=$out/report.txt
 failed=0
 say() { echo "$@" | tee -a "$report"; }
 
-run_vmm() { # NAME SEED [detvm run options...]
+run_vmm() { # NAME SEED [seedvm run options...]
 	local name=$1 seed=$2
 	shift 2
 	"$vmm" run --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" --cpu "$cpu" "$@" \
@@ -25,20 +25,20 @@ run_vmm() { # NAME SEED [detvm run options...]
 }
 
 check_boot() { # NAME STATUS
-	if [ "$2" -ne 0 ] || ! grep -q '^detvm: exits=' "$out/$1.summary"; then
+	if [ "$2" -ne 0 ] || ! grep -q '^seedvm: exits=' "$out/$1.summary"; then
 		echo "$(basename "$0"): boot $1 failed (exit $2):" >&2
 		cat "$out/$1.summary" >&2
 		exit 1
 	fi
 }
 
-boot() { # NAME SEED [detvm run options...]
+boot() { # NAME SEED [seedvm run options...]
 	local status=0
 	run_vmm "$@" || status=$?
 	check_boot "$1" "$status"
 }
 
-# perturbed_boot NAME SEED [detvm run options...]: a boot while the VMM is
+# perturbed_boot NAME SEED [seedvm run options...]: a boot while the VMM is
 # stopped and continued every ~7 ms (each stop makes KVM_RUN return EINTR).
 # Start the busy loop that shares the core with start_hog first.
 perturbed_boot() {
@@ -77,7 +77,7 @@ fail() {
 	failed=1
 }
 
-resume() { # NAME SNAPSHOT [detvm resume options...]: a resume, checked like a boot
+resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume, checked like a boot
 	local name=$1 snap=$2 status=0
 	shift 2
 	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" "$@" \
@@ -85,7 +85,7 @@ resume() { # NAME SNAPSHOT [detvm resume options...]: a resume, checked like a b
 	check_boot "$name" "$status"
 }
 
-perturbed_resume() { # NAME SNAPSHOT [detvm resume options...]: a resume while the VMM is stopped and continued
+perturbed_resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume while the VMM is stopped and continued
 	local name=$1 snap=$2 status=0 pid poker
 	shift 2
 	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" "$@" \
@@ -124,7 +124,7 @@ ends_like() {
 
 row() { # NAME: the boot as a row of key=value fields
 	printf 'name=%s\tserial=%s\t%s\n' "$1" "$(sha256sum <"$out/$1.serial" | cut -d' ' -f1)" \
-		"$(sed -n 's/^detvm: exits=/exits=/p' "$out/$1.summary" | tr ' ' '\t')"
+		"$(sed -n 's/^seedvm: exits=/exits=/p' "$out/$1.summary" | tr ' ' '\t')"
 }
 
 values() { # KEY TABLE: every value KEY takes, one per row

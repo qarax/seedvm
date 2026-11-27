@@ -1,7 +1,7 @@
 //! The execution trace: one record per guest-caused exit or stop, folded
 //! into a chained BLAKE3 hash (each step hashes the previous hash and the
 //! record, so the whole state is 32 bytes and a snapshot can carry it) and
-//! optionally written to a log for `detvm diff`.
+//! optionally written to a log for `seedvm diff`.
 //!
 //! The hash covers everything in a record except the retired-instruction
 //! count, which is recorded only so its stability can be compared with the
@@ -25,7 +25,7 @@ pub const STOP_STALL: u64 = 4;
 /// The reasons that change what the guest sees.
 pub const VISIBLE: u64 = STOP_TIMER | STOP_STALL;
 
-const MAGIC: &[u8; 8] = b"DETVMLG1";
+const MAGIC: &[u8; 8] = b"SEEDVML1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitKind {
@@ -245,7 +245,7 @@ impl LogReader {
         let mut magic = [0u8; 8];
         reader.read_exact(&mut magic).with_context(|| format!("reading {}", path.display()))?;
         if &magic != MAGIC {
-            bail!("{} is not a detvm trace log", path.display());
+            bail!("{} is not a seedvm trace log", path.display());
         }
         Ok(LogReader { reader, path: path.display().to_string() })
     }
@@ -260,7 +260,7 @@ impl LogReader {
     }
 }
 
-/// `detvm diff`: the first exit where two logs diverge, with both records,
+/// `seedvm diff`: the first exit where two logs diverge, with both records,
 /// and separately the first exit where the instruction counts differ.
 /// Returns whether the logs are identical (ignoring instruction counts).
 pub fn diff(a: &Path, b: &Path) -> Result<bool> {
@@ -309,7 +309,7 @@ pub fn diff(a: &Path, b: &Path) -> Result<bool> {
     }
 }
 
-/// `detvm console`: each line the guest wrote to its console, with the
+/// `seedvm console`: each line the guest wrote to its console, with the
 /// branch count and exit number at which its first byte was written (for
 /// choosing where to stop a run).
 /// Prints every exit of a log as "branches<TAB>seq<TAB>kind<TAB>addr".

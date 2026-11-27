@@ -1,4 +1,4 @@
-x86: add the detvm virtual-time clocksource, event timer and power-off port
+x86: add the seedvm virtual-time clocksource, event timer and power-off port
 
 Timekeeping and timer events become functions of the guest's execution only:
 the clocksource reads virtual time from the VMM through a port I/O exit, and
@@ -16,17 +16,17 @@ diff -Naur a/arch/x86/include/asm/time.h b/arch/x86/include/asm/time.h
  #include <asm/mc146818rtc.h>
  
  extern void hpet_time_init(void);
-+extern void detvm_clockevent_init(void);
++extern void seedvm_clockevent_init(void);
  extern bool pit_timer_init(void);
  extern bool tsc_clocksource_watchdog_disabled(void);
  
-diff -Naur a/arch/x86/kernel/detvm.c b/arch/x86/kernel/detvm.c
+diff -Naur a/arch/x86/kernel/seedvm.c b/arch/x86/kernel/seedvm.c
 --- /dev/null
-+++ b/arch/x86/kernel/detvm.c
++++ b/arch/x86/kernel/seedvm.c
 @@ -0,0 +1,86 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
-+ * Guest side of the detvm deterministic VMM's paravirtual port I/O device.
++ * Guest side of the seedvm deterministic VMM's paravirtual port I/O device.
 + * The VMM derives virtual time from the guest's own retired branches plus
 + * skipped idle time, so it is a function of the guest's execution only.
 + *
@@ -45,71 +45,71 @@ diff -Naur a/arch/x86/kernel/detvm.c b/arch/x86/kernel/detvm.c
 +#include <linux/reboot.h>
 +#include <asm/time.h>
 +
-+#define DETVM_PORT_CLOCK	0xde0
-+#define DETVM_PORT_POWER_OFF	0xde4
-+#define DETVM_PORT_TIMER_ARM	0xde8
-+#define DETVM_PORT_TIMER_STOP	0xdec
++#define SEEDVM_PORT_CLOCK	0xde0
++#define SEEDVM_PORT_POWER_OFF	0xde4
++#define SEEDVM_PORT_TIMER_ARM	0xde8
++#define SEEDVM_PORT_TIMER_STOP	0xdec
 +
-+static u64 detvm_clock_read(struct clocksource *cs)
++static u64 seedvm_clock_read(struct clocksource *cs)
 +{
-+	return inl(DETVM_PORT_CLOCK);
++	return inl(SEEDVM_PORT_CLOCK);
 +}
 +
-+static struct clocksource detvm_clocksource = {
-+	.name	= "detvm",
++static struct clocksource seedvm_clocksource = {
++	.name	= "seedvm",
 +	.rating	= 400,
-+	.read	= detvm_clock_read,
++	.read	= seedvm_clock_read,
 +	.mask	= CLOCKSOURCE_MASK(32),
 +	.flags	= CLOCK_SOURCE_IS_CONTINUOUS | CLOCK_SOURCE_VALID_FOR_HRES,
 +};
 +
-+static int detvm_timer_next_event(unsigned long delta, struct clock_event_device *evt)
++static int seedvm_timer_next_event(unsigned long delta, struct clock_event_device *evt)
 +{
-+	outl(delta, DETVM_PORT_TIMER_ARM);
++	outl(delta, SEEDVM_PORT_TIMER_ARM);
 +	return 0;
 +}
 +
-+static int detvm_timer_stop(struct clock_event_device *evt)
++static int seedvm_timer_stop(struct clock_event_device *evt)
 +{
-+	outb(0, DETVM_PORT_TIMER_STOP);
++	outb(0, SEEDVM_PORT_TIMER_STOP);
 +	return 0;
 +}
 +
-+static struct clock_event_device detvm_clockevent = {
-+	.name				= "detvm",
++static struct clock_event_device seedvm_clockevent = {
++	.name				= "seedvm",
 +	.features			= CLOCK_EVT_FEAT_ONESHOT,
 +	.rating				= 400,
 +	.irq				= 0,
-+	.set_next_event			= detvm_timer_next_event,
-+	.set_state_shutdown		= detvm_timer_stop,
-+	.set_state_oneshot_stopped	= detvm_timer_stop,
++	.set_next_event			= seedvm_timer_next_event,
++	.set_state_shutdown		= seedvm_timer_stop,
++	.set_state_oneshot_stopped	= seedvm_timer_stop,
 +};
 +
 +/* The tick and every hrtimer: nanoseconds of virtual time, 1 us to 2 s. */
-+void __init detvm_clockevent_init(void)
++void __init seedvm_clockevent_init(void)
 +{
-+	detvm_clockevent.cpumask = cpumask_of(smp_processor_id());
-+	clockevents_config_and_register(&detvm_clockevent, NSEC_PER_SEC, NSEC_PER_USEC, 2 * NSEC_PER_SEC);
-+	global_clock_event = &detvm_clockevent;
++	seedvm_clockevent.cpumask = cpumask_of(smp_processor_id());
++	clockevents_config_and_register(&seedvm_clockevent, NSEC_PER_SEC, NSEC_PER_USEC, 2 * NSEC_PER_SEC);
++	global_clock_event = &seedvm_clockevent;
 +}
 +
-+static int detvm_power_off(struct sys_off_data *data)
++static int seedvm_power_off(struct sys_off_data *data)
 +{
-+	outb(0, DETVM_PORT_POWER_OFF);
++	outb(0, SEEDVM_PORT_POWER_OFF);
 +	return NOTIFY_DONE;
 +}
 +
-+static int __init detvm_init(void)
++static int __init seedvm_init(void)
 +{
 +	struct sys_off_handler *handler;
 +
 +	handler = register_sys_off_handler(SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_DEFAULT,
-+					   detvm_power_off, NULL);
++					   seedvm_power_off, NULL);
 +	if (IS_ERR(handler))
 +		return PTR_ERR(handler);
-+	return clocksource_register_hz(&detvm_clocksource, NSEC_PER_SEC);
++	return clocksource_register_hz(&seedvm_clocksource, NSEC_PER_SEC);
 +}
-+core_initcall(detvm_init);
++core_initcall(seedvm_init);
 diff -Naur a/arch/x86/kernel/Makefile b/arch/x86/kernel/Makefile
 --- a/arch/x86/kernel/Makefile
 +++ b/arch/x86/kernel/Makefile
@@ -117,7 +117,7 @@ diff -Naur a/arch/x86/kernel/Makefile b/arch/x86/kernel/Makefile
  obj-y			+= pci-dma.o quirks.o kdebugfs.o
  obj-y			+= alternative.o i8253.o hw_breakpoint.o
  obj-y			+= tsc.o tsc_msr.o io_delay.o rtc.o
-+obj-y			+= detvm.o
++obj-y			+= seedvm.o
  obj-y			+= resource.o
  obj-y			+= irqflags.o
  obj-y			+= static_call.o
@@ -133,7 +133,7 @@ diff -Naur a/arch/x86/kernel/time.c b/arch/x86/kernel/time.c
 -			return;
 -	}
 -
-+	/* detvm: the paravirtual event timer, not the HPET or the PIT. */
-+	detvm_clockevent_init();
++	/* seedvm: the paravirtual event timer, not the HPET or the PIT. */
++	seedvm_clockevent_init();
  	setup_default_timer_irq();
  }

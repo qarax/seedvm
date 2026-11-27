@@ -46,7 +46,7 @@ use crate::msr;
 use crate::vtime::NS_PER_BRANCH;
 
 pub const FORMAT_VERSION: u32 = 2;
-const MAGIC: &[u8; 8] = b"DETVMSNP";
+const MAGIC: &[u8; 8] = b"SEEDVMSN";
 
 /// What a snapshot is only valid in.
 #[derive(Clone, Debug, PartialEq)]
@@ -347,7 +347,7 @@ pub struct Loaded {
 pub fn load(dir: &Path) -> Result<Loaded> {
     let state = fs::read(dir.join("state")).with_context(|| format!("reading {}/state", dir.display()))?;
     if state.len() < 12 || &state[..8] != MAGIC {
-        bail!("{} is not a detvm snapshot", dir.display());
+        bail!("{} is not a seedvm snapshot", dir.display());
     }
     let mut d = Dec::new(&state[8..]);
     let version = d.u32()?;

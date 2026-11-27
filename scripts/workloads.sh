@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Unmodified programs from the root filesystem (rootfs/build.sh), run by the
-# guest init as detvm.workload=NAME.
+# guest init as seedvm.workload=NAME.
 #
 #   scripts/workloads.sh [RUNS]      (RUNS same-seed runs per workload,
 #                                     default 20; PERTURBED, default 2)
@@ -25,7 +25,7 @@ set -euo pipefail
 
 runs=${1:-20}
 perturbed=${PERTURBED:-2}
-cpu=${DETVM_CPU:-2}
+cpu=${SEEDVM_CPU:-2}
 out=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/out/workloads
 rm -rf "$out"
 mkdir -p "$out"
@@ -37,7 +37,7 @@ rootfs=$repo/out/rootfs.ext4
 # NAME:MEMORY_MIB
 workloads=(sqlite:512 postgres:1024 etcd:1536 python:512)
 
-say "detvm workloads, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu"
+say "seedvm workloads, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu"
 
 # 0.
 "$repo/rootfs/build.sh" >/dev/null
@@ -60,7 +60,7 @@ app_output() {
 # 1.
 for w in "${workloads[@]}"; do
 	name=${w%%:*}
-	opts=(--memory "${w##*:}" --disk "$rootfs" --append "detvm.workload=$name")
+	opts=(--memory "${w##*:}" --disk "$rootfs" --append "seedvm.workload=$name")
 	table=$out/$name.tsv
 	for i in $(seq 1 "$runs"); do
 		boot "$name-$i" 1 "${opts[@]}"
@@ -103,21 +103,21 @@ done
 
 # 2.
 opts=(--memory 1024 --disk "$rootfs")
-boot pg-ref 1 "${opts[@]}" --append detvm.workload=postgres --log "$out/pg-ref.log"
+boot pg-ref 1 "${opts[@]}" --append seedvm.workload=postgres --log "$out/pg-ref.log"
 "$vmm" console "$out/pg-ref.log" >"$out/pg-ref.console"
 rm -f "$out/pg-ref.log"
 line() { # TEXT: branch count at which the console line containing TEXT began
 	awk -F'\t' -v t="$1" 'index($3, t) { print $1; exit }' "$out/pg-ref.console"
 }
 mid=$((($(line 'starting vacuum...end.') + $(line 'transaction type:')) / 2))
-boot pg-straight 1 "${opts[@]}" --append detvm.workload=postgres --snapshot-at "$mid" --snapshots "$out/snaps"
+boot pg-straight 1 "${opts[@]}" --append seedvm.workload=postgres --snapshot-at "$mid" --snapshots "$out/snaps"
 snap=$out/snaps/$mid
 say ""
 say "2. a snapshot in the middle of pgbench (branch $mid)"
 cat <(row pg-ref) <(row pg-straight) >"$out/pg-invisible.tsv"
 same "the snapshot stop is invisible: trace" trace "$out/pg-invisible.tsv"
 same "the snapshot stop is invisible: disk overlay" disk "$out/pg-invisible.tsv"
-say "  $(grep '^detvm-snapshot:' "$out/pg-straight.summary" | sed 's/^detvm-snapshot: //')"
+say "  $(grep '^seedvm-snapshot:' "$out/pg-straight.summary" | sed 's/^seedvm-snapshot: //')"
 say "  files: memory $(du -k "$snap/memory" | cut -f1) KiB on disk, disk overlay $(stat -c %s "$snap/disk") bytes, state $(stat -c %s "$snap/state") bytes"
 (cd "$snap" && sha256sum ./*) >"$out/snap.sha256"
 for i in 1 2 3; do
@@ -128,7 +128,7 @@ start_hog
 perturbed_resume pg-p1 "$snap" --disk "$rootfs"
 ends_like pg-p1 pg-straight
 stop_hog
-say "  3 resumes and 1 perturbed end as the straight run did (trace, exits, branches, instructions, memory, disk overlay, console); resume took $(sed -n 's/^detvm-resume: .* in \([0-9]*\) ms$/\1/p' "$out/pg-r1.summary") ms"
+say "  3 resumes and 1 perturbed end as the straight run did (trace, exits, branches, instructions, memory, disk overlay, console); resume took $(sed -n 's/^seedvm-resume: .* in \([0-9]*\) ms$/\1/p' "$out/pg-r1.summary") ms"
 for name in s21-a s21-b s22; do
 	seed=${name%-*}
 	resume "$name" "$snap" --disk "$rootfs" --stalls "${seed#s}:5000000:3000000"

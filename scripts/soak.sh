@@ -2,11 +2,11 @@
 # Counter soak: long same-seed boots, each well over 2e11 guest instructions,
 # quiet and perturbed (as in experiment.sh part C), compared run by run.
 #
-#   scripts/soak.sh [QUIET] [PERTURBED] [SCALE] [detvm run options...]
+#   scripts/soak.sh [QUIET] [PERTURBED] [SCALE] [seedvm run options...]
 #
-# Defaults: 10 quiet boots, 5 perturbed, detvm.scale=270 (about 2.1e11
+# Defaults: 10 quiet boots, 5 perturbed, seedvm.scale=270 (about 2.1e11
 # instructions a boot). Every boot writes a per-exit log; a log is kept only
-# when its boot disagrees with the first one, and then `detvm diff` runs on
+# when its boot disagrees with the first one, and then `seedvm diff` runs on
 # it. Results land in out/soak/, the verdicts in out/soak/report.txt.
 set -euo pipefail
 
@@ -15,16 +15,16 @@ perturbed=${2:-5}
 scale=${3:-270}
 shift $(($# < 3 ? $# : 3))
 extra=("$@")
-cpu=${DETVM_CPU:-2}
+cpu=${SEEDVM_CPU:-2}
 out=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/out/soak
 rm -rf "$out"
 mkdir -p "$out"
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 : >"$report"
-opts=(--append "detvm.scale=$scale" "${extra[@]}")
+opts=(--append "seedvm.scale=$scale" "${extra[@]}")
 
-say "detvm counter soak, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu, scale $scale, options ${opts[*]}"
+say "seedvm counter soak, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu, scale $scale, options ${opts[*]}"
 say "kernel $(sha256sum <"$kernel" | cut -c1-16), initramfs $(sha256sum <"$initramfs" | cut -c1-16)"
 table=$out/runs.tsv
 first_trace=""
@@ -35,7 +35,7 @@ record() {
 	local name=$1 trace
 	row "$name" >>"$table"
 	trace=$(values trace <(row "$name"))
-	say "  $name $(sed 's/^detvm: //' "$out/$name.summary")"
+	say "  $name $(sed 's/^seedvm: //' "$out/$name.summary")"
 	if [ -z "$first_trace" ]; then
 		first_trace=$trace
 		first_log=$out/$name.log

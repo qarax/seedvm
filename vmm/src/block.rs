@@ -74,7 +74,7 @@ const VIRTIO_BLK_T_OUT: u32 = 1;
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
 const VIRTIO_BLK_T_GET_ID: u32 = 8;
 const VIRTIO_BLK_S_OK: u8 = 0;
-const DISK_ID: &[u8] = b"detvm-disk";
+const DISK_ID: &[u8] = b"seedvm-disk";
 
 type Block = Box<[u8; BLOCK]>;
 
@@ -267,7 +267,8 @@ impl VirtioBlk {
             MAGIC_VALUE => 0x7472_6976,
             VERSION => 2,
             DEVICE_ID => 2,
-            VENDOR_ID => 0x6d76_6564,
+            // "seed", little-endian.
+            VENDOR_ID => 0x6465_6573,
             DEVICE_FEATURES => match self.device_features_sel {
                 0 => DEVICE_FEATURE_BITS as u32,
                 1 => (DEVICE_FEATURE_BITS >> 32) as u32,

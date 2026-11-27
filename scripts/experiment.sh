@@ -4,9 +4,9 @@
 #   scripts/experiment.sh [RUNS]      (RUNS defaults to 200; PERTURBED, 20)
 #
 # Needs out/vmlinux (kernel/build.sh), out/initramfs.cpio
-# (scripts/mkinitramfs.sh), target/release/detvm (cargo build --release -p
-# detvm) and perf_event_paranoid <= 1. Boots run one at a time, pinned to
-# DETVM_CPU (default 2). Everything lands in out/experiment/, the verdicts in
+# (scripts/mkinitramfs.sh), target/release/seedvm (cargo build --release -p
+# seedvm) and perf_event_paranoid <= 1. Boots run one at a time, pinned to
+# SEEDVM_CPU (default 2). Everything lands in out/experiment/, the verdicts in
 # out/experiment/report.txt.
 #
 #   A. RUNS boots with seed 1: serial output, trace hash, exit count and
@@ -38,7 +38,7 @@ set -euo pipefail
 
 runs=${1:-200}
 perturbed=${PERTURBED:-20}
-cpu=${DETVM_CPU:-2}
+cpu=${SEEDVM_CPU:-2}
 out=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/out/experiment
 rm -rf "$out"
 mkdir -p "$out"
@@ -48,9 +48,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # One soak round, so every boot exercises fork/exec, page faults, FPU/AVX,
 # signals, pipes and the exit-free preemption tests too.
 probe_gap=${PROBE_GAP:-300000}
-workload=(--append detvm.scale=1 --probe-gap "$probe_gap")
+workload=(--append seedvm.scale=1 --probe-gap "$probe_gap")
 
-say "detvm determinism experiment, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu"
+say "seedvm determinism experiment, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu"
 say "kernel $(sha256sum <"$kernel" | cut -c1-16), initramfs $(sha256sum <"$initramfs" | cut -c1-16)"
 say "perf_event_paranoid $(cat /proc/sys/kernel/perf_event_paranoid)"
 
@@ -161,8 +161,8 @@ rm -f "$out"/e*.log
 
 # F.
 table_f=$out/f.tsv
-boot f1 1 --append detvm.scale=1
-boot f2 1 --append detvm.scale=1 --probe-gap "$((probe_gap / 3))"
+boot f1 1 --append seedvm.scale=1
+boot f2 1 --append seedvm.scale=1 --probe-gap "$((probe_gap / 3))"
 row a1 >"$table_f"
 row f1 >>"$table_f"
 row f2 >>"$table_f"
@@ -176,12 +176,12 @@ spread "instruction count" instructions "$table_f"
 say "  probe stops: $(values probes "$table_f" | tr '\n' ' ')"
 
 # G.
-boot g0 1 --append detvm.scale=0 --log "$out/g0.log"
+boot g0 1 --append seedvm.scale=0 --log "$out/g0.log"
 "$vmm" exits "$out/g0.log" >"$out/g0.exits"
 console_at=$("$vmm" console "$out/g0.log" | awk -F'\t' 'NR == 1 { print $1 }')
 rm -f "$out/g0.log"
 # Snapshot stops without --snapshots only stop.
-boot g1 1 --append detvm.scale=0 --snapshot-at "$(seq 128 128 "$console_at" | paste -sd,)"
+boot g1 1 --append seedvm.scale=0 --snapshot-at "$(seq 128 128 "$console_at" | paste -sd,)"
 row g0 >"$out/g.tsv"
 row g1 >>"$out/g.tsv"
 say ""

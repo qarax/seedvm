@@ -1,13 +1,13 @@
-//! PID 1 of the detvm determinism experiment.
+//! PID 1 of the seedvm determinism experiment.
 //!
 //! Exercises what would expose nondeterminism: clocks, the kernel RNG,
 //! instructions that read host state, threads contending on a lock, sleeps,
-//! scheduling and CPU-bound work, then `detvm.scale` soak rounds (see
-//! soak.rs; the kernel command line must carry detvm.scale=N). Everything it
+//! scheduling and CPU-bound work, then `seedvm.scale` soak rounds (see
+//! soak.rs; the kernel command line must carry seedvm.scale=N). Everything it
 //! observes goes to the serial console; then it powers the machine off.
 //!
 //! Run as `init child N` it is the worker the soak rounds fork and exec.
-//! With detvm.workload=NAME on the command line it runs an unmodified
+//! With seedvm.workload=NAME on the command line it runs an unmodified
 //! program from the root filesystem instead (workload.rs).
 
 mod preempt;
@@ -201,13 +201,13 @@ fn main() {
         soak::child_main(round.parse().unwrap());
         return;
     }
-    println!("detvm-init: start");
+    println!("seedvm-init: start");
     mount_proc();
-    match cmdline_value("detvm.workload") {
+    match cmdline_value("seedvm.workload") {
         Some(name) => workload::run(&name),
         None => experiment(),
     }
-    println!("detvm-init: powering off");
+    println!("seedvm-init: powering off");
     std::io::stdout().flush().unwrap();
     // SAFETY: plain syscalls; reboot does not return when it succeeds.
     unsafe {
@@ -218,13 +218,13 @@ fn main() {
 }
 
 /// The built-in experiment workload; the command line must carry
-/// detvm.scale=N (soak rounds).
+/// seedvm.scale=N (soak rounds).
 fn experiment() {
-    let scale: u64 = cmdline_value("detvm.scale")
-        .expect("the kernel command line must carry detvm.scale=N or detvm.workload=NAME")
+    let scale: u64 = cmdline_value("seedvm.scale")
+        .expect("the kernel command line must carry seedvm.scale=N or seedvm.workload=NAME")
         .parse()
-        .expect("detvm.scale must be a number");
-    println!("detvm-init: scale {scale}");
+        .expect("seedvm.scale must be a number");
+    println!("seedvm-init: scale {scale}");
     print_clocks("start");
 
     let mut random = [0u8; 32];

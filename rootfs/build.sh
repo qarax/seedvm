@@ -19,7 +19,8 @@ cache=$out/cache
 stage=$out/stage
 # 2026-01-01 00:00:00 UTC: what the guest's clock shows at virtual time zero.
 epoch=1767225600
-uuid=6465746d-766d-4072-8f6f-746673000001
+# "seedvm" in hex, then a fixed tail.
+uuid=73656564-766d-4072-8f6f-746673000001
 size=2G
 mkdir -p "$cache"
 
@@ -55,7 +56,7 @@ cp -r --no-preserve=ownership,timestamps "$here/files/." "$stage/"
 tar --sort=name --format=gnu --numeric-owner --owner=0 --group=0 --mtime=@"$epoch" \
 	-cf "$out/root.tar" -C "$stage" .
 rm -f "$out/rootfs.ext4.part"
-SOURCE_DATE_EPOCH=$epoch E2FSPROGS_FAKE_TIME=$epoch mke2fs -q -F -t ext4 -L detvm-root -U "$uuid" \
+SOURCE_DATE_EPOCH=$epoch E2FSPROGS_FAKE_TIME=$epoch mke2fs -q -F -t ext4 -L seedvm-root -U "$uuid" \
 	-E hash_seed="$uuid",root_owner=0:0 -d "$out/root.tar" "$out/rootfs.ext4.part" "$size"
 mv "$out/rootfs.ext4.part" "$here/../out/rootfs.ext4"
 echo "build.sh: out/rootfs.ext4 ($(sha256sum <"$here/../out/rootfs.ext4" | cut -c1-16))"

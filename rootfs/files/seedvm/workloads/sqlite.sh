@@ -3,7 +3,7 @@
 # The SQL random() draws on /dev/urandom, so the boot seed changes which
 # accounts move; the total never changes.
 set -eu
-dir=/var/lib/detvm
+dir=/var/lib/seedvm
 mkdir -p "$dir"
 db=$dir/bank.db
 sqlite3 -batch -list -noheader "$db" <<'EOF'

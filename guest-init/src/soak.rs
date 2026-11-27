@@ -1,4 +1,4 @@
-//! The soak rounds: `detvm.scale` repetitions of a mix that exercises more
+//! The soak rounds: `seedvm.scale` repetitions of a mix that exercises more
 //! of the machine than the boot workload: fork and exec, page-fault churn,
 //! FPU and AVX arithmetic, signal delivery and pipes, around CPU-bound work.
 //!

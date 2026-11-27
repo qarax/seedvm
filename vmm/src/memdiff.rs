@@ -1,4 +1,4 @@
-//! `detvm memdiff`: which 4 KiB pages two guest memory dumps disagree on,
+//! `seedvm memdiff`: which 4 KiB pages two guest memory dumps disagree on,
 //! and whether each difference is confined to the accessed and dirty bits of
 //! 64-bit page-table entries (bits 5 and 6), which the CPU's page walker sets
 //! on its own.

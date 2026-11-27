@@ -3,7 +3,7 @@
 # module committing with fsync. Python seeds both from /dev/urandom, so the
 # boot seed changes them.
 set -eu
-mkdir -p /var/lib/detvm
+mkdir -p /var/lib/seedvm
 python3 - <<'EOF'
 import hashlib, random, sqlite3, threading, time
 
@@ -26,7 +26,7 @@ print("python interleaving", hashlib.sha256(repr(log).encode()).hexdigest()[:16]
 print("python set order", list({"alpha", "beta", "gamma", "delta", "epsilon"}))
 print("python random", random.getrandbits(64))
 
-db = sqlite3.connect("/var/lib/detvm/python.db")
+db = sqlite3.connect("/var/lib/seedvm/python.db")
 db.execute("PRAGMA synchronous=FULL")
 db.execute("CREATE TABLE IF NOT EXISTS t(k INTEGER PRIMARY KEY, v TEXT)")
 for i in range(50):

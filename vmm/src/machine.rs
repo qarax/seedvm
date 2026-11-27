@@ -21,10 +21,10 @@ use crate::timer::{self, EventTimer};
 const SERIAL_BASE: u16 = 0x3f8;
 const SERIAL_IRQ: u8 = 4;
 const TIMER_IRQ: u8 = 0;
-/// The detvm paravirtual device (the guest side is kernel patch 0003); its
+/// The seedvm paravirtual device (the guest side is kernel patch 0003); its
 /// timer ports are in timer.rs.
-const DETVM_CLOCK: u16 = 0xde0;
-const DETVM_POWER_OFF: u16 = 0xde4;
+const SEEDVM_CLOCK: u16 = 0xde0;
+const SEEDVM_POWER_OFF: u16 = 0xde4;
 
 /// The serial port's interrupt output, latched until the machine forwards it
 /// to the PIC as an edge on IRQ4.
@@ -210,10 +210,10 @@ impl Machine {
                 data[0] = self.serial.read((port - SERIAL_BASE) as u8);
                 self.forward_serial_irq();
             }
-            DETVM_CLOCK => match data.len() {
+            SEEDVM_CLOCK => match data.len() {
                 // The low 32 bits; the guest clocksource has a 32-bit mask.
                 4 => data.copy_from_slice(&(now as u32).to_le_bytes()),
-                n => bail!("{n}-byte read of the detvm clock port"),
+                n => bail!("{n}-byte read of the seedvm clock port"),
             },
             _ => bail!("unhandled port read: {}-byte in from {port:#x}", data.len()),
         }
@@ -227,7 +227,7 @@ impl Machine {
             }
             timer::ARM => match data {
                 [a, b, c, d] => self.timer.arm(u32::from_le_bytes([*a, *b, *c, *d]), now),
-                _ => bail!("{}-byte write to the detvm timer port", data.len()),
+                _ => bail!("{}-byte write to the seedvm timer port", data.len()),
             },
             timer::STOP => {
                 byte(port, data)?;
@@ -241,7 +241,7 @@ impl Machine {
                     .map_err(|e| anyhow::anyhow!("serial port write: {e:?}"))?;
                 self.forward_serial_irq();
             }
-            DETVM_POWER_OFF => {
+            SEEDVM_POWER_OFF => {
                 byte(port, data)?;
                 return Ok(Effect::PowerOff);
             }

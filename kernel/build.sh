@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetch, verify, patch, configure and build the detvm guest kernel, then check
+# Fetch, verify, patch, configure and build the seedvm guest kernel, then check
 # that vmlinux, and the vDSO embedded in it, contain no RDTSC or RDTSCP outside
 # kernel/rdtsc-allowlist and kernel/rdtsc-allowlist-vdso, and that every IDT
 # entry stub reaches the VMM's entry breakpoint (kernel/check-entry.sh).
@@ -59,10 +59,10 @@ if ! diff -r "$applied" "$here/patches" >/dev/null; then
 fi
 
 # Reproducible: the guest prints these in its banner.
-export KBUILD_BUILD_USER=detvm KBUILD_BUILD_HOST=detvm KBUILD_BUILD_VERSION=1
+export KBUILD_BUILD_USER=seedvm KBUILD_BUILD_HOST=seedvm KBUILD_BUILD_VERSION=1
 export KBUILD_BUILD_TIMESTAMP="Thu Sep 25 00:00:00 UTC 2025"
 jobs=${CAPPED_JOBS:-${CARGO_BUILD_JOBS:-2}}
-make -C "$src" O="$build" ARCH=x86_64 KCONFIG_ALLCONFIG="$here/detvm.config" allnoconfig >/dev/null
+make -C "$src" O="$build" ARCH=x86_64 KCONFIG_ALLCONFIG="$here/seedvm.config" allnoconfig >/dev/null
 
 # Every option the fragment sets must be in .config as written, and every
 # option it disables must not be set (absent is fine: its dependencies are off).
@@ -84,7 +84,7 @@ while IFS= read -r line; do
 		fi
 		;;
 	esac
-done <"$here/detvm.config"
+done <"$here/seedvm.config"
 if [ "$bad" -ne 0 ]; then
 	exit 1
 fi

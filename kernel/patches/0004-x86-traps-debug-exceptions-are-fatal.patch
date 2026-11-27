@@ -1,10 +1,10 @@
 x86/traps: make every debug exception fatal
 
 The guest never uses debug exceptions itself: no kprobes, kgdb, ptrace
-single-step or hardware breakpoints. The detvm VMM single-steps the guest
+single-step or hardware breakpoints. The seedvm VMM single-steps the guest
 with the trap flag to reach exact stops and must leave no TF behind in the
 flag images the guest keeps. A #DB in the guest therefore means TF leaked
-(or the guest tried to debug itself, which detvm does not support): panic,
+(or the guest tried to debug itself, which seedvm does not support): panic,
 which ends the run with an error, instead of letting it pass silently.
 
 diff -Naur a/arch/x86/kernel/traps.c b/arch/x86/kernel/traps.c
@@ -14,8 +14,8 @@ diff -Naur a/arch/x86/kernel/traps.c b/arch/x86/kernel/traps.c
  	irqentry_state_t irq_state = irqentry_nmi_enter(regs);
  	instrumentation_begin();
  
-+	/* detvm: the guest takes no #DB; one means the VMM's trap flag leaked. */
-+	panic("detvm: unexpected #DB in the kernel at %pS, dr6 %#lx\n", (void *)regs->ip, dr6);
++	/* seedvm: the guest takes no #DB; one means the VMM's trap flag leaked. */
++	panic("seedvm: unexpected #DB in the kernel at %pS, dr6 %#lx\n", (void *)regs->ip, dr6);
 +
  	/*
  	 * If something gets miswired and we end up here for a user mode
@@ -24,8 +24,8 @@ diff -Naur a/arch/x86/kernel/traps.c b/arch/x86/kernel/traps.c
  	irqentry_enter_from_user_mode(regs);
  	instrumentation_begin();
  
-+	/* detvm: the guest takes no #DB; one means the VMM's trap flag leaked. */
-+	panic("detvm: unexpected #DB in user space at %#lx, dr6 %#lx\n", regs->ip, dr6);
++	/* seedvm: the guest takes no #DB; one means the VMM's trap flag leaked. */
++	panic("seedvm: unexpected #DB in user space at %#lx, dr6 %#lx\n", regs->ip, dr6);
 +
  	/*
  	 * Start the virtual/ptrace DR6 value with just the DR_STEP mask

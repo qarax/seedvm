@@ -1,15 +1,15 @@
 //! Targeted tests of single-stepping hazards, run as init with
-//! `rdinit=/hazard TEST` on the kernel command line (detvm run --append),
+//! `rdinit=/hazard TEST` on the kernel command line (seedvm run --append),
 //! under dense probe stops (--probe-gap).
 //!
-//! These do something detvm does not support, so the run must end with an
+//! These do something seedvm does not support, so the run must end with an
 //! error from the guest kernel or the VMM, never with "survived":
 //!
 //!   tf           user space sets the trap flag itself
 //!   ptrace-step  a parent single-steps its child with ptrace
 //!   watchpoint   a parent sets a hardware watchpoint in its child
 //!
-//! These detvm must handle, so the run must end with "survived":
+//! These seedvm must handle, so the run must end with "survived":
 //!
 //!   movss        MOV SS (which holds a single-step trap past the next
 //!                instruction) before PUSHF, POPF and SYSCALL, in a loop

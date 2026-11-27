@@ -1,6 +1,6 @@
-# detvm
+# seedvm
 
-detvm is a deterministic virtual machine monitor for Linux guests, built on
+seedvm is a deterministic virtual machine monitor for Linux guests, built on
 stock KVM. Run a guest twice from the same seed and it executes identically:
 the same instructions, the same thread interleavings, the same clock readings,
 the same random numbers.
@@ -26,7 +26,7 @@ loopback).
   explore different futures from the same state.
 - **A disk.** A virtio block device over a read-only base image. What the
   guest writes goes to an overlay that belongs to the run and travels with its
-  snapshots; detvm tracks which written blocks the guest has flushed.
+  snapshots; seedvm tracks which written blocks the guest has flushed.
 - **Real software.** A reproducible Alpine root filesystem with PostgreSQL,
   SQLite, etcd and Python, built without root.
 - **Faults.** One so far: a stall, where time jumps forward while the guest
@@ -53,7 +53,7 @@ Nothing else needs root.
 
     kernel/build.sh                    # guest kernel   -> out/vmlinux
     scripts/mkinitramfs.sh             # guest userspace -> out/initramfs.cpio
-    cargo build --release -p detvm     # the VMM        -> target/release/detvm
+    cargo build --release -p seedvm     # the VMM        -> target/release/seedvm
 
 The first kernel build downloads the Linux source (about 150 MB), verifies its
 checksum, applies the patches in `kernel/patches/` and compiles a minimal
@@ -61,13 +61,13 @@ kernel.
 
 Boot the guest:
 
-    target/release/detvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
-        --seed 1 --append detvm.scale=1
+    target/release/seedvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
+        --seed 1 --append seedvm.scale=1
 
-The guest's console goes to stdout. When the guest powers off, detvm prints a
+The guest's console goes to stdout. When the guest powers off, seedvm prints a
 summary line to stderr:
 
-    detvm: exits=27915 trace=60be84c1... branches=218163652 ... memory=b2dc52c5...
+    seedvm: exits=27915 trace=60be84c1... branches=218163652 ... memory=b2dc52c5...
 
 Run it again and `trace` and `memory` are the same. Change `--seed` and they
 differ.
@@ -90,10 +90,10 @@ package set, edit `rootfs/packages` and regenerate the lock with
 `python3 rootfs/resolve.py`.
 
 Run a workload from it. The init mounts the image, runs
-`/detvm/workloads/NAME.sh` (from `rootfs/files/`) and powers off:
+`/seedvm/workloads/NAME.sh` (from `rootfs/files/`) and powers off:
 
-    target/release/detvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
-        --seed 1 --memory 1024 --disk out/rootfs.ext4 --append detvm.workload=postgres
+    target/release/seedvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
+        --seed 1 --memory 1024 --disk out/rootfs.ext4 --append seedvm.workload=postgres
 
 The workloads are `sqlite`, `postgres` (pgbench), `etcd` (a three-member
 cluster) and `python`. The summary line gains `disk`, a hash of everything
@@ -104,7 +104,7 @@ the guest wrote.
 | Option | Meaning |
 |---|---|
 | `--seed N` | Boot seed. Feeds the guest's random number generator. |
-| `--append ARGS` | Extra kernel command line. The built-in init needs `detvm.scale=N` (built-in test size) or `detvm.workload=NAME` (a workload from the disk). |
+| `--append ARGS` | Extra kernel command line. The built-in init needs `seedvm.scale=N` (built-in test size) or `seedvm.workload=NAME` (a workload from the disk). |
 | `--memory MIB` | Guest RAM (default 256, at most 3072). |
 | `--disk IMAGE` | A disk with this base image, which is never written. A resume must be given the snapshot's. |
 | `--cpu N` | Host core to pin the guest to (default 2). |
@@ -119,20 +119,20 @@ the guest wrote.
 
 Take a snapshot partway through a run:
 
-    target/release/detvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
-        --seed 1 --append detvm.scale=1 \
+    target/release/seedvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
+        --seed 1 --append seedvm.scale=1 \
         --snapshot-at 120000000 --snapshots out/snaps
 
 Resume it. This ends with the same summary as the run above:
 
-    target/release/detvm resume --kernel out/vmlinux --snapshot out/snaps/120000000
+    target/release/seedvm resume --kernel out/vmlinux --snapshot out/snaps/120000000
 
 Branch from it with different faults. The same stall seed always gives the same
 continuation; another seed gives another one:
 
-    target/release/detvm resume --kernel out/vmlinux --snapshot out/snaps/120000000 \
+    target/release/seedvm resume --kernel out/vmlinux --snapshot out/snaps/120000000 \
         --stalls 7:5000000:3000000
-    target/release/detvm resume --kernel out/vmlinux --snapshot out/snaps/120000000 \
+    target/release/seedvm resume --kernel out/vmlinux --snapshot out/snaps/120000000 \
         --stalls 8:5000000:3000000
 
 A snapshot is a directory holding guest memory (a sparse file), the disk
@@ -145,10 +145,10 @@ taken with; anything else is refused with a message saying what differs.
 
 Record both runs with `--log`, then:
 
-    target/release/detvm diff A.log B.log        # the first exit where they differ
-    target/release/detvm console A.log           # console lines with their branch counts
-    target/release/detvm exits A.log             # every exit
-    target/release/detvm memdiff A.mem B.mem     # pages that differ (from --memory-dump)
+    target/release/seedvm diff A.log B.log        # the first exit where they differ
+    target/release/seedvm console A.log           # console lines with their branch counts
+    target/release/seedvm exits A.log             # every exit
+    target/release/seedvm memdiff A.mem B.mem     # pages that differ (from --memory-dump)
 
 ## How it works
 
@@ -174,7 +174,7 @@ Record both runs with `--log`, then:
 
 ## Guest kernel
 
-Linux 6.16.9 with a minimal single-CPU configuration (`kernel/detvm.config`,
+Linux 6.16.9 with a minimal single-CPU configuration (`kernel/seedvm.config`,
 which also says why each option is there) and five patches:
 
 | Patch | What it does |
@@ -190,7 +190,7 @@ if an exception entry path could escape the VMM's single-stepping.
 
 ## Tests
 
-    cargo test -p detvm          # unit tests
+    cargo test -p seedvm          # unit tests
     scripts/experiment.sh        # boots many times and checks every run is identical
     scripts/snapshots.sh         # checks snapshot, resume and branching
     scripts/workloads.sh         # runs the real-software workloads many times and checks they are identical

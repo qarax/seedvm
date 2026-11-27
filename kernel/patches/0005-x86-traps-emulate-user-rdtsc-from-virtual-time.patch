@@ -3,7 +3,7 @@ x86/traps: emulate user-space RDTSC from virtual time
 Patch 0002 sets CR4.TSD, so RDTSC in user space raises #GP, which Linux
 turns into SIGSEGV. Real programs execute RDTSC without asking CPUID first
 (the Go runtime's cputicks(), for one), so the #GP handler now emulates it:
-the result is virtual time in nanoseconds since boot, read from the detvm
+the result is virtual time in nanoseconds since boot, read from the seedvm
 clocksource. The value is a function of the guest's own execution, so it
 is identical in every run, and it never reveals host time. RDTSCP and RDPID
 stay hidden from CPUID and keep raising #UD. The first few emulations are
@@ -16,13 +16,13 @@ logged with the program's name, so a run shows which programs rely on it.
  }
  
 +/*
-+ * detvm: CR4.TSD (patch 0002) makes a user-space RDTSC fault with #GP. Real
++ * seedvm: CR4.TSD (patch 0002) makes a user-space RDTSC fault with #GP. Real
 + * programs execute it without asking CPUID, so emulate it here: the value is
-+ * virtual time in nanoseconds since boot, from the detvm clocksource, so it
++ * virtual time in nanoseconds since boot, from the seedvm clocksource, so it
 + * advances only with the guest's own execution and is the same in every run.
 + * RDTSCP and RDPID are hidden from CPUID and stay #UD.
 + */
-+static bool detvm_emulate_rdtsc(struct pt_regs *regs)
++static bool seedvm_emulate_rdtsc(struct pt_regs *regs)
 +{
 +	static unsigned int reported;
 +	unsigned char insn[2];
@@ -34,7 +34,7 @@ logged with the program's name, so a run shows which programs rely on it.
 +	/* Name the first few programs that rely on it. */
 +	if (reported < 8) {
 +		reported++;
-+		pr_info("detvm: emulated RDTSC for %s at %#lx\n", current->comm, regs->ip);
++		pr_info("seedvm: emulated RDTSC for %s at %#lx\n", current->comm, regs->ip);
 +	}
 +	now = ktime_get_ns();
 +	regs->ax = (u32)now;
@@ -50,7 +50,7 @@ logged with the program's name, so a run shows which programs rely on it.
  	}
  
  	if (user_mode(regs)) {
-+		if (detvm_emulate_rdtsc(regs))
++		if (seedvm_emulate_rdtsc(regs))
 +			goto exit;
 +
  		if (fixup_iopl_exception(regs))

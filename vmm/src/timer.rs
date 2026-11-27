@@ -1,4 +1,4 @@
-//! The detvm event timer: a one-shot timer in nanoseconds of virtual time
+//! The seedvm event timer: a one-shot timer in nanoseconds of virtual time
 //! whose expiry is an edge on IRQ0 (the guest side is kernel patch 0003). It
 //! replaces the 8254 PIT, whose 838 ns ticks made Linux's tick fire early and
 //! re-arm for the remainder after nearly every tick.

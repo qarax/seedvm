@@ -422,7 +422,7 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
             }
             world.schedule.add_snapshots(&args.snapshot_at, world.counts.branches)?;
             eprintln!(
-                "detvm-resume: branch {} from {} in {} ms",
+                "seedvm-resume: branch {} from {} in {} ms",
                 world.counts.branches,
                 snapshot.display(),
                 started.elapsed().as_millis()
@@ -683,7 +683,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
                 overlay.as_deref(),
             )?;
             eprintln!(
-                "detvm-snapshot: branch {} to {} in {} ms ({} bytes of state), {} ms after start",
+                "seedvm-snapshot: branch {} to {} in {} ms ({} bytes of state), {} ms after start",
                 world.counts.branches,
                 saved.dir.display(),
                 saved.millis,

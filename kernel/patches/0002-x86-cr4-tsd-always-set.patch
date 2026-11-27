@@ -27,7 +27,7 @@ diff -Naur a/arch/x86/kernel/cpu/common.c b/arch/x86/kernel/cpu/common.c
 -		cr4_clear_bits(X86_CR4_VME|X86_CR4_PVI|X86_CR4_TSD|X86_CR4_DE);
 +		cr4_clear_bits(X86_CR4_VME|X86_CR4_PVI|X86_CR4_DE);
 +
-+	/* detvm: RDTSC and RDTSCP fault in user space, always. */
++	/* seedvm: RDTSC and RDTSCP fault in user space, always. */
 +	cr4_set_bits(X86_CR4_TSD);
  
  	if (IS_ENABLED(CONFIG_X86_64)) {
@@ -39,7 +39,7 @@ diff -Naur a/arch/x86/kernel/process.c b/arch/x86/kernel/process.c
  	pkru_flush_thread();
  }
  
-+/* detvm: CR4.TSD is set in cpu_init() and pinned, so there is nothing to do. */
++/* seedvm: CR4.TSD is set in cpu_init() and pinned, so there is nothing to do. */
  void disable_TSC(void)
  {
 -	preempt_disable();

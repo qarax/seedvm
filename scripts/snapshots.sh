@@ -35,7 +35,7 @@ set -euo pipefail
 
 resumes=${1:-20}
 perturbed=${PERTURBED:-2}
-cpu=${DETVM_CPU:-2}
+cpu=${SEEDVM_CPU:-2}
 probe_gap=${PROBE_GAP:-3000000}
 out=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/out/snapshots
 rm -rf "$out"
@@ -43,9 +43,9 @@ mkdir -p "$out"
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 : >"$report"
-base=(--append detvm.scale=1 --probe-gap "$probe_gap")
+base=(--append seedvm.scale=1 --probe-gap "$probe_gap")
 
-say "detvm snapshot experiment, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu, probes every $probe_gap branches"
+say "seedvm snapshot experiment, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu, probes every $probe_gap branches"
 say "kernel $(sha256sum <"$kernel" | cut -c1-16), initramfs $(sha256sum <"$initramfs" | cut -c1-16)"
 
 # 1.
@@ -83,11 +83,11 @@ same "console output" serial "$out/invisible.tsv"
 same "branch count" branches "$out/invisible.tsv"
 same "instruction count" instructions "$out/invisible.tsv"
 same "memory hash" memory "$out/invisible.tsv"
-# "detvm-snapshot: branch B to DIR in T ms (N bytes of state), A ms after start":
+# "seedvm-snapshot: branch B to DIR in T ms (N bytes of state), A ms after start":
 # the boot reached B after A ms less the time the earlier snapshots took.
 while read -r b took cold; do
 	say "  snapshot at branch $b: taken in $took ms; the boot got there in $cold ms"
-done < <(awk '/^detvm-snapshot:/ { print $3, $7, $13 - $7 - spent; spent += $7 }' "$out/straight.summary")
+done < <(awk '/^seedvm-snapshot:/ { print $3, $7, $13 - $7 - spent; spent += $7 }' "$out/straight.summary")
 for p in "${points[@]}"; do
 	say "  snapshot $p: memory $(stat -c %s "$out/snaps/$p/memory") bytes ($(du -k "$out/snaps/$p/memory" | cut -f1) KiB on disk), state $(stat -c %s "$out/snaps/$p/state") bytes"
 done
@@ -107,7 +107,7 @@ for p in "${points[@]}"; do
 		ends_like "p$p-$i" straight
 	done
 	stop_hog
-	times=$(for i in $(seq 1 "$resumes"); do sed -n 's/^detvm-resume: .* in \([0-9]*\) ms$/\1/p' "$out/r$p-$i.summary"; done | sort -n)
+	times=$(for i in $(seq 1 "$resumes"); do sed -n 's/^seedvm-resume: .* in \([0-9]*\) ms$/\1/p' "$out/r$p-$i.summary"; done | sort -n)
 	say "  snapshot $p: $((resumes + perturbed)) continuations checked; resume took $(head -1 <<<"$times")-$(tail -1 <<<"$times") ms; host exits in the perturbed ones: $(for i in $(seq 1 "$perturbed"); do field host_exits "p$p-$i"; done | tr '\n' ' ')"
 done
 
@@ -168,12 +168,12 @@ say "  stalls in the fresh runs: $(field stalls fresh-stalls-1); trace differs f
 # 6.
 say ""
 say "6. refusals"
-refused() { # LABEL EXPECTED_TEXT SNAPSHOT [KERNEL [detvm resume options...]]
+refused() { # LABEL EXPECTED_TEXT SNAPSHOT [KERNEL [seedvm resume options...]]
 	local status=0 label=$1 expected=$2 snap=$3 with=${4:-$kernel}
 	shift $(($# < 4 ? $# : 4))
 	"$vmm" resume --kernel "$with" --snapshot "$snap" --cpu "$cpu" "$@" >/dev/null 2>"$out/refused.err" || status=$?
 	if [ "$status" -ne 0 ] && grep -q "$expected" "$out/refused.err"; then
-		say "  $label: refused ($(sed 's/^detvm: error: //' "$out/refused.err" | cut -c1-110))"
+		say "  $label: refused ($(sed 's/^seedvm: error: //' "$out/refused.err" | cut -c1-110))"
 	else
 		fail "$label was not refused as expected (exit $status): $(cat "$out/refused.err")"
 	fi

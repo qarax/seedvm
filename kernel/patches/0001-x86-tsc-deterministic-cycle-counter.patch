@@ -1,6 +1,6 @@
 x86/tsc: return a guest-local counter from rdtsc() and rdtsc_ordered()
 
-Ring 0 must never execute RDTSC or RDTSCP under the detvm deterministic
+Ring 0 must never execute RDTSC or RDTSCP under the seedvm deterministic
 VMM: stock KVM cannot trap them, and the value is host time. Every in-kernel
 user goes through rdtsc() or rdtsc_ordered() (get_cycles() and
 random_get_entropy() call rdtsc() unconditionally because CONFIG_X86_TSC is
@@ -27,28 +27,28 @@ diff -Naur a/arch/x86/include/asm/tsc.h b/arch/x86/include/asm/tsc.h
  }
 +#else /* !BUILD_VDSO */
 +/*
-+ * detvm: the counter counts reads, not time. Time comes from the detvm
++ * seedvm: the counter counts reads, not time. Time comes from the seedvm
 + * clocksource; the TSC is hidden from CPUID, so the TSC clocksource, TSC
 + * calibration and TSC-based delays never run.
 + */
-+extern u64 detvm_cycles;
++extern u64 seedvm_cycles;
 +
-+static __always_inline u64 detvm_next_cycle(void)
++static __always_inline u64 seedvm_next_cycle(void)
 +{
 +	u64 val = 1;
 +
-+	asm volatile("lock xaddq %0, %1" : "+r" (val), "+m" (detvm_cycles) : : "memory");
++	asm volatile("lock xaddq %0, %1" : "+r" (val), "+m" (seedvm_cycles) : : "memory");
 +	return val + 1;
 +}
 +
 +static __always_inline u64 rdtsc(void)
 +{
-+	return detvm_next_cycle();
++	return seedvm_next_cycle();
 +}
 +
 +static __always_inline u64 rdtsc_ordered(void)
 +{
-+	return detvm_next_cycle();
++	return seedvm_next_cycle();
 +}
 +#endif /* BUILD_VDSO */
  
@@ -61,8 +61,8 @@ diff -Naur a/arch/x86/kernel/tsc.c b/arch/x86/kernel/tsc.c
  unsigned int __read_mostly tsc_khz;
  EXPORT_SYMBOL(tsc_khz);
  
-+/* detvm: what rdtsc() and rdtsc_ordered() return instead of the TSC. */
-+u64 detvm_cycles;
++/* seedvm: what rdtsc() and rdtsc_ordered() return instead of the TSC. */
++u64 seedvm_cycles;
 +
  #define KHZ	1000
  

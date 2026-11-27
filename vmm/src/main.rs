@@ -1,4 +1,4 @@
-//! detvm: a deterministic VMM for a single-vCPU Linux guest on stock KVM.
+//! seedvm: a deterministic VMM for a single-vCPU Linux guest on stock KVM.
 
 mod block;
 mod boot;
@@ -28,15 +28,15 @@ use anyhow::{Context, Result, bail};
 use crate::schedule::StallPlan;
 
 const USAGE: &str = "usage:
-  detvm run --kernel VMLINUX --initramfs CPIO --seed N [--memory MIB] [--disk IMAGE] [--cpu N]
+  seedvm run --kernel VMLINUX --initramfs CPIO --seed N [--memory MIB] [--disk IMAGE] [--cpu N]
             [--probe-gap BRANCHES] [--snapshot-at BRANCH,...] [--snapshots DIR]
             [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE] [--append ARGS]
-  detvm resume --kernel VMLINUX --snapshot DIR [--disk IMAGE] [--cpu N] [--snapshot-at BRANCH,...]
+  seedvm resume --kernel VMLINUX --snapshot DIR [--disk IMAGE] [--cpu N] [--snapshot-at BRANCH,...]
             [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE]
-  detvm diff LOG_A LOG_B
-  detvm memdiff DUMP_A DUMP_B
-  detvm console LOG
-  detvm exits LOG";
+  seedvm diff LOG_A LOG_B
+  seedvm memdiff DUMP_A DUMP_B
+  seedvm console LOG
+  seedvm exits LOG";
 
 fn parse_stalls(value: &str) -> Result<StallPlan> {
     let parts: Vec<&str> = value.split(':').collect();
@@ -112,7 +112,7 @@ fn real_main() -> Result<ExitCode> {
                 None => "none".to_string(),
             };
             eprintln!(
-                "detvm: exits={} host_exits={} trace={} trace_without_stops={} branches={} instructions={} vtime_ns={} \
+                "seedvm: exits={} host_exits={} trace={} trace_without_stops={} branches={} instructions={} vtime_ns={} \
                  skipped_ns={} memory={} disk={} console_from={} wall_ms={} {}",
                 s.exits,
                 s.host_exits,
@@ -158,7 +158,7 @@ fn main() -> ExitCode {
     match real_main() {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("detvm: error: {e:#}");
+            eprintln!("seedvm: error: {e:#}");
             ExitCode::from(2)
         }
     }
