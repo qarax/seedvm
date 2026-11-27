@@ -1,0 +1,9 @@
+# The packages the root image adds to Alpine's minirootfs (rootfs/resolve.py
+# pins them and their dependencies in rootfs/lock).
+postgresql18
+postgresql18-client
+postgresql18-contrib
+sqlite
+etcd
+etcd-ctl
+python3
