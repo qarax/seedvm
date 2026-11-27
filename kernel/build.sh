@@ -61,7 +61,8 @@ fi
 # Reproducible: the guest prints these in its banner.
 export KBUILD_BUILD_USER=seedvm KBUILD_BUILD_HOST=seedvm KBUILD_BUILD_VERSION=1
 export KBUILD_BUILD_TIMESTAMP="Thu Sep 25 00:00:00 UTC 2025"
-jobs=${CAPPED_JOBS:-${CARGO_BUILD_JOBS:-2}}
+# As many jobs as a Cargo build would use, or one per core.
+jobs=${CARGO_BUILD_JOBS:-$(nproc)}
 make -C "$src" O="$build" ARCH=x86_64 KCONFIG_ALLCONFIG="$here/seedvm.config" allnoconfig >/dev/null
 
 # Every option the fragment sets must be in .config as written, and every
