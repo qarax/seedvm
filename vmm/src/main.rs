@@ -30,7 +30,7 @@ use crate::schedule::StallPlan;
 
 const USAGE: &str = "usage:
   seedvm run --kernel VMLINUX --initramfs CPIO --seed N [--memory MIB] [--disk IMAGE] [--cpu N]
-            [--probe-gap BRANCHES] [--snapshot-at BRANCH,...] [--snapshots DIR]
+            [--timer-slack NS] [--probe-gap BRANCHES] [--snapshot-at BRANCH,...] [--snapshots DIR]
             [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE] [--append ARGS]
   seedvm resume --kernel VMLINUX --snapshot DIR [--disk IMAGE] [--cpu N] [--snapshot-at BRANCH,...]
             [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE]
@@ -52,6 +52,7 @@ fn parse_stalls(value: &str) -> Result<StallPlan> {
 fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm::RunArgs> {
     let (mut kernel, mut initramfs, mut seed, mut snapshot) = (None, None, None, None);
     let (mut probe_gap, mut append, mut memory_mib) = (None, String::new(), 256u64);
+    let mut timer_slack = timer::DEFAULT_SLACK;
     let mut run = vmm::RunArgs {
         start: vmm::Start::Resume { snapshot: PathBuf::new() },
         kernel: PathBuf::new(),
@@ -78,6 +79,15 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm
             (false, "--seed") => seed = Some(value()?.parse().context("--seed")?),
             (false, "--append") => append = value()?,
             (false, "--probe-gap") => probe_gap = Some(value()?.parse().context("--probe-gap")?),
+            (false, "--timer-slack") => {
+                timer_slack = value()?.parse().context("--timer-slack")?;
+                if timer_slack > timer::MAX_SLACK {
+                    bail!("--timer-slack is at most {} ns", timer::MAX_SLACK);
+                }
+            }
+            (true, "--timer-slack") => {
+                bail!("--timer-slack belongs to the run: a resume continues with its snapshot's")
+            }
             (_, "--snapshot-at") => {
                 run.snapshot_at =
                     value()?.split(',').map(|b| b.parse().context("--snapshot-at")).collect::<Result<Vec<u64>>>()?
@@ -96,6 +106,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm
             append,
             probe_gap,
             memory: memory_mib << 20,
+            timer_slack,
         }
     };
     Ok(run)
@@ -114,7 +125,7 @@ fn real_main() -> Result<ExitCode> {
             };
             eprintln!(
                 "seedvm: exits={} host_exits={} trace={} trace_without_stops={} branches={} instructions={} vtime_ns={} \
-                 skipped_ns={} memory={} disk={} console_from={} wall_ms={} {}",
+                 skipped_ns={} timer_slack_ns={} memory={} disk={} console_from={} wall_ms={} {}",
                 s.exits,
                 s.host_exits,
                 blake3::Hash::from(s.trace).to_hex(),
@@ -123,6 +134,7 @@ fn real_main() -> Result<ExitCode> {
                 s.instructions,
                 s.vtime,
                 s.skipped,
+                s.timer_slack,
                 s.memory.to_hex(),
                 disk,
                 s.console_from,

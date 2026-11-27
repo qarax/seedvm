@@ -97,10 +97,11 @@ pub fn port_class(port: u16) -> ExitClass {
 }
 
 impl Machine {
-    pub fn new(block: Option<VirtioBlk>) -> Self {
+    /// `timer_slack`: how late the event timer may fire (timer.rs).
+    pub fn new(block: Option<VirtioBlk>, timer_slack: u64) -> Self {
         Machine {
             pic: Pic::new(),
-            timer: EventTimer::default(),
+            timer: EventTimer::new(timer_slack),
             cmos: Cmos::default(),
             serial: Serial::new(IrqEdge::default(), Console { out: stdout(), written: 0 }),
             block,
@@ -169,16 +170,29 @@ impl Machine {
         Ok(Machine { pic, timer, cmos, serial, block })
     }
 
-    /// Fires every timer event due by virtual time `now`.
-    pub fn advance(&mut self, now: u64) {
-        if self.timer.advance(now) {
+    /// Fires the timer if virtual time `now` has reached its deadline;
+    /// returns the deadline when it fired.
+    pub fn advance(&mut self, now: u64) -> Option<u64> {
+        let fired = self.timer.advance(now);
+        if fired.is_some() {
             self.pic.pulse(TIMER_IRQ);
         }
+        fired
     }
 
-    /// Virtual time of the next timer event, if any is armed.
+    /// Virtual time of the next timer deadline, if the timer is armed.
     pub fn next_deadline(&self) -> Option<u64> {
         self.timer.next_deadline()
+    }
+
+    /// The latest the armed timer may fire: where the guest must be stopped
+    /// for it if it causes no exit before.
+    pub fn latest_timer_expiry(&self) -> Option<u64> {
+        self.timer.latest_expiry()
+    }
+
+    pub fn timer_slack(&self) -> u64 {
+        self.timer.slack()
     }
 
     fn forward_serial_irq(&mut self) {

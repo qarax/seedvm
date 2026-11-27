@@ -3,7 +3,7 @@
 //! The core invariant: guest-visible state changes only at guest-caused exits
 //! (port I/O, HLT, an interrupt window opening, MSR accesses) and at exact
 //! stops, where the guest's branch count reaches a target from the schedule
-//! (a timer deadline, a probe, a stall or a snapshot). When KVM_RUN returns
+//! (a timer's latest expiry, a probe, a stall or a snapshot). When KVM_RUN returns
 //! for a host reason (a signal, or a single-step on the way to a stop), the
 //! loop re-enters the guest having changed nothing it can see.
 //!
@@ -75,6 +75,8 @@ pub enum Start {
         probe_gap: Option<u64>,
         /// Guest RAM in bytes.
         memory: u64,
+        /// How late the event timer may fire, in virtual nanoseconds.
+        timer_slack: u64,
     },
     Resume {
         snapshot: PathBuf,
@@ -111,6 +113,8 @@ pub struct Summary {
     pub instructions: u64,
     pub vtime: u64,
     pub skipped: u64,
+    /// How late the event timer may fire (the machine's, from the boot).
+    pub timer_slack: u64,
     pub memory: blake3::Hash,
     /// The disk overlay's hash and its flushed and unflushed block counts.
     pub disk: Option<(blake3::Hash, usize, usize)>,
@@ -307,6 +311,56 @@ impl StopStats {
     }
 }
 
+/// Where the timer fired, for the host-side statistics.
+#[derive(Clone, Copy)]
+enum Fired {
+    /// At a guest-caused exit at or after its deadline.
+    Exit,
+    /// At the exact stop at its latest expiry.
+    Stop,
+    /// The guest was idle, and virtual time skipped to the deadline.
+    Idle,
+    /// A stall carried virtual time past the deadline.
+    Stall,
+}
+
+/// When the timer fired relative to its deadline (host-side statistics; none
+/// of it is guest-visible).
+#[derive(Default)]
+struct TimerStats {
+    /// Counts by `Fired`.
+    places: [u64; 4],
+    /// How late it fired, in virtual nanoseconds, each time but when idle
+    /// (which is never late).
+    late: Vec<u64>,
+}
+
+impl TimerStats {
+    /// `deadline` is what `Machine::advance` returned at virtual time `now`.
+    fn note(&mut self, place: Fired, deadline: Option<u64>, now: u64) {
+        let Some(deadline) = deadline else { return };
+        self.places[place as usize] += 1;
+        if !matches!(place, Fired::Idle) {
+            self.late.push(now - deadline);
+        }
+    }
+
+    fn summary(&mut self) -> String {
+        self.late.sort_unstable();
+        let late = &self.late;
+        let us =
+            |p: usize| late.get((late.len() * p / 100).min(late.len().saturating_sub(1))).map_or(0, |ns| ns / 1000);
+        let [exits, stops, idle, stalls] = self.places;
+        format!(
+            "timer_fired=exits:{exits},stops:{stops},idle:{idle},stalls:{stalls} timer_late_us=p50:{},p90:{},p99:{},max:{}",
+            us(50),
+            us(90),
+            us(99),
+            late.last().map_or(0, |ns| ns / 1000)
+        )
+    }
+}
+
 /// Everything of the VMM's that shapes what the guest does next: what a
 /// snapshot saves besides the vCPU and memory.
 struct World {
@@ -394,7 +448,7 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
     let mut wall = WallTime::new();
     pin_to_cpu(args.cpu)?;
     let (vm, mut world) = match &args.start {
-        Start::Boot { initramfs, seed, append, probe_gap, memory } => {
+        Start::Boot { initramfs, seed, append, probe_gap, memory, timer_slack } => {
             let disk = open_disk(args.disk.as_deref(), &mut wall)?;
             let (disk, image) = disk.unzip();
             let vm = create_vm(&args.kernel, boot::anonymous_memory(*memory)?, image)?;
@@ -405,7 +459,7 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
             let entry = boot::load(&vm.memory, &args.kernel, initramfs, &line, rng_seed)?;
             boot::setup_vcpu(&vm.vcpu, entry)?;
             let mut world = World {
-                machine: Machine::new(disk.map(VirtioBlk::new)),
+                machine: Machine::new(disk.map(VirtioBlk::new), *timer_slack),
                 clock: VirtualClock::default(),
                 schedule: Schedule::new(rng, *probe_gap, args.stalls),
                 trace: Trace::new(),
@@ -469,6 +523,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     let mut stepper = Stepper::new(world.entry_points);
     let mut counters = GuestCounters::open(world.counts)?;
     let mut stats = StopStats::default();
+    let mut timers = TimerStats::default();
     let mut host_exits = 0u64;
     // What the host time since the guest last left KVM_RUN goes to.
     let mut tail = Phase::Host;
@@ -477,8 +532,9 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     loop {
         let World { machine, clock, schedule, trace, counts, .. } = &mut world;
         // The next stop, and how to get there: freely with the alarm armed, or
-        // single-stepping once it is within MARGIN.
-        let timer_target = machine.next_deadline().map(|d| clock.branch_target(d));
+        // single-stepping once it is within MARGIN. The timer's stop is at its
+        // latest expiry; a guest exit at or after its deadline fires it before.
+        let timer_target = machine.latest_timer_expiry().map(|d| clock.branch_target(d));
         let target = schedule.next(timer_target);
         if let Some(t) = target
             && t <= counts.branches
@@ -516,10 +572,10 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
             Err(e) => return Err(e).with_context(|| format!("KVM_RUN after exit #{}", trace.exits())),
             Ok(VcpuExit::Debug(debug)) => Exit::Debug(debug.dr6),
             Ok(exit) => {
-                machine.advance(now);
+                timers.note(Fired::Exit, machine.advance(now), now);
                 let handled = handle_exit(exit, machine, &memory, now);
                 // An event the guest armed for no later than now is due now.
-                machine.advance(now);
+                timers.note(Fired::Exit, machine.advance(now), now);
                 Exit::Guest(handled)
             }
         };
@@ -600,13 +656,19 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         let main = match event {
             Event::Guest(access, effect) => Some((access, effect)),
             Event::WindowOpen => {
-                machine.advance(now);
+                timers.note(Fired::Exit, machine.advance(now), now);
                 Some((Access::bare(ExitKind::IrqWindowOpen), Effect::None))
             }
             Event::Stop => {
-                machine.advance(now);
                 let at = counts.branches;
-                let mut reasons = if timer_target == Some(at) { STOP_TIMER } else { 0 };
+                let mut reasons = 0;
+                // Only the timer's own stop and a stall may fire the timer: a
+                // probe or snapshot stop between its deadline and its latest
+                // expiry must leave it be, or the stop would be visible.
+                if timer_target == Some(at) {
+                    reasons |= STOP_TIMER;
+                    timers.note(Fired::Stop, machine.advance(now), now);
+                }
                 let mut stalled = 0;
                 for due in schedule.take(at) {
                     match due {
@@ -619,7 +681,8 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                             stats.stalls += 1;
                             clock.stall(ns);
                             stalled += ns;
-                            machine.advance(clock.now(at));
+                            let after = clock.now(at);
+                            timers.note(Fired::Stall, machine.advance(after), after);
                         }
                         Due::Snapshot => snapshot_here = true,
                     }
@@ -663,7 +726,8 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                     anyhow!("the guest is idle with no timer armed at rip {:#x} (exit #{})", regs.rip, trace.exits())
                 })?;
                 data = clock.skip_to(counts.branches, deadline);
-                machine.advance(clock.now(counts.branches));
+                let after = clock.now(counts.branches);
+                timers.note(Fired::Idle, machine.advance(after), after);
             }
             let injected = if machine.pic.has_request() && ready {
                 let vector = machine.pic.acknowledge();
@@ -725,6 +789,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     wall.charge(tail);
     let ending = Instant::now();
     let World { trace, counts, clock, machine, .. } = world;
+    let timer_slack = machine.timer_slack();
     let disk = machine.block.as_ref().map(|b| {
         let (flushed, pending) = b.disk.written();
         (b.disk.overlay_hash(), flushed, pending)
@@ -740,7 +805,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     let s = &stepper.stats;
     let host = format!(
         "stops={} probes={} stalls={} snapshots={} landings={} {} steps={} steps_per_stop={} us_per_stop={} rearms={} \
-         entry_stops={} tf_scrubbed={} pushf_fixed={} {}",
+         entry_stops={} tf_scrubbed={} pushf_fixed={} {} {}",
         stats.stops,
         stats.probes,
         stats.stalls,
@@ -754,6 +819,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         s.entries,
         s.scrubbed,
         s.pushf,
+        timers.summary(),
         wall.summary()
     );
     Ok(Summary {
@@ -765,6 +831,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         instructions: counts.instructions,
         vtime: clock.now(counts.branches),
         skipped: clock.skipped(),
+        timer_slack,
         memory,
         disk,
         console_from,

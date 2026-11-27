@@ -84,6 +84,9 @@ and where the wall time went (`startup_ms`, of which `image_hash_ms`
 checking the disk image; `guest_ms` running freely; `stops_ms` in exact
 stops; `exits_ms` handling the guest's exits, with `exit_us` breaking them
 down by device as `device:count:microseconds`; `end_ms` hashing at the end).
+`timer_fired` counts where timer interrupts fired (at a guest exit, at an
+exact stop, when the guest idled, at a stall) and `timer_late_us` how late
+they came.
 
 ## Running real software
 
@@ -116,6 +119,7 @@ the guest wrote.
 | `--memory MIB` | Guest RAM (default 256, at most 3072). |
 | `--disk IMAGE` | A disk with this base image, which is never written. A resume must be given the snapshot's. |
 | `--cpu N` | Host core to pin the guest to (default 2). |
+| `--timer-slack NS` | How late a timer interrupt may come, in nanoseconds of virtual time (default 1000000, 1 ms; at most 1 s). 0 makes every timer deadline an exact stop. Part of the run: a resume continues with its snapshot's. |
 | `--snapshot-at B,...` | Stop at these branch counts (on run or resume: a snapshot carries none). |
 | `--snapshots DIR` | Save a snapshot at each of those stops, in `DIR/<branch count>`. |
 | `--stalls SEED:GAP:MAX_NS` | Inject stalls about every `GAP` branches, each up to `MAX_NS` of virtual time, chosen by `SEED`. |
@@ -147,7 +151,8 @@ A snapshot is a directory holding guest memory (a sparse file), the disk
 overlay if the run has a disk, and a small state file. Resuming never modifies
 it, and a run with a disk is resumed with `--disk` and the same base image. A
 snapshot only resumes with the kernel image, disk image and CPU features it was
-taken with; anything else is refused with a message saying what differs.
+taken with; anything else is refused with a message saying what differs. It
+carries the run's timer slack, so a resume cannot change it.
 
 ## When two runs differ
 
@@ -170,6 +175,12 @@ Record both runs with `--log`, then:
   at exits the guest itself causes, or at an exact branch count. To stop at an
   exact count, the counter interrupts the guest slightly early and the VMM
   single-steps the rest of the way (`vmm/src/exact.rs`).
+- **Timers may fire a little late.** Once a timer's deadline has passed, it
+  fires at the next exit the guest causes; only if the guest runs on without
+  one for the timer slack does the VMM stop it exactly there. Exits come at
+  the same points of the guest's execution in every run, so this is as
+  deterministic as stopping at the deadline, and much cheaper: most deadlines
+  then cost no stop at all. An idle guest still skips exactly to the deadline.
 - **No host clock or host randomness.** The guest kernel is patched so it never
   reads the CPU's timestamp counter; when a program reads it (the Go runtime
   does), the kernel answers with virtual time. The CPU's random-number
@@ -215,8 +226,9 @@ The soak takes hours.
 - No network device: programs in the guest talk over loopback only.
 - Debugging inside the guest (ptrace single-step, hardware watchpoints) is not
   supported and stops the VMM with an error. So does 32-bit guest code.
-- Each exact stop costs about 8 ms of host time, which makes a CPU-bound guest
-  markedly slower than one without stops.
+- Each exact stop costs 6 to 9 ms of host time. A guest that computes for long
+  stretches without exits (CPU-bound code) turns most timer deadlines into
+  stops, which makes it markedly slower than one that makes exits often.
 - Snapshots are tied to the kernel image, the disk image and the host CPU model.
 - Virtual time comes from one hardware counter. On the tested CPU, two
   counters on the same event were seen to disagree by a branch at certain
