@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Unmodified programs from the root filesystem (rootfs/build.sh), run by the
+# guest init as detvm.workload=NAME.
+#
+#   scripts/workloads.sh [RUNS]      (RUNS same-seed runs per workload,
+#                                     default 20; PERTURBED, default 2)
+#
+# Needs what experiment.sh needs. Everything lands in out/workloads/, the
+# verdicts in out/workloads/report.txt.
+#
+#   0. The root image is built twice (rootfs/build.sh); the builds must be
+#      byte-identical.
+#   1. For each workload, RUNS boots with seed 1, and PERTURBED more while a
+#      busy loop shares the core and the VMM is stopped and continued: the
+#      trace, console output, guest memory and disk overlay at power-off must
+#      be identical, and the workload must exit with status 0. Boots with
+#      seeds 2 and 3 must change the workload's own output (what it prints
+#      from its randomness). Each workload's cost is reported: virtual
+#      seconds, wall seconds, exits, stops.
+#   2. A snapshot in the middle of pgbench resumes, in fresh processes
+#      (quiet and perturbed), to the straight run's end, disk overlay
+#      included; continuations with one stall seed agree, with another they
+#      differ; the snapshot's files do not change.
+set -euo pipefail
+
+runs=${1:-20}
+perturbed=${PERTURBED:-2}
+cpu=${DETVM_CPU:-2}
+out=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/out/workloads
+rm -rf "$out"
+mkdir -p "$out"
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+: >"$report"
+rootfs=$repo/out/rootfs.ext4
+
+# NAME:MEMORY_MIB
+workloads=(sqlite:512 postgres:1024 etcd:1536 python:512)
+
+say "detvm workloads, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu"
+
+# 0.
+"$repo/rootfs/build.sh" >/dev/null
+first=$(sha256sum <"$rootfs" | cut -d' ' -f1)
+"$repo/rootfs/build.sh" >/dev/null
+second=$(sha256sum <"$rootfs" | cut -d' ' -f1)
+say ""
+if [ "$first" = "$second" ]; then
+	say "0. two builds of the root image are byte-identical ($first)"
+else
+	fail "two builds of the root image differ ($first, $second)"
+fi
+say "kernel $(sha256sum <"$kernel" | cut -c1-16), initramfs $(sha256sum <"$initramfs" | cut -c1-16), root image ${second:0:16}"
+
+# app_output NAME RUN: what the workload printed about its own results.
+app_output() {
+	grep -E "^($1 |pgbench: setting random seed)" "$out/$2.serial" || true
+}
+
+# 1.
+for w in "${workloads[@]}"; do
+	name=${w%%:*}
+	opts=(--memory "${w##*:}" --disk "$rootfs" --append "detvm.workload=$name")
+	table=$out/$name.tsv
+	for i in $(seq 1 "$runs"); do
+		boot "$name-$i" 1 "${opts[@]}"
+		row "$name-$i" >>"$table"
+	done
+	start_hog
+	for i in $(seq 1 "$perturbed"); do
+		perturbed_boot "$name-p$i" 1 "${opts[@]}"
+		row "$name-p$i" >>"$table"
+	done
+	stop_hog
+	for seed in 2 3; do
+		boot "$name-seed$seed" "$seed" "${opts[@]}"
+	done
+	say ""
+	say "1. $name ($runs runs and $perturbed perturbed, seed 1, ${w##*:} MiB)"
+	if ! grep -q "workload $name exited with status 0" "$out/$name-1.serial"; then
+		fail "$name did not exit with status 0: $(grep 'workload .* exited' "$out/$name-1.serial")"
+	fi
+	same "trace" trace "$table"
+	same "console output" serial "$table"
+	same "memory at power-off" memory "$table"
+	same "disk overlay at power-off" disk "$table"
+	same "exits" exits "$table"
+	same "branches" branches "$table"
+	outputs=$(for r in "$name-1" "$name-seed2" "$name-seed3"; do app_output "$name" "$r" | sha256sum; done | sort -u | wc -l)
+	say "  seeds 1, 2, 3: $outputs distinct workload outputs"
+	if [ "$outputs" -ne 3 ]; then
+		fail "$name's output does not change with the boot seed"
+	fi
+	while read -r line; do
+		say "    seed 1: $line"
+	done < <(app_output "$name" "$name-1" | head -8)
+	vtime=$(field vtime_ns "$name-1")
+	wall=$(field wall_ms "$name-1")
+	say "  cost: $(awk -v v="$vtime" 'BEGIN { printf "%.3f", v / 1e9 }') virtual seconds ($(awk -v v="$(field skipped_ns "$name-1")" 'BEGIN { printf "%.3f", v / 1e9 }') of them idle, skipped) in $(awk -v w="$wall" 'BEGIN { printf "%.1f", w / 1e3 }') wall seconds;" \
+		"$(field exits "$name-1") exits, $(field stops "$name-1") stops, $(field disk_flushed "$name-1") disk blocks written;" \
+		"wall/virtual $(awk -v w="$wall" -v v="$vtime" 'BEGIN { printf "%.1f", w * 1e6 / v }')x"
+done
+
+# 2.
+opts=(--memory 1024 --disk "$rootfs")
+boot pg-ref 1 "${opts[@]}" --append detvm.workload=postgres --log "$out/pg-ref.log"
+"$vmm" console "$out/pg-ref.log" >"$out/pg-ref.console"
+rm -f "$out/pg-ref.log"
+line() { # TEXT: branch count at which the console line containing TEXT began
+	awk -F'\t' -v t="$1" 'index($3, t) { print $1; exit }' "$out/pg-ref.console"
+}
+mid=$((($(line 'starting vacuum...end.') + $(line 'transaction type:')) / 2))
+boot pg-straight 1 "${opts[@]}" --append detvm.workload=postgres --snapshot-at "$mid" --snapshots "$out/snaps"
+snap=$out/snaps/$mid
+say ""
+say "2. a snapshot in the middle of pgbench (branch $mid)"
+cat <(row pg-ref) <(row pg-straight) >"$out/pg-invisible.tsv"
+same "the snapshot stop is invisible: trace" trace "$out/pg-invisible.tsv"
+same "the snapshot stop is invisible: disk overlay" disk "$out/pg-invisible.tsv"
+say "  $(grep '^detvm-snapshot:' "$out/pg-straight.summary" | sed 's/^detvm-snapshot: //')"
+say "  files: memory $(du -k "$snap/memory" | cut -f1) KiB on disk, disk overlay $(stat -c %s "$snap/disk") bytes, state $(stat -c %s "$snap/state") bytes"
+(cd "$snap" && sha256sum ./*) >"$out/snap.sha256"
+for i in 1 2 3; do
+	resume "pg-r$i" "$snap" --disk "$rootfs"
+	ends_like "pg-r$i" pg-straight
+done
+start_hog
+perturbed_resume pg-p1 "$snap" --disk "$rootfs"
+ends_like pg-p1 pg-straight
+stop_hog
+say "  3 resumes and 1 perturbed end as the straight run did (trace, exits, branches, instructions, memory, disk overlay, console); resume took $(sed -n 's/^detvm-resume: .* in \([0-9]*\) ms$/\1/p' "$out/pg-r1.summary") ms"
+for name in s21-a s21-b s22; do
+	seed=${name%-*}
+	resume "$name" "$snap" --disk "$rootfs" --stalls "${seed#s}:5000000:3000000"
+done
+cat <(row s21-a) <(row s21-b) >"$out/s21.tsv"
+same "stall seed 21, two continuations: trace" trace "$out/s21.tsv"
+same "stall seed 21, two continuations: disk overlay" disk "$out/s21.tsv"
+same "stall seed 21, two continuations: console" serial "$out/s21.tsv"
+if [ "$(field trace s21-a)" = "$(field trace s22)" ] || cmp -s "$out/s21-a.serial" "$out/s22.serial"; then
+	fail "stall seeds 21 and 22 lead to the same continuation"
+else
+	say "  stall seeds 21 and 22 differ; pgbench reports: $(grep -h '^tps' "$out/s21-a.serial" "$out/s22.serial" "$out/pg-straight.serial" | cut -d' ' -f3 | paste -sd' ') tps (21, 22, no stalls)"
+fi
+if (cd "$snap" && sha256sum --quiet -c "$out/snap.sha256"); then
+	say "  the snapshot's files are byte-identical to what the straight run wrote"
+else
+	fail "a snapshot file changed"
+fi
+
+say ""
+if [ "$failed" -eq 0 ]; then
+	say "VERDICT: the workloads run deterministically"
+else
+	say "VERDICT: FAILURES (see above)"
+fi
+exit "$failed"

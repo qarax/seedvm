@@ -37,6 +37,8 @@ pub enum ExitKind {
     WrMsr = 6,
     /// An exact stop at a branch count; addr holds the STOP_* reasons.
     Stop = 7,
+    MmioRead = 8,
+    MmioWrite = 9,
 }
 
 impl ExitKind {
@@ -49,6 +51,8 @@ impl ExitKind {
             5 => ExitKind::RdMsr,
             6 => ExitKind::WrMsr,
             7 => ExitKind::Stop,
+            8 => ExitKind::MmioRead,
+            9 => ExitKind::MmioWrite,
             _ => bail!("unknown exit kind {code} in log"),
         })
     }
@@ -63,7 +67,7 @@ const REG_NAMES: [&str; 18] = [
 pub struct Record {
     pub seq: u64,
     pub kind: ExitKind,
-    /// Port or MSR index.
+    /// Port, MSR index or guest physical address.
     pub addr: u64,
     /// Access size in bytes (0 when there is no access).
     pub size: u64,

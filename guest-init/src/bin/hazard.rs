@@ -9,10 +9,12 @@
 //!   ptrace-step  a parent single-steps its child with ptrace
 //!   watchpoint   a parent sets a hardware watchpoint in its child
 //!
-//! This one detvm must handle, so the run must end with "survived":
+//! These detvm must handle, so the run must end with "survived":
 //!
 //!   movss        MOV SS (which holds a single-step trap past the next
 //!                instruction) before PUSHF, POPF and SYSCALL, in a loop
+//!   rdtsc        RDTSC in a loop: each read is a #GP the guest kernel
+//!                emulates with virtual time; the values must increase
 
 use std::arch::asm;
 
@@ -49,6 +51,20 @@ fn traced_child(body: fn(), trace: fn(libc::pid_t)) {
 
 static WATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// RDTSC, emulated by the guest kernel; the values must strictly increase.
+fn rdtsc_loop() {
+    let mut last = 0u64;
+    for i in 0..200_000u64 {
+        let (lo, hi): (u32, u32);
+        // SAFETY: reads EDX:EAX.
+        unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+        let now = u64::from(hi) << 32 | u64::from(lo);
+        assert!(now > last, "iteration {i}: RDTSC went from {last} to {now}");
+        last = now;
+    }
+    println!("hazard: rdtsc ended at {last}");
+}
+
 /// MOV SS in front of PUSHF, POPF and SYSCALL; the trap flag must never show.
 fn mov_ss() {
     for i in 0..2_000_000u64 {
@@ -75,6 +91,7 @@ fn main() {
     match test.as_str() {
         "tf" => set_tf(),
         "movss" => mov_ss(),
+        "rdtsc" => rdtsc_loop(),
         "ptrace-step" => traced_child(
             || {
                 std::hint::black_box(1 + 1);

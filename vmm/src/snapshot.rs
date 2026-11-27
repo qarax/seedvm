@@ -1,13 +1,16 @@
 //! Snapshots, taken at an exact stop: everything a run needs to continue in
 //! a fresh process as though it had never stopped.
 //!
-//! A snapshot is a directory with two files. `memory` is guest RAM, byte
-//! for byte (a sparse file: zero pages are holes); a resume maps it privately
-//! (copy on write), so any number of continuations share it and none changes
-//! it. Nothing is fsynced: a host crash can lose a snapshot. `state` is the format
-//! version, the environment the snapshot is valid in (the kernel image, the
-//! guest CPUID, virtual-time and memory constants), the hash of `memory`,
-//! the vCPU, and the VMM's state (encoded by vmm.rs).
+//! A snapshot is a directory. `memory` is guest RAM, byte for byte (a sparse
+//! file: zero pages are holes); a resume maps it privately (copy on write),
+//! so any number of continuations share it and none changes it. `disk`, when
+//! the run has a disk, is its overlay (the base image stays where it is, and
+//! every continuation starts from its own copy of the overlay). `state` is
+//! the format version, the environment the snapshot is valid in (the kernel
+//! image, the guest CPUID, virtual-time constants, the memory size, the
+//! disk's base image), the hashes of `memory` and `disk`, the vCPU, and the
+//! VMM's state (encoded by vmm.rs). Nothing is fsynced: a host crash can lose
+//! a snapshot.
 //!
 //! The vCPU is what KVM lets userspace get and set: general, special and
 //! debug registers, the XSAVE area and XCRs, vCPU events, the MP state, and
@@ -36,7 +39,8 @@ use vm_memory::{
     Address, FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, GuestRegionMmap,
 };
 
-use crate::boot::MEMORY_SIZE;
+use crate::block::BaseImage;
+use crate::boot;
 use crate::codec::{Dec, Enc};
 use crate::msr;
 use crate::vtime::NS_PER_BRANCH;
@@ -51,16 +55,19 @@ pub struct Identity {
     cpuid: Vec<kvm_cpuid_entry2>,
     ns_per_branch: u64,
     memory_size: u64,
+    /// The disk's base image, when the run has a disk.
+    disk: Option<BaseImage>,
 }
 
 impl Identity {
-    pub fn new(kernel: &Path, cpuid: &CpuId) -> Result<Self> {
+    pub fn new(kernel: &Path, cpuid: &CpuId, memory_size: u64, disk: Option<BaseImage>) -> Result<Self> {
         let image = fs::read(kernel).with_context(|| format!("reading {}", kernel.display()))?;
         Ok(Identity {
             kernel: *blake3::hash(&image).as_bytes(),
             cpuid: cpuid.as_slice().to_vec(),
             ns_per_branch: NS_PER_BRANCH,
-            memory_size: MEMORY_SIZE,
+            memory_size,
+            disk,
         })
     }
 
@@ -93,6 +100,13 @@ impl Identity {
                 here.memory_size
             );
         }
+        let image = |d: &Option<BaseImage>| match d {
+            Some(d) => format!("disk image {} ({} bytes)", blake3::Hash::from(d.hash).to_hex(), d.size),
+            None => "no disk".to_string(),
+        };
+        if self.disk != here.disk {
+            bail!("the snapshot was taken with {}, this run has {}", image(&self.disk), image(&here.disk));
+        }
         Ok(())
     }
 
@@ -104,12 +118,24 @@ impl Identity {
         }
         e.u64(self.ns_per_branch);
         e.u64(self.memory_size);
+        e.bool(self.disk.is_some());
+        if let Some(disk) = &self.disk {
+            e.bytes(&disk.hash);
+            e.u64(disk.size);
+        }
     }
 
     fn decode(d: &mut Dec) -> Result<Self> {
         let kernel = d.bytes()?.try_into().map_err(|_| anyhow::anyhow!("bad kernel hash in the snapshot"))?;
         let cpuid = (0..d.u64()?).map(|_| d.pod()).collect::<Result<_>>()?;
-        Ok(Identity { kernel, cpuid, ns_per_branch: d.u64()?, memory_size: d.u64()? })
+        let (ns_per_branch, memory_size) = (d.u64()?, d.u64()?);
+        let disk = if d.bool()? {
+            let hash = d.bytes()?.try_into().map_err(|_| anyhow::anyhow!("bad disk image hash in the snapshot"))?;
+            Some(BaseImage { hash, size: d.u64()? })
+        } else {
+            None
+        };
+        Ok(Identity { kernel, cpuid, ns_per_branch, memory_size, disk })
     }
 }
 
@@ -261,8 +287,16 @@ pub struct Saved {
     pub state_bytes: usize,
 }
 
-/// Writes a snapshot of everything to `dir`, which must not exist yet.
-pub fn save(dir: &Path, identity: &Identity, vcpu: &VcpuState, vmm: &[u8], memory: &GuestMemoryMmap) -> Result<Saved> {
+/// Writes a snapshot of everything to `dir`, which must not exist yet:
+/// `overlay` is the disk's, when the run has a disk.
+pub fn save(
+    dir: &Path,
+    identity: &Identity,
+    vcpu: &VcpuState,
+    vmm: &[u8],
+    memory: &GuestMemoryMmap,
+    overlay: Option<&[u8]>,
+) -> Result<Saved> {
     let started = Instant::now();
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -270,7 +304,7 @@ pub fn save(dir: &Path, identity: &Identity, vcpu: &VcpuState, vmm: &[u8], memor
     fs::create_dir(dir).with_context(|| format!("creating snapshot directory {}", dir.display()))?;
     // A sparse file: pages that are all zero stay holes, which read as zero.
     let file = File::create(dir.join("memory")).context("creating the snapshot memory file")?;
-    file.set_len(MEMORY_SIZE).context("sizing the snapshot memory file")?;
+    file.set_len(boot::memory_size(memory)).context("sizing the snapshot memory file")?;
     let mut chunk = vec![0u8; 1 << 20];
     for region in memory.iter() {
         let slice = region.as_volatile_slice().context("guest memory")?;
@@ -284,11 +318,15 @@ pub fn save(dir: &Path, identity: &Identity, vcpu: &VcpuState, vmm: &[u8], memor
             }
         }
     }
+    if let Some(overlay) = overlay {
+        fs::write(dir.join("disk"), overlay).context("writing the snapshot disk overlay")?;
+    }
     let mut e = Enc::default();
     e.0.extend_from_slice(MAGIC);
     e.u32(FORMAT_VERSION);
     identity.encode(&mut e);
     e.bytes(&memory_hash(memory)?);
+    e.bytes(&overlay.map_or(Vec::new(), |o| blake3::hash(o).as_bytes().to_vec()));
     vcpu.encode(&mut e);
     e.bytes(vmm);
     fs::write(dir.join("state"), &e.0).context("writing the snapshot state")?;
@@ -300,6 +338,8 @@ pub struct Loaded {
     pub vcpu: VcpuState,
     pub vmm: Vec<u8>,
     pub memory: GuestMemoryMmap,
+    /// The disk overlay, when the snapshot has a disk.
+    pub overlay: Option<Vec<u8>>,
 }
 
 /// Reads a snapshot and maps its memory privately. Refuses other format
@@ -316,6 +356,7 @@ pub fn load(dir: &Path) -> Result<Loaded> {
     }
     let identity = Identity::decode(&mut d)?;
     let expected: [u8; 32] = d.bytes()?.try_into().map_err(|_| anyhow::anyhow!("bad memory hash in the snapshot"))?;
+    let overlay_hash = d.bytes()?;
     let vcpu = VcpuState::decode(&mut d)?;
     let vmm = d.bytes()?.to_vec();
     d.finish()?;
@@ -335,7 +376,18 @@ pub fn load(dir: &Path) -> Result<Loaded> {
     if memory_hash(&memory)? != expected {
         bail!("{}/memory does not match the hash in its state file", dir.display());
     }
-    Ok(Loaded { identity, vcpu, vmm, memory })
+    let overlay = match (&identity.disk, overlay_hash) {
+        (None, []) => None,
+        (Some(_), hash) => {
+            let overlay = fs::read(dir.join("disk")).with_context(|| format!("reading {}/disk", dir.display()))?;
+            if blake3::hash(&overlay).as_bytes()[..] != *hash {
+                bail!("{}/disk does not match the hash in its state file", dir.display());
+            }
+            Some(overlay)
+        }
+        (None, _) => bail!("{} has a disk overlay hash but no disk", dir.display()),
+    };
+    Ok(Loaded { identity, vcpu, vmm, memory, overlay })
 }
 
 #[cfg(test)]

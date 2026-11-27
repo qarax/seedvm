@@ -1,0 +1,57 @@
+x86/traps: emulate user-space RDTSC from virtual time
+
+Patch 0002 sets CR4.TSD, so RDTSC in user space raises #GP, which Linux
+turns into SIGSEGV. Real programs execute RDTSC without asking CPUID first
+(the Go runtime's cputicks(), for one), so the #GP handler now emulates it:
+the result is virtual time in nanoseconds since boot, read from the detvm
+clocksource. The value is a function of the guest's own execution, so it
+is identical in every run, and it never reveals host time. RDTSCP and RDPID
+stay hidden from CPUID and keep raising #UD. The first few emulations are
+logged with the program's name, so a run shows which programs rely on it.
+
+--- a/arch/x86/kernel/traps.c	2026-11-27 09:37:34.123344108 +0200
++++ b/arch/x86/kernel/traps.c	2026-11-27 10:00:30.089765598 +0200
+@@ -789,6 +789,34 @@
+ 	force_sig(SIGSEGV);
+ }
+ 
++/*
++ * detvm: CR4.TSD (patch 0002) makes a user-space RDTSC fault with #GP. Real
++ * programs execute it without asking CPUID, so emulate it here: the value is
++ * virtual time in nanoseconds since boot, from the detvm clocksource, so it
++ * advances only with the guest's own execution and is the same in every run.
++ * RDTSCP and RDPID are hidden from CPUID and stay #UD.
++ */
++static bool detvm_emulate_rdtsc(struct pt_regs *regs)
++{
++	static unsigned int reported;
++	unsigned char insn[2];
++	u64 now;
++
++	if (copy_from_user(insn, (void __user *)regs->ip, sizeof(insn)) ||
++	    insn[0] != 0x0f || insn[1] != 0x31)
++		return false;
++	/* Name the first few programs that rely on it. */
++	if (reported < 8) {
++		reported++;
++		pr_info("detvm: emulated RDTSC for %s at %#lx\n", current->comm, regs->ip);
++	}
++	now = ktime_get_ns();
++	regs->ax = (u32)now;
++	regs->dx = now >> 32;
++	regs->ip += sizeof(insn);
++	return true;
++}
++
+ DEFINE_IDTENTRY_ERRORCODE(exc_general_protection)
+ {
+ 	char desc[sizeof(GPFSTR) + 50 + 2*sizeof(unsigned long) + 1] = GPFSTR;
+@@ -813,6 +841,9 @@
+ 	}
+ 
+ 	if (user_mode(regs)) {
++		if (detvm_emulate_rdtsc(regs))
++			goto exit;
++
+ 		if (fixup_iopl_exception(regs))
+ 			goto exit;

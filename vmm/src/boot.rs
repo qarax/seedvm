@@ -13,7 +13,9 @@ use linux_loader::loader::elf::Elf;
 use linux_loader::loader::{Cmdline, KernelLoader, load_cmdline};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
-pub const MEMORY_SIZE: u64 = 256 << 20;
+/// Guest RAM is one region from address 0 up to at most here; above it are
+/// the disk's registers and the TSS KVM needs.
+pub const MAX_MEMORY: u64 = 0xc000_0000;
 
 const GDT_ADDR: u64 = 0x500;
 const IDT_ADDR: u64 = 0x520;
@@ -33,9 +35,17 @@ const E820_RAM: u32 = 1;
 const SETUP_RNG_SEED: u32 = 9;
 pub const RNG_SEED_LEN: usize = 32;
 
-/// Anonymous, zero-filled guest RAM.
-pub fn anonymous_memory() -> Result<GuestMemoryMmap> {
-    GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), MEMORY_SIZE as usize)]).context("allocating guest memory")
+/// Anonymous, zero-filled guest RAM of `size` bytes.
+pub fn anonymous_memory(size: u64) -> Result<GuestMemoryMmap> {
+    if !(16 << 20..=MAX_MEMORY).contains(&size) || !size.is_multiple_of(1 << 20) {
+        bail!("guest memory must be a whole number of MiB from 16 MiB to {} MiB", MAX_MEMORY >> 20);
+    }
+    GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), size as usize)]).context("allocating guest memory")
+}
+
+/// The size of guest RAM.
+pub fn memory_size(memory: &GuestMemoryMmap) -> u64 {
+    memory.last_addr().raw_value() + 1
 }
 
 /// Makes `memory` the guest's RAM.
@@ -69,8 +79,10 @@ pub fn load(
     let loaded = Elf::load(memory, None, &mut image, Some(GuestAddress(HIGH_MEMORY)))
         .with_context(|| format!("loading {}", kernel.display()))?;
 
+    let size = memory_size(memory);
     let initrd = std::fs::read(initramfs).with_context(|| format!("reading {}", initramfs.display()))?;
-    let initrd_addr = (MEMORY_SIZE - initrd.len() as u64) & !0xfff;
+    // At the top of the first GiB, which the early kernel maps.
+    let initrd_addr = (size.min(1 << 30) - initrd.len() as u64) & !0xfff;
     if initrd_addr < loaded.kernel_end {
         bail!("the initramfs ({} bytes) does not fit above the kernel", initrd.len());
     }
@@ -100,7 +112,7 @@ pub fn load(
     params.hdr.ramdisk_size = initrd.len() as u32;
     params.hdr.setup_data = SETUP_DATA_ADDR;
     params.e820_table[0] = boot_e820_entry { addr: 0, size: EBDA_START, r#type: E820_RAM };
-    params.e820_table[1] = boot_e820_entry { addr: HIGH_MEMORY, size: MEMORY_SIZE - HIGH_MEMORY, r#type: E820_RAM };
+    params.e820_table[1] = boot_e820_entry { addr: HIGH_MEMORY, size: size - HIGH_MEMORY, r#type: E820_RAM };
     params.e820_entries = 2;
     memory.write_obj(params, GuestAddress(BOOT_PARAMS_ADDR)).context("writing boot_params")?;
 

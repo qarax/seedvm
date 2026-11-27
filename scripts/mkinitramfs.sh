@@ -22,6 +22,7 @@ nod /dev/console 0600 0 0 c 5 1
 nod /dev/null 0666 0 0 c 1 3
 nod /dev/urandom 0444 0 0 c 1 9
 dir /proc 0755 0 0
+dir /newroot 0755 0 0
 file /init $init 0755 0 0
 file /hazard $hazard 0755 0 0
 EOF

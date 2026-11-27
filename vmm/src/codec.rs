@@ -50,7 +50,7 @@ impl<'a> Dec<'a> {
         Dec { data }
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.data.len() < n {
             bail!("the snapshot state ends early");
         }

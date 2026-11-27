@@ -45,55 +45,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 : >"$report"
 base=(--append detvm.scale=1 --probe-gap "$probe_gap")
 
-fail() {
-	say "  FAILED: $*"
-	failed=1
-}
-
-resume() { # NAME SNAPSHOT [detvm resume options...]: a resume, checked like a boot
-	local name=$1 snap=$2 status=0
-	shift 2
-	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" "$@" \
-		>"$out/$name.serial" 2>"$out/$name.summary" || status=$?
-	check_boot "$name" "$status"
-}
-
-perturbed_resume() { # NAME SNAPSHOT: a resume while the VMM is stopped and continued
-	local name=$1 snap=$2 status=0 pid poker
-	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" \
-		>"$out/$name.serial" 2>"$out/$name.summary" &
-	pid=$!
-	(while kill -STOP "$pid" 2>/dev/null; do
-		sleep 0.002
-		kill -CONT "$pid" 2>/dev/null || true
-		sleep 0.005
-	done) &
-	poker=$!
-	wait "$pid" || status=$?
-	wait "$poker" || true
-	check_boot "$name" "$status"
-}
-
-field() { # KEY NAME
-	values "$1" <(row "$2")
-}
-
-# ends_like_straight NAME: the continuation NAME ended exactly as the straight
-# run did, with the console output the straight run had left at its start.
-ends_like_straight() {
-	local name=$1 key from
-	for key in trace exits branches instructions memory; do
-		if [ "$(field "$key" "$name")" != "$(field "$key" straight)" ]; then
-			fail "$name ends with $key $(field "$key" "$name"), the straight run with $(field "$key" straight)"
-			return
-		fi
-	done
-	from=$(field console_from "$name")
-	if ! tail -c +"$((from + 1))" "$out/straight.serial" | cmp -s - "$out/$name.serial"; then
-		fail "$name's console output is not the straight run's from byte $from on"
-	fi
-}
-
 say "detvm snapshot experiment, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu, probes every $probe_gap branches"
 say "kernel $(sha256sum <"$kernel" | cut -c1-16), initramfs $(sha256sum <"$initramfs" | cut -c1-16)"
 
@@ -148,12 +99,12 @@ say "3. $resumes resumes of each snapshot, and $perturbed perturbed"
 for p in "${points[@]}"; do
 	for i in $(seq 1 "$resumes"); do
 		resume "r$p-$i" "$out/snaps/$p"
-		ends_like_straight "r$p-$i"
+		ends_like "r$p-$i" straight
 	done
 	start_hog
 	for i in $(seq 1 "$perturbed"); do
 		perturbed_resume "p$p-$i" "$out/snaps/$p"
-		ends_like_straight "p$p-$i"
+		ends_like "p$p-$i" straight
 	done
 	stop_hog
 	times=$(for i in $(seq 1 "$resumes"); do sed -n 's/^detvm-resume: .* in \([0-9]*\) ms$/\1/p' "$out/r$p-$i.summary"; done | sort -n)
@@ -167,7 +118,7 @@ resume chain "$out/snaps/${points[0]}" --snapshot-at "$(
 	IFS=,
 	echo "${points[*]:1}"
 )" --snapshots "$out/chain"
-ends_like_straight chain
+ends_like chain straight
 for p in "${points[@]:1}"; do
 	if cmp -s "$out/chain/$p/state" "$out/snaps/$p/state" && cmp -s "$out/chain/$p/memory" "$out/snaps/$p/memory"; then
 		say "  snapshot $p taken again by the resumed run: byte-identical to the straight run's"
@@ -176,7 +127,7 @@ for p in "${points[@]:1}"; do
 	fi
 done
 resume chain-end "$out/chain/${points[2]}" --snapshots "$out/unasked"
-ends_like_straight chain-end
+ends_like chain-end straight
 say "  resuming the chain's snapshot ${points[2]} ends as the straight run did"
 if [ -e "$out/unasked" ]; then
 	fail "a resume with --snapshots but no --snapshot-at saved something"

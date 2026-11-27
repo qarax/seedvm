@@ -3,9 +3,13 @@
 //! nothing of the host). Retired instructions are counted the same way, for
 //! comparison only; they drive nothing.
 //!
-//! A third event on the same branch event is the alarm that makes exact
-//! stops possible (see exact.rs): it samples, and its overflow sends SIGIO
-//! to the vCPU thread.
+//! The branch event is also the alarm that makes exact stops possible (see
+//! exact.rs): it samples, its overflow sends SIGIO to the vCPU thread, and
+//! arming it only changes its period. It must be one event: two events on
+//! the same branch event, on different hardware counters, were seen to
+//! disagree by a branch at fixed points of guest user code (on the
+//! i7-8750H, while the guest ran freely, never while it was single-stepped),
+//! and an alarm on a second event then fired early.
 //!
 //! All are perf events on the calling thread, which must be the vCPU thread.
 //! Counting all of guest ring 0 needs perf_event_paranoid <= 1 or CAP_PERFMON.
@@ -28,7 +32,6 @@ const BR_INST_RETIRED_CONDITIONAL: u64 = 0x01c4;
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 
 // perf_event_attr flag bits.
-const DISABLED: u64 = 1 << 0;
 const PINNED: u64 = 1 << 2;
 const EXCLUDE_HV: u64 = 1 << 6;
 const EXCLUDE_HOST: u64 = 1 << 19;
@@ -121,20 +124,40 @@ pub struct Counts {
     pub instructions: u64,
 }
 
+/// A period no run reaches: the alarm, disarmed.
+const NEVER: u64 = u64::MAX >> 2;
+
 /// The counters, offset by the counts a snapshot was taken at, so they
-/// continue where the snapshotted run left off.
+/// continue where the snapshotted run left off, and the alarm.
 pub struct GuestCounters {
     base: Counts,
     branches: Counter,
     instructions: Counter,
+    /// The branch count at which the armed alarm overflows.
+    armed: Option<u64>,
 }
 
 impl GuestCounters {
     pub fn open(base: Counts) -> Result<Self> {
+        let file =
+            open_guest_event("retired conditional branches", PERF_TYPE_RAW, BR_INST_RETIRED_CONDITIONAL, NEVER, 0)?;
+        let fd = file.as_raw_fd();
+        // SAFETY: gettid has no preconditions.
+        let owner = FOwnerEx { kind: F_OWNER_TID, pid: unsafe { libc::gettid() } };
+        // SAFETY: fcntls on our own fd; owner outlives the call.
+        unsafe {
+            if libc::fcntl(fd, F_SETOWN_EX, &owner) != 0
+                || libc::fcntl(fd, F_SETSIG, libc::SIGIO) != 0
+                || libc::fcntl(fd, libc::F_SETFL, libc::O_ASYNC) != 0
+            {
+                return Err(std::io::Error::last_os_error()).context("routing the branch alarm's overflow to SIGIO");
+            }
+        }
         Ok(GuestCounters {
             base,
-            branches: Counter::open("retired conditional branches", PERF_TYPE_RAW, BR_INST_RETIRED_CONDITIONAL)?,
+            branches: Counter { file, name: "retired conditional branches" },
             instructions: Counter::open("retired instructions", PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS)?,
+            armed: None,
         })
     }
 
@@ -144,6 +167,29 @@ impl GuestCounters {
 
     pub fn instructions(&mut self) -> Result<u64> {
         Ok(self.base.instructions + self.instructions.read()?)
+    }
+
+    /// The branch count at which the armed alarm overflows.
+    pub fn armed(&self) -> Option<u64> {
+        self.armed
+    }
+
+    /// Overflow once the guest's branch count reaches `at`, counting from
+    /// `now` (the count when the guest last stopped running). Setting the
+    /// period restarts the event's countdown and keeps its count.
+    pub fn arm(&mut self, at: u64, now: u64) -> Result<()> {
+        if self.armed != Some(at) {
+            set_period(&self.branches.file, at - now)?;
+            self.armed = Some(at);
+        }
+        Ok(())
+    }
+
+    pub fn disarm(&mut self) -> Result<()> {
+        if self.armed.take().is_some() {
+            set_period(&self.branches.file, NEVER)?;
+        }
+        Ok(())
     }
 }
 
@@ -158,72 +204,15 @@ struct FOwnerEx {
     pid: libc::pid_t,
 }
 
-const PERF_EVENT_IOC_ENABLE: libc::c_ulong = 0x2400;
-const PERF_EVENT_IOC_DISABLE: libc::c_ulong = 0x2401;
 /// _IOW('$', 4, __u64)
 const PERF_EVENT_IOC_PERIOD: libc::c_ulong = 0x4008_2404;
 
-fn perf_ioctl(file: &File, request: libc::c_ulong, arg: libc::c_ulong, what: &str) -> Result<()> {
-    // SAFETY: a perf event ioctl on a perf event fd; PERIOD reads a u64
-    // through the pointer in arg, which the caller keeps alive.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), request, arg) };
+fn set_period(file: &File, period: u64) -> Result<()> {
+    // SAFETY: PERF_EVENT_IOC_PERIOD on a perf event fd reads one u64 through
+    // the pointer, which outlives the call.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), PERF_EVENT_IOC_PERIOD, &period as *const u64) };
     if rc != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("perf {what}"));
+        return Err(std::io::Error::last_os_error()).context("setting the branch alarm's period");
     }
     Ok(())
-}
-
-/// The alarm: a sampling event on retired conditional branches whose
-/// overflow interrupt sends SIGIO to this thread. Armed, it overflows after a
-/// given number of further guest branches.
-pub struct BranchAlarm {
-    file: File,
-    /// The branch count at which the armed alarm overflows.
-    armed: Option<u64>,
-}
-
-impl BranchAlarm {
-    pub fn open() -> Result<Self> {
-        let file =
-            open_guest_event("branch alarm", PERF_TYPE_RAW, BR_INST_RETIRED_CONDITIONAL, u64::MAX >> 2, DISABLED)?;
-        let fd = file.as_raw_fd();
-        // SAFETY: gettid has no preconditions.
-        let owner = FOwnerEx { kind: F_OWNER_TID, pid: unsafe { libc::gettid() } };
-        // SAFETY: fcntls on our own fd; owner outlives the call.
-        unsafe {
-            if libc::fcntl(fd, F_SETOWN_EX, &owner) != 0
-                || libc::fcntl(fd, F_SETSIG, libc::SIGIO) != 0
-                || libc::fcntl(fd, libc::F_SETFL, libc::O_ASYNC) != 0
-            {
-                return Err(std::io::Error::last_os_error()).context("routing the branch alarm's overflow to SIGIO");
-            }
-        }
-        Ok(BranchAlarm { file, armed: None })
-    }
-
-    /// The branch count at which the armed alarm overflows.
-    pub fn armed(&self) -> Option<u64> {
-        self.armed
-    }
-
-    /// Overflow once the guest's branch count reaches `at`, counting from
-    /// `now` (the count when the guest last stopped running).
-    pub fn arm(&mut self, at: u64, now: u64) -> Result<()> {
-        if self.armed == Some(at) {
-            return Ok(());
-        }
-        let period: u64 = at - now;
-        perf_ioctl(&self.file, PERF_EVENT_IOC_DISABLE, 0, "disable")?;
-        perf_ioctl(&self.file, PERF_EVENT_IOC_PERIOD, &period as *const u64 as libc::c_ulong, "period")?;
-        perf_ioctl(&self.file, PERF_EVENT_IOC_ENABLE, 0, "enable")?;
-        self.armed = Some(at);
-        Ok(())
-    }
-
-    pub fn disarm(&mut self) -> Result<()> {
-        if self.armed.take().is_some() {
-            perf_ioctl(&self.file, PERF_EVENT_IOC_DISABLE, 0, "disable")?;
-        }
-        Ok(())
-    }
 }

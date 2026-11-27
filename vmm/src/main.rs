@@ -1,5 +1,6 @@
 //! detvm: a deterministic VMM for a single-vCPU Linux guest on stock KVM.
 
+mod block;
 mod boot;
 mod cmos;
 mod codec;
@@ -27,11 +28,11 @@ use anyhow::{Context, Result, bail};
 use crate::schedule::StallPlan;
 
 const USAGE: &str = "usage:
-  detvm run --kernel VMLINUX --initramfs CPIO --seed N [--cpu N] [--probe-gap BRANCHES]
-            [--snapshot-at BRANCH,...] [--snapshots DIR] [--stalls SEED:GAP:MAX_NS]
-            [--log FILE] [--memory-dump FILE] [--append ARGS]
-  detvm resume --kernel VMLINUX --snapshot DIR [--cpu N] [--snapshot-at BRANCH,...] [--snapshots DIR]
-            [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE]
+  detvm run --kernel VMLINUX --initramfs CPIO --seed N [--memory MIB] [--disk IMAGE] [--cpu N]
+            [--probe-gap BRANCHES] [--snapshot-at BRANCH,...] [--snapshots DIR]
+            [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE] [--append ARGS]
+  detvm resume --kernel VMLINUX --snapshot DIR [--disk IMAGE] [--cpu N] [--snapshot-at BRANCH,...]
+            [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE]
   detvm diff LOG_A LOG_B
   detvm memdiff DUMP_A DUMP_B
   detvm console LOG
@@ -49,10 +50,11 @@ fn parse_stalls(value: &str) -> Result<StallPlan> {
 
 fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm::RunArgs> {
     let (mut kernel, mut initramfs, mut seed, mut snapshot) = (None, None, None, None);
-    let (mut probe_gap, mut append) = (None, String::new());
+    let (mut probe_gap, mut append, mut memory_mib) = (None, String::new(), 256u64);
     let mut run = vmm::RunArgs {
         start: vmm::Start::Resume { snapshot: PathBuf::new() },
         kernel: PathBuf::new(),
+        disk: None,
         cpu: 2,
         log: None,
         memory_dump: None,
@@ -64,6 +66,8 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm
         let mut value = || args.next().with_context(|| format!("{flag} needs a value"));
         match (resume, flag.as_str()) {
             (_, "--kernel") => kernel = Some(PathBuf::from(value()?)),
+            (_, "--disk") => run.disk = Some(PathBuf::from(value()?)),
+            (false, "--memory") => memory_mib = value()?.parse().context("--memory")?,
             (_, "--cpu") => run.cpu = value()?.parse().context("--cpu")?,
             (_, "--log") => run.log = Some(PathBuf::from(value()?)),
             (_, "--memory-dump") => run.memory_dump = Some(PathBuf::from(value()?)),
@@ -90,6 +94,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm
             seed: seed.context("--seed is required")?,
             append,
             probe_gap,
+            memory: memory_mib << 20,
         }
     };
     Ok(run)
@@ -100,9 +105,15 @@ fn real_main() -> Result<ExitCode> {
     match args.next().as_deref() {
         Some(command @ ("run" | "resume")) => {
             let s = vmm::run(&parse_run(command == "resume", args)?)?;
+            let disk = match s.disk {
+                Some((hash, flushed, pending)) => {
+                    format!("{} disk_flushed={flushed} disk_unflushed={pending}", hash.to_hex())
+                }
+                None => "none".to_string(),
+            };
             eprintln!(
                 "detvm: exits={} host_exits={} trace={} trace_without_stops={} branches={} instructions={} vtime_ns={} \
-                 skipped_ns={} memory={} console_from={} wall_ms={} {}",
+                 skipped_ns={} memory={} disk={} console_from={} wall_ms={} {}",
                 s.exits,
                 s.host_exits,
                 blake3::Hash::from(s.trace).to_hex(),
@@ -112,6 +123,7 @@ fn real_main() -> Result<ExitCode> {
                 s.vtime,
                 s.skipped,
                 s.memory.to_hex(),
+                disk,
                 s.console_from,
                 s.wall.as_millis(),
                 s.stops

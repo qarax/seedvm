@@ -9,8 +9,11 @@ That makes every failure reproducible, and it lets you snapshot a run and try
 different faults from the same point. It is the kind of hypervisor that
 deterministic simulation testing needs, in the spirit of Antithesis.
 
-**Status: experimental.** It boots a patched Linux 6.16 guest from an initramfs
-and runs a built-in test workload. There is no disk or network device yet.
+**Status: experimental.** It boots a patched Linux 6.16 guest with a disk and
+an Alpine Linux root filesystem, and runs unmodified programs on it
+deterministically: SQLite, PostgreSQL with pgbench, a three-member etcd
+cluster, and Python. There is no network device yet (programs talk over
+loopback).
 
 ## What it does
 
@@ -21,6 +24,11 @@ and runs a built-in test workload. There is no disk or network device yet.
   process. The resumed run ends exactly as the original did.
 - **Branching.** Resume one snapshot many times with different fault seeds to
   explore different futures from the same state.
+- **A disk.** A virtio block device over a read-only base image. What the
+  guest writes goes to an overlay that belongs to the run and travels with its
+  snapshots; detvm tracks which written blocks the guest has flushed.
+- **Real software.** A reproducible Alpine root filesystem with PostgreSQL,
+  SQLite, etcd and Python, built without root.
 - **Faults.** One so far: a stall, where time jumps forward while the guest
   does not run (what a paused VM looks like from inside).
 
@@ -36,6 +44,8 @@ and runs a built-in test workload. There is no disk or network device yet.
   `rust-toolchain.toml`).
 - For the guest kernel build: gcc, make, flex, bison, bc, libelf headers,
   binutils, curl and patch.
+- For the root filesystem: curl, GNU tar and e2fsprogs 1.47.1 or later (its
+  `mke2fs` must be able to read a tarball, which needs libarchive).
 
 Nothing else needs root.
 
@@ -67,14 +77,38 @@ differ.
 - `memory` is a hash of guest RAM at power-off.
 - `branches` is how much work the guest did, which is also its clock.
 
+## Running real software
+
+Build the root filesystem (Alpine Linux 3.24 with PostgreSQL, SQLite, etcd
+and Python; about 50 MB of downloads, cached under `out/rootfs/`):
+
+    rootfs/build.sh                    # root filesystem -> out/rootfs.ext4
+
+Every download is pinned by sha256 in `rootfs/lock` and comes from Alpine's
+official mirror, and two builds give byte-identical images. To change the
+package set, edit `rootfs/packages` and regenerate the lock with
+`python3 rootfs/resolve.py`.
+
+Run a workload from it. The init mounts the image, runs
+`/detvm/workloads/NAME.sh` (from `rootfs/files/`) and powers off:
+
+    target/release/detvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
+        --seed 1 --memory 1024 --disk out/rootfs.ext4 --append detvm.workload=postgres
+
+The workloads are `sqlite`, `postgres` (pgbench), `etcd` (a three-member
+cluster) and `python`. The summary line gains `disk`, a hash of everything
+the guest wrote.
+
 ## Options
 
 | Option | Meaning |
 |---|---|
 | `--seed N` | Boot seed. Feeds the guest's random number generator. |
-| `--append ARGS` | Extra kernel command line. The built-in init needs `detvm.scale=N` (workload size). |
+| `--append ARGS` | Extra kernel command line. The built-in init needs `detvm.scale=N` (built-in test size) or `detvm.workload=NAME` (a workload from the disk). |
+| `--memory MIB` | Guest RAM (default 256, at most 3072). |
+| `--disk IMAGE` | A disk with this base image, which is never written. A resume must be given the snapshot's. |
 | `--cpu N` | Host core to pin the guest to (default 2). |
-| `--snapshot-at B,...` | Stop at these branch counts. |
+| `--snapshot-at B,...` | Stop at these branch counts (on run or resume: a snapshot carries none). |
 | `--snapshots DIR` | Save a snapshot at each of those stops, in `DIR/<branch count>`. |
 | `--stalls SEED:GAP:MAX_NS` | Inject stalls about every `GAP` branches, each up to `MAX_NS` of virtual time, chosen by `SEED`. |
 | `--probe-gap N` | Stop about every `N` branches and record the registers. Injects nothing; used to test exact stops. |
@@ -101,10 +135,11 @@ continuation; another seed gives another one:
     target/release/detvm resume --kernel out/vmlinux --snapshot out/snaps/120000000 \
         --stalls 8:5000000:3000000
 
-A snapshot is a directory holding guest memory (a sparse file) and a small
-state file. Resuming never modifies it. A snapshot only resumes with the kernel
-image and CPU features it was taken with; anything else is refused with a
-message saying what differs.
+A snapshot is a directory holding guest memory (a sparse file), the disk
+overlay if the run has a disk, and a small state file. Resuming never modifies
+it, and a run with a disk is resumed with `--disk` and the same base image. A
+snapshot only resumes with the kernel image, disk image and CPU features it was
+taken with; anything else is refused with a message saying what differs.
 
 ## When two runs differ
 
@@ -128,25 +163,27 @@ Record both runs with `--log`, then:
   exact count, the counter interrupts the guest slightly early and the VMM
   single-steps the rest of the way (`vmm/src/exact.rs`).
 - **No host clock or host randomness.** The guest kernel is patched so it never
-  reads the CPU's timestamp counter, and the CPU's random-number instructions
-  are hidden. Entropy comes from the seed.
+  reads the CPU's timestamp counter; when a program reads it (the Go runtime
+  does), the kernel answers with virtual time. The CPU's random-number
+  instructions are hidden. Entropy comes from the seed.
 - **No in-kernel device emulation.** The interrupt controller, timer, serial
-  port and clock live in the VMM, which keeps all state in one place for
-  snapshots.
+  port, clock and disk live in the VMM, which keeps all state in one place for
+  snapshots. A disk request completes inside the exit that submits it.
 - **Unknown means stop.** An I/O port, MSR or exit the VMM has not been taught
   about ends the run with an error naming it.
 
 ## Guest kernel
 
-Linux 6.16.9 with a minimal single-CPU configuration (`kernel/detvm.config`)
-and four patches:
+Linux 6.16.9 with a minimal single-CPU configuration (`kernel/detvm.config`,
+which also says why each option is there) and five patches:
 
 | Patch | What it does |
 |---|---|
 | 0001 | The kernel's timestamp-counter reads return a guest-local counter. |
-| 0002 | User-space timestamp-counter reads fault. |
+| 0002 | User-space timestamp-counter reads trap into the kernel. |
 | 0003 | Adds a clock, a timer and power-off that talk to the VMM. |
 | 0004 | Any debug exception panics, so a single-stepping bug cannot pass silently. |
+| 0005 | User-space timestamp-counter reads return virtual time. |
 
 The build fails if the kernel image still contains a timestamp-counter read, or
 if an exception entry path could escape the VMM's single-stepping.
@@ -156,21 +193,27 @@ if an exception entry path could escape the VMM's single-stepping.
     cargo test -p detvm          # unit tests
     scripts/experiment.sh        # boots many times and checks every run is identical
     scripts/snapshots.sh         # checks snapshot, resume and branching
+    scripts/workloads.sh         # runs the real-software workloads many times and checks they are identical
     scripts/soak.sh              # long runs, to catch rare counter errors
 
-The scripts need the kernel, initramfs and VMM built first. They write a report
-under `out/`. The soak takes hours.
+The scripts need the kernel, initramfs and VMM built first (and
+`workloads.sh` builds the root filesystem). They write a report under `out/`.
+The soak takes hours.
 
 ## Limitations
 
 - One vCPU, Intel only, one CPU family tested.
 - The guest must run the patched kernel.
-- No disk or network device yet.
+- No network device: programs in the guest talk over loopback only.
 - Debugging inside the guest (ptrace single-step, hardware watchpoints) is not
   supported and stops the VMM with an error. So does 32-bit guest code.
 - Each exact stop costs about 8 ms of host time, which makes a CPU-bound guest
   markedly slower than one without stops.
-- Snapshots are tied to the kernel image and the host CPU model.
+- Snapshots are tied to the kernel image, the disk image and the host CPU model.
+- Virtual time comes from one hardware counter. On the tested CPU, two
+  counters on the same event were seen to disagree by a branch at certain
+  points of guest code, so a run could count differently on a host where
+  another program holds a different set of counters.
 
 ## Layout
 
@@ -179,4 +222,5 @@ under `out/`. The soak takes hours.
 | `vmm/` | The VMM. |
 | `guest-init/` | The guest's init and test workloads. |
 | `kernel/` | Guest kernel config, patches and build script. |
+| `rootfs/` | The root filesystem: package list and lock, build script, workloads. |
 | `scripts/` | Initramfs build and the test scripts. |

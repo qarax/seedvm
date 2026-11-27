@@ -7,9 +7,12 @@
 //! observes goes to the serial console; then it powers the machine off.
 //!
 //! Run as `init child N` it is the worker the soak rounds fork and exec.
+//! With detvm.workload=NAME on the command line it runs an unmodified
+//! program from the root filesystem instead (workload.rs).
 
 mod preempt;
 mod soak;
+mod workload;
 
 use std::arch::asm;
 use std::ffi::CStr;
@@ -85,9 +88,13 @@ fn probe_instruction(name: &str, probe: fn()) {
     println!("probe {name}: {outcome}");
 }
 
-fn probe_rdtsc() {
-    // SAFETY: reads EDX:EAX; faults under CR4.TSD.
-    unsafe { asm!("rdtsc", out("eax") _, out("edx") _, options(nomem, nostack)) };
+/// RDTSC in user space: the guest kernel emulates it (patch 0005) with
+/// virtual time, so two reads differ by the work between them.
+fn rdtsc() -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: reads EDX:EAX.
+    unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    u64::from(hi) << 32 | u64::from(lo)
 }
 
 fn probe_rdtscp() {
@@ -181,14 +188,10 @@ fn sleeps() {
     }
 }
 
-/// The soak scale from the kernel command line.
-fn scale() -> u64 {
+/// The value of `key=` on the kernel command line.
+fn cmdline_value(key: &str) -> Option<String> {
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap();
-    let value = cmdline
-        .split_whitespace()
-        .find_map(|arg| arg.strip_prefix("detvm.scale="))
-        .expect("the kernel command line must carry detvm.scale=N");
-    value.parse().expect("detvm.scale must be a number")
+    cmdline.split_whitespace().find_map(|arg| arg.strip_prefix(key)?.strip_prefix('=')).map(str::to_string)
 }
 
 fn main() {
@@ -200,7 +203,27 @@ fn main() {
     }
     println!("detvm-init: start");
     mount_proc();
-    let scale = scale();
+    match cmdline_value("detvm.workload") {
+        Some(name) => workload::run(&name),
+        None => experiment(),
+    }
+    println!("detvm-init: powering off");
+    std::io::stdout().flush().unwrap();
+    // SAFETY: plain syscalls; reboot does not return when it succeeds.
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::RB_POWER_OFF);
+    }
+    panic!("reboot(RB_POWER_OFF): {}", std::io::Error::last_os_error());
+}
+
+/// The built-in experiment workload; the command line must carry
+/// detvm.scale=N (soak rounds).
+fn experiment() {
+    let scale: u64 = cmdline_value("detvm.scale")
+        .expect("the kernel command line must carry detvm.scale=N or detvm.workload=NAME")
+        .parse()
+        .expect("detvm.scale must be a number");
     println!("detvm-init: scale {scale}");
     print_clocks("start");
 
@@ -213,7 +236,8 @@ fn main() {
     assert_eq!(n, getrandom.len() as isize, "getrandom");
     println!("getrandom {}", hex(&getrandom));
 
-    probe_instruction("rdtsc", probe_rdtsc);
+    let (first, second) = (rdtsc(), rdtsc());
+    println!("rdtsc {first} then {second}");
     probe_instruction("rdtscp", probe_rdtscp);
     probe_instruction("rdpid", probe_rdpid);
     probe_instruction("rdrand", probe_rdrand);
@@ -242,12 +266,4 @@ fn main() {
     }
 
     print_clocks("end");
-    println!("detvm-init: powering off");
-    std::io::stdout().flush().unwrap();
-    // SAFETY: plain syscalls; reboot does not return when it succeeds.
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::RB_POWER_OFF);
-    }
-    panic!("reboot(RB_POWER_OFF): {}", std::io::Error::last_os_error());
 }

@@ -145,6 +145,28 @@ fn mov_ss_pushf() -> u64 {
     reads
 }
 
+/// RDTSC in a loop on two threads: every read is a #GP the guest kernel
+/// emulates with virtual time, preempted like any other exception path.
+fn rdtsc_readers() -> u64 {
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            thread::spawn(|| {
+                let mut last = 0u64;
+                for _ in 0..20_000 {
+                    let (lo, hi): (u32, u32);
+                    // SAFETY: reads EDX:EAX.
+                    unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+                    let now = u64::from(hi) << 32 | u64::from(lo);
+                    assert!(now > last, "RDTSC went from {last} to {now}");
+                    last = now;
+                }
+                last
+            })
+        })
+        .collect();
+    handles.into_iter().map(|h| h.join().unwrap()).max().unwrap()
+}
+
 static TRAPS: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn on_trap(_: libc::c_int) {
@@ -237,6 +259,8 @@ pub fn round(round: u64) {
     let traps = breakpoints();
     phase("mov-ss");
     let mov_ss = mov_ss_pushf();
+    phase("rdtsc");
+    let rdtsc = rdtsc_readers();
     phase("timer-signal");
     let (alarms, alarm_work) = timer_signal(round);
     phase("fpu-across-preemption");
@@ -244,6 +268,6 @@ pub fn round(round: u64) {
     phase("end");
     println!(
         "preempt {round} threads={threads:016x} racy={racy} spins={spins} flag_work={flag_work:016x} sys={sys:016x} \
-         pushf={pushf} mov_ss={mov_ss} traps={traps} alarms={alarms} alarm_work={alarm_work:016x} fpu={fpu:016x}"
+         pushf={pushf} mov_ss={mov_ss} rdtsc={rdtsc} traps={traps} alarms={alarms} alarm_work={alarm_work:016x} fpu={fpu:016x}"
     );
 }

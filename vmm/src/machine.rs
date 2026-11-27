@@ -1,4 +1,4 @@
-//! The guest-visible devices and the port I/O map.
+//! The guest-visible devices, the port I/O map and the MMIO map.
 //!
 //! Every device is a state machine driven by guest port accesses and by
 //! virtual time; nothing here reads the host clock or any other host state.
@@ -8,9 +8,11 @@ use std::convert::Infallible;
 use std::io::{Stdout, Write, stdout};
 
 use anyhow::{Result, bail};
+use vm_memory::GuestMemoryMmap;
 use vm_superio::serial::{NoEvents, SerialState};
 use vm_superio::{Serial, Trigger};
 
+use crate::block::{self, Disk, VirtioBlk};
 use crate::cmos::{self, Cmos};
 use crate::codec::{Dec, Enc};
 use crate::pic::{self, Pic};
@@ -68,6 +70,8 @@ pub struct Machine {
     timer: EventTimer,
     cmos: Cmos,
     serial: Serial<IrqEdge, NoEvents, Console>,
+    /// The disk, when the run has one.
+    pub block: Option<VirtioBlk>,
 }
 
 fn byte(port: u16, data: &[u8]) -> Result<u8> {
@@ -78,12 +82,13 @@ fn byte(port: u16, data: &[u8]) -> Result<u8> {
 }
 
 impl Machine {
-    pub fn new() -> Self {
+    pub fn new(block: Option<VirtioBlk>) -> Self {
         Machine {
             pic: Pic::new(),
             timer: EventTimer::default(),
             cmos: Cmos::default(),
             serial: Serial::new(IrqEdge::default(), Console { out: stdout(), written: 0 }),
+            block,
         }
     }
 
@@ -92,8 +97,9 @@ impl Machine {
         self.serial.writer().written
     }
 
-    /// Every device's state. (The serial port's interrupt latch is always
-    /// clear between accesses, so it is not part of it.)
+    /// Every device's state but the disk overlay, which travels apart. (The
+    /// serial port's interrupt latch is always clear between accesses, so it
+    /// is not part of it.)
     pub fn encode(&self, e: &mut Enc) {
         self.pic.encode(e);
         self.timer.encode(e);
@@ -114,9 +120,15 @@ impl Machine {
         }
         e.bytes(&s.in_buffer);
         e.u64(self.console_bytes());
+        e.bool(self.block.is_some());
+        if let Some(b) = &self.block {
+            b.encode(e);
+        }
     }
 
-    pub fn decode(d: &mut Dec) -> Result<Self> {
+    /// `disk` is the base image the run resumes with; the caller has checked
+    /// that it is the snapshot's.
+    pub fn decode(d: &mut Dec, disk: Option<Disk>) -> Result<Self> {
         let (pic, timer, cmos) = (Pic::decode(d)?, EventTimer::decode(d)?, Cmos::decode(d)?);
         let state = SerialState {
             baud_divisor_low: d.u8()?,
@@ -133,7 +145,13 @@ impl Machine {
         let console = Console { out: stdout(), written: d.u64()? };
         let serial = Serial::from_state(&state, IrqEdge::default(), NoEvents, console)
             .map_err(|e| anyhow::anyhow!("restoring the serial port: {e:?}"))?;
-        Ok(Machine { pic, timer, cmos, serial })
+        let block = match (d.bool()?, disk) {
+            (true, Some(disk)) => Some(VirtioBlk::decode(d, disk)?),
+            (false, None) => None,
+            (true, None) => bail!("the snapshot has a disk: resume it with --disk"),
+            (false, Some(_)) => bail!("the snapshot has no disk: resume it without --disk"),
+        };
+        Ok(Machine { pic, timer, cmos, serial, block })
     }
 
     /// Fires every timer event due by virtual time `now`.
@@ -151,6 +169,29 @@ impl Machine {
     fn forward_serial_irq(&mut self) {
         if self.serial.interrupt_evt().0.replace(false) {
             self.pic.pulse(SERIAL_IRQ);
+        }
+    }
+
+    fn block_at(&mut self, addr: u64) -> Option<&mut VirtioBlk> {
+        self.block.as_mut().filter(|_| (block::MMIO_BASE..block::MMIO_BASE + block::MMIO_SIZE).contains(&addr))
+    }
+
+    pub fn mmio_read(&mut self, addr: u64, data: &mut [u8]) -> Result<()> {
+        match self.block_at(addr) {
+            Some(b) => b.read(addr - block::MMIO_BASE, data),
+            None => bail!("unhandled MMIO read: {}-byte read at {addr:#x}", data.len()),
+        }
+    }
+
+    pub fn mmio_write(&mut self, addr: u64, data: &[u8], memory: &GuestMemoryMmap) -> Result<()> {
+        match self.block_at(addr) {
+            Some(b) => {
+                if b.write(addr - block::MMIO_BASE, data, memory)? {
+                    self.pic.pulse(block::IRQ);
+                }
+                Ok(())
+            }
+            None => bail!("unhandled MMIO write: {}-byte write of {data:x?} at {addr:#x}", data.len()),
         }
     }
 

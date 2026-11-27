@@ -25,9 +25,10 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_sys_util::ioctl::ioctl_with_ref;
 use vmm_sys_util::ioctl_iow_nr;
 
-use crate::boot::{self, MEMORY_SIZE, RNG_SEED_LEN};
+use crate::block::{self, Disk, VirtioBlk};
+use crate::boot::{self, RNG_SEED_LEN};
 use crate::codec::{Dec, Enc};
-use crate::counters::{BranchAlarm, Counts, GuestCounters};
+use crate::counters::{Counts, GuestCounters};
 use crate::cpuid;
 use crate::exact::{self, MARGIN, Stepper, translate};
 use crate::machine::{Effect, Machine};
@@ -45,10 +46,18 @@ ioctl_iow_nr!(KVM_INTERRUPT, KVMIO, 0x86, kvm_interrupt);
 /// branch, NS_PER_BRANCH virtual nanoseconds, and a jiffy is 10 ms (HZ=100).
 /// panic=-1 with reboot=t turns a panic into a triple fault, which ends the
 /// run with an error.
-fn cmdline(append: &str) -> String {
+/// A disk is announced as a virtio-mmio device at its registers and IRQ.
+fn cmdline(append: &str, disk: bool) -> String {
     let lpj = 10_000_000 / NS_PER_BRANCH;
-    let base = format!("console=ttyS0 lpj={lpj} panic=-1 reboot=t random.trust_bootloader=on random.trust_cpu=off");
-    if append.is_empty() { base } else { format!("{base} {append}") }
+    let mut line = format!("console=ttyS0 lpj={lpj} panic=-1 reboot=t random.trust_bootloader=on random.trust_cpu=off");
+    if disk {
+        line += &format!(" virtio_mmio.device={}K@{:#x}:{}", block::MMIO_SIZE >> 10, block::MMIO_BASE, block::IRQ);
+    }
+    if !append.is_empty() {
+        line += " ";
+        line += append;
+    }
+    line
 }
 
 /// The TSS that KVM on Intel needs placed somewhere outside guest RAM.
@@ -63,6 +72,8 @@ pub enum Start {
         append: String,
         /// Mean gap, in branches, between probe stops.
         probe_gap: Option<u64>,
+        /// Guest RAM in bytes.
+        memory: u64,
     },
     Resume {
         snapshot: PathBuf,
@@ -72,6 +83,8 @@ pub enum Start {
 pub struct RunArgs {
     pub start: Start,
     pub kernel: PathBuf,
+    /// The disk's base image (a resume must name the snapshot's).
+    pub disk: Option<PathBuf>,
     pub cpu: usize,
     pub log: Option<PathBuf>,
     pub memory_dump: Option<PathBuf>,
@@ -97,6 +110,8 @@ pub struct Summary {
     pub vtime: u64,
     pub skipped: u64,
     pub memory: blake3::Hash,
+    /// The disk overlay's hash and its flushed and unflushed block counts.
+    pub disk: Option<(blake3::Hash, usize, usize)>,
     /// Console bytes the guest had written before this process began.
     pub console_from: u64,
     pub wall: Duration,
@@ -155,7 +170,12 @@ impl Access {
 }
 
 /// Carries out what a guest-caused exit asks for.
-fn handle_exit(exit: VcpuExit<'_>, machine: &mut Machine, now: u64) -> Result<(Access, Effect)> {
+fn handle_exit(
+    exit: VcpuExit<'_>,
+    machine: &mut Machine,
+    memory: &GuestMemoryMmap,
+    now: u64,
+) -> Result<(Access, Effect)> {
     Ok(match exit {
         VcpuExit::IoIn(port, data) => {
             machine.io_in(port, data, now)?;
@@ -168,6 +188,14 @@ fn handle_exit(exit: VcpuExit<'_>, machine: &mut Machine, now: u64) -> Result<(A
             let access =
                 Access { kind: ExitKind::IoOut, addr: port.into(), size: data.len() as u64, data: le_value(data) };
             (access, effect)
+        }
+        VcpuExit::MmioRead(addr, data) => {
+            machine.mmio_read(addr, data)?;
+            (Access { kind: ExitKind::MmioRead, addr, size: data.len() as u64, data: le_value(data) }, Effect::None)
+        }
+        VcpuExit::MmioWrite(addr, data) => {
+            machine.mmio_write(addr, data, memory)?;
+            (Access { kind: ExitKind::MmioWrite, addr, size: data.len() as u64, data: le_value(data) }, Effect::None)
         }
         VcpuExit::Hlt => (Access::bare(ExitKind::Hlt), Effect::None),
         VcpuExit::IrqWindowOpen => (Access::bare(ExitKind::IrqWindowOpen), Effect::None),
@@ -208,7 +236,7 @@ fn stack_words(memory: &GuestMemoryMmap, cr3: u64, rsp: u64) -> String {
 fn memory_hash(memory: &GuestMemoryMmap, mut dump: Option<File>) -> Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     let mut chunk = vec![0u8; 1 << 20];
-    for offset in (0..MEMORY_SIZE).step_by(chunk.len()) {
+    for offset in (0..boot::memory_size(memory)).step_by(chunk.len()) {
         memory.read_slice(&mut chunk, GuestAddress(offset)).context("reading guest memory")?;
         hasher.update(&chunk);
         if let Some(file) = &mut dump {
@@ -294,11 +322,12 @@ impl World {
         e.0
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    fn decode(bytes: &[u8], disk: Option<Disk>) -> Result<Self> {
         let mut d = Dec::new(bytes);
         let counts = Counts { branches: d.u64()?, instructions: d.u64()? };
         let clock = VirtualClock::with_skipped(d.u64()?);
-        let (machine, schedule, trace) = (Machine::decode(&mut d)?, Schedule::decode(&mut d)?, Trace::decode(&mut d)?);
+        let machine = Machine::decode(&mut d, disk)?;
+        let (schedule, trace) = (Schedule::decode(&mut d)?, Trace::decode(&mut d)?);
         let entry_points = [d.u64()?, d.u64()?, d.u64()?, d.u64()?];
         d.finish()?;
         Ok(World { machine, clock, schedule, trace, counts, entry_points })
@@ -316,13 +345,21 @@ struct Vm {
     msrs: MsrSet,
 }
 
-fn create_vm(kernel: &Path, memory: GuestMemoryMmap) -> Result<Vm> {
+fn create_vm(kernel: &Path, memory: GuestMemoryMmap, disk: Option<block::BaseImage>) -> Result<Vm> {
     let kvm = Kvm::new().context("opening /dev/kvm")?;
     if !kvm.check_extension(Cap::SyncRegs) {
         bail!("KVM lacks KVM_CAP_SYNC_REGS");
     }
     snapshot::check_xsave_size(&kvm)?;
-    let vm = kvm.create_vm().context("KVM_CREATE_VM")?;
+    // KVM_CREATE_VM fails with EINTR when a signal is pending as it registers
+    // its MMU notifier (as when the run is being stopped and continued);
+    // the guest does not exist yet, so trying again changes nothing.
+    let vm = loop {
+        match kvm.create_vm() {
+            Err(e) if e.errno() == libc::EINTR => continue,
+            created => break created.context("KVM_CREATE_VM")?,
+        }
+    };
     disable_vpmu(&vm)?;
     msr::install(&vm)?;
     vm.set_tss_address(TSS_ADDR).context("KVM_SET_TSS_ADDR")?;
@@ -330,7 +367,7 @@ fn create_vm(kernel: &Path, memory: GuestMemoryMmap) -> Result<Vm> {
     let vcpu = vm.create_vcpu(0).context("KVM_CREATE_VCPU")?;
     let cpuid = cpuid::guest_cpuid(&kvm)?;
     vcpu.set_cpuid2(&cpuid).context("KVM_SET_CPUID2")?;
-    let identity = Identity::new(kernel, &cpuid)?;
+    let identity = Identity::new(kernel, &cpuid, boot::memory_size(&memory), disk)?;
     let msrs = MsrSet::new(&kvm)?;
     Ok(Vm { _kvm: kvm, _vm: vm, vcpu, memory, identity, msrs })
 }
@@ -339,15 +376,18 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
     let started = Instant::now();
     pin_to_cpu(args.cpu)?;
     let (vm, mut world) = match &args.start {
-        Start::Boot { initramfs, seed, append, probe_gap } => {
-            let vm = create_vm(&args.kernel, boot::anonymous_memory()?)?;
+        Start::Boot { initramfs, seed, append, probe_gap, memory } => {
+            let disk = args.disk.as_deref().map(Disk::open).transpose()?;
+            let (disk, image) = disk.unzip();
+            let vm = create_vm(&args.kernel, boot::anonymous_memory(*memory)?, image)?;
             let mut rng = Rng::new(*seed);
             let mut rng_seed = [0u8; RNG_SEED_LEN];
             rng.fill(&mut rng_seed);
-            let entry = boot::load(&vm.memory, &args.kernel, initramfs, &cmdline(append), rng_seed)?;
+            let line = cmdline(append, disk.is_some());
+            let entry = boot::load(&vm.memory, &args.kernel, initramfs, &line, rng_seed)?;
             boot::setup_vcpu(&vm.vcpu, entry)?;
             let mut world = World {
-                machine: Machine::new(),
+                machine: Machine::new(disk.map(VirtioBlk::new)),
                 clock: VirtualClock::default(),
                 schedule: Schedule::new(rng, *probe_gap, args.stalls),
                 trace: Trace::new(),
@@ -359,10 +399,17 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
         }
         Start::Resume { snapshot } => {
             let loaded = snapshot::load(snapshot)?;
-            let vm = create_vm(&args.kernel, loaded.memory)?;
+            let disk = args.disk.as_deref().map(Disk::open).transpose()?;
+            let (disk, image) = disk.unzip();
+            let vm = create_vm(&args.kernel, loaded.memory, image)?;
             loaded.identity.check(&vm.identity)?;
             loaded.vcpu.restore(&vm.vcpu)?;
-            let mut world = World::decode(&loaded.vmm)?;
+            let mut world = World::decode(&loaded.vmm, disk)?;
+            if let (Some(block), Some(overlay)) = (&mut world.machine.block, &loaded.overlay) {
+                let mut d = Dec::new(overlay);
+                block.disk.decode_overlay(&mut d)?;
+                d.finish()?;
+            }
             let here = exact::entry_points(&args.kernel)?;
             if world.entry_points != here {
                 bail!(
@@ -401,7 +448,6 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
     let console_from = world.machine.console_bytes();
     let mut stepper = Stepper::new(world.entry_points);
     let mut counters = GuestCounters::open(world.counts)?;
-    let mut alarm = BranchAlarm::open()?;
     let mut stats = StopStats::default();
     let mut host_exits = 0u64;
     let mut stepping_since: Option<Instant> = None;
@@ -419,7 +465,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
         }
         let stepping = target.is_some_and(|t| t - counts.branches <= MARGIN);
         if stepping {
-            alarm.disarm()?;
+            counters.disarm()?;
             if !stepper.active() {
                 stepper.start(&vcpu, &regs)?;
                 stepping_since = Some(Instant::now());
@@ -431,8 +477,8 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
                 stepping_since = None;
             }
             match target {
-                Some(t) => alarm.arm(t - MARGIN, counts.branches)?,
-                None => alarm.disarm()?,
+                Some(t) => counters.arm(t - MARGIN, counts.branches)?,
+                None => counters.disarm()?,
             }
         }
         vcpu.get_kvm_run().request_interrupt_window = u8::from(!stepping && machine.pic.has_request());
@@ -447,7 +493,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
             Ok(VcpuExit::Debug(debug)) => Exit::Debug(debug.dr6),
             Ok(exit) => {
                 machine.advance(now);
-                let handled = handle_exit(exit, machine, now);
+                let handled = handle_exit(exit, machine, &memory, now);
                 // An event the guest armed for no later than now is due now.
                 machine.advance(now);
                 Exit::Guest(handled)
@@ -465,13 +511,13 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
                     "missed the stop at branch {t}: the guest is at branch {} (alarm at {:?}, margin {MARGIN}, {}), rip {:#x}\n\
                      last debug exits: {}",
                     counts.branches,
-                    alarm.armed(),
+                    counters.armed(),
                     if stepping { "stepping" } else { "running freely" },
                     regs.rip,
                     stepper.recent()
                 );
             }
-            if let (false, Exit::Host, Some(at)) = (stepping, &exit, alarm.armed())
+            if let (false, Exit::Host, Some(at)) = (stepping, &exit, counters.armed())
                 && counts.branches >= at
             {
                 stats.landings += 1;
@@ -622,12 +668,19 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
         if snapshot_here && let Some(dir) = &args.snapshots {
             stats.snapshots += 1;
             counts.instructions = counters.instructions()?;
+            let at = counts.branches;
+            let overlay = world.machine.block.as_ref().map(|b| {
+                let mut e = Enc::default();
+                b.disk.encode_overlay(&mut e);
+                e.0
+            });
             let saved = snapshot::save(
-                &dir.join(counts.branches.to_string()),
+                &dir.join(at.to_string()),
                 &identity,
                 &VcpuState::capture(&vcpu, &msrs)?,
                 &world.encode(),
                 &memory,
+                overlay.as_deref(),
             )?;
             eprintln!(
                 "detvm-snapshot: branch {} to {} in {} ms ({} bytes of state), {} ms after start",
@@ -643,7 +696,11 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
         }
     }
 
-    let World { trace, counts, clock, .. } = world;
+    let World { trace, counts, clock, machine, .. } = world;
+    let disk = machine.block.as_ref().map(|b| {
+        let (flushed, pending) = b.disk.written();
+        (b.disk.overlay_hash(), flushed, pending)
+    });
     let exits = trace.exits();
     let (trace, trace_without_stops) = trace.finish()?;
     let dump = match &args.memory_dump {
@@ -679,6 +736,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
         vtime: clock.now(counts.branches),
         skipped: clock.skipped(),
         memory,
+        disk,
         console_from,
         stops,
         wall: started.elapsed(),

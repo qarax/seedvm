@@ -1,5 +1,5 @@
-# Helpers shared by experiment.sh and soak.sh. Source it after setting
-# $out (the results directory), $cpu, and optionally $append.
+# Helpers shared by the test scripts. Source it after setting $out (the
+# results directory) and $cpu.
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 vmm=$repo/target/release/detvm
@@ -62,11 +62,64 @@ perturbed_boot() {
 start_hog() {
 	taskset -c "$cpu" bash -c 'while :; do :; done' &
 	hog=$!
+	# A failed boot exits the script: take the busy loop with it.
+	trap 'kill "$hog" 2>/dev/null || true' EXIT
 }
 
 stop_hog() {
 	kill "$hog"
 	wait "$hog" 2>/dev/null || true
+	trap - EXIT
+}
+
+fail() {
+	say "  FAILED: $*"
+	failed=1
+}
+
+resume() { # NAME SNAPSHOT [detvm resume options...]: a resume, checked like a boot
+	local name=$1 snap=$2 status=0
+	shift 2
+	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" "$@" \
+		>"$out/$name.serial" 2>"$out/$name.summary" || status=$?
+	check_boot "$name" "$status"
+}
+
+perturbed_resume() { # NAME SNAPSHOT [detvm resume options...]: a resume while the VMM is stopped and continued
+	local name=$1 snap=$2 status=0 pid poker
+	shift 2
+	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" "$@" \
+		>"$out/$name.serial" 2>"$out/$name.summary" &
+	pid=$!
+	(while kill -STOP "$pid" 2>/dev/null; do
+		sleep 0.002
+		kill -CONT "$pid" 2>/dev/null || true
+		sleep 0.005
+	done) &
+	poker=$!
+	wait "$pid" || status=$?
+	wait "$poker" || true
+	check_boot "$name" "$status"
+}
+
+field() { # KEY NAME
+	values "$1" <(row "$2")
+}
+
+# ends_like NAME REFERENCE: the continuation NAME ended exactly as the run
+# REFERENCE did, with the console output REFERENCE had left at its start.
+ends_like() {
+	local name=$1 ref=$2 key from
+	for key in trace exits branches instructions memory disk; do
+		if [ "$(field "$key" "$name")" != "$(field "$key" "$ref")" ]; then
+			fail "$name ends with $key $(field "$key" "$name"), $ref with $(field "$key" "$ref")"
+			return
+		fi
+	done
+	from=$(field console_from "$name")
+	if ! tail -c +"$((from + 1))" "$out/$ref.serial" | cmp -s - "$out/$name.serial"; then
+		fail "$name's console output is not $ref's from byte $from on"
+	fi
 }
 
 row() { # NAME: the boot as a row of key=value fields
