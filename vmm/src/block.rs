@@ -8,18 +8,21 @@
 //! every completed request from the used ring when it handles it.
 //!
 //! The base image is opened read-only and never written, so any number of
-//! runs share it. The overlay belongs to the run (a snapshot carries it) and
+//! runs share it. Its index (`seedvm index`) holds a hash of each 64 KiB
+//! chunk; each chunk is checked the first time the guest reads from it, and
+//! the hash of the index is the image's identity in snapshots. The overlay belongs to the run (a snapshot carries it) and
 //! tracks which written blocks the guest has flushed (VIRTIO_BLK_T_FLUSH)
 //! and which it has not.
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::Read;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use virtio_queue::{Queue, QueueState, QueueT};
-use vm_memory::{Address, Bytes, GuestMemoryMmap};
+use vm_memory::{Address, Bytes, GuestMemoryBackend, GuestMemoryMmap, VolatileSlice};
 
 use crate::codec::{Dec, Enc};
 
@@ -78,17 +81,71 @@ const DISK_ID: &[u8] = b"seedvm-disk";
 
 type Block = Box<[u8; BLOCK]>;
 
-/// The read-only base image and the blocks written over it.
+/// The base image is checked in chunks of this size, each the first time the
+/// guest reads from it, against the image's index.
+pub const CHUNK: usize = 64 << 10;
+const INDEX_MAGIC: &[u8; 8] = b"SEEDVMIX";
+const INDEX_VERSION: u32 = 1;
+const INDEX_HEADER: usize = 8 + 4 + 4 + 8;
+
+/// Where an image's index lives: next to it, with ".index" appended.
+pub fn index_path(image: &Path) -> PathBuf {
+    let mut path = image.as_os_str().to_owned();
+    path.push(".index");
+    PathBuf::from(path)
+}
+
+/// `seedvm index`: writes the index of `image`, the BLAKE3 hash of each of
+/// its `CHUNK`-byte chunks, to `index_path(image)`; returns that path.
+pub fn write_index(image: &Path) -> Result<PathBuf> {
+    let file = File::open(image).with_context(|| format!("opening {}", image.display()))?;
+    let size = file.metadata()?.len();
+    let mut index = Vec::with_capacity(INDEX_HEADER + chunks(size) * 32);
+    index.extend_from_slice(INDEX_MAGIC);
+    index.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+    index.extend_from_slice(&(CHUNK as u32).to_le_bytes());
+    index.extend_from_slice(&size.to_le_bytes());
+    let mut chunk = vec![0u8; CHUNK];
+    for i in 0..chunks(size) {
+        let n = chunk_len(size, i);
+        file.read_exact_at(&mut chunk[..n], (i * CHUNK) as u64)
+            .with_context(|| format!("reading {}", image.display()))?;
+        index.extend_from_slice(blake3::hash(&chunk[..n]).as_bytes());
+    }
+    let path = index_path(image);
+    let part = path.with_extension("index.part");
+    std::fs::write(&part, &index).with_context(|| format!("writing {}", part.display()))?;
+    std::fs::rename(&part, &path).with_context(|| format!("renaming {} to {}", part.display(), path.display()))?;
+    Ok(path)
+}
+
+fn chunks(size: u64) -> usize {
+    size.div_ceil(CHUNK as u64) as usize
+}
+
+fn chunk_len(size: u64, i: usize) -> usize {
+    CHUNK.min((size - (i * CHUNK) as u64) as usize)
+}
+
+/// The read-only base image, checked against its index as it is read, and
+/// the blocks written over it.
 pub struct Disk {
     base: File,
+    /// For error messages.
+    path: PathBuf,
     size: u64,
+    /// Each chunk's hash, from the index.
+    chunk_hashes: Vec<[u8; 32]>,
+    /// Which chunks have been read and found to match.
+    checked: Vec<bool>,
     /// Written, and flushed since.
     flushed: BTreeMap<u64, Block>,
     /// Written since the last flush.
     pending: BTreeMap<u64, Block>,
 }
 
-/// What a snapshot needs to know about the base image.
+/// What a snapshot needs to know about the base image: the hash of its
+/// index, which stands for its contents, and its size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BaseImage {
     pub hash: [u8; 32],
@@ -96,32 +153,91 @@ pub struct BaseImage {
 }
 
 impl Disk {
-    /// Opens the base image read-only, with an empty overlay.
+    /// Opens the base image read-only, with an empty overlay. Reads only its
+    /// index; the chunks are checked as the guest reads them.
     pub fn open(path: &Path) -> Result<(Disk, BaseImage)> {
         let base = File::open(path).with_context(|| format!("opening the disk image {}", path.display()))?;
         let size = base.metadata()?.len();
         if size == 0 || !size.is_multiple_of(BLOCK as u64) {
             bail!("the disk image {} is {size} bytes, not a whole number of {BLOCK}-byte blocks", path.display());
         }
-        let mut hasher = blake3::Hasher::new();
-        let mut chunk = vec![0u8; 1 << 20];
-        let mut offset = 0;
-        while offset < size {
-            let n = chunk.len().min((size - offset) as usize);
-            base.read_exact_at(&mut chunk[..n], offset).context("reading the disk image")?;
-            hasher.update(&chunk[..n]);
-            offset += n as u64;
+        let index_file = index_path(path);
+        let index = std::fs::read(&index_file).with_context(|| {
+            format!(
+                "reading {}, the index of the disk image (build it with: seedvm index {})",
+                index_file.display(),
+                path.display()
+            )
+        })?;
+        let header_ok = index.len() >= INDEX_HEADER
+            && &index[..8] == INDEX_MAGIC
+            && index[8..12] == INDEX_VERSION.to_le_bytes()
+            && index[12..16] == (CHUNK as u32).to_le_bytes();
+        if !header_ok {
+            bail!("{} is not a seedvm image index of this version", index_file.display());
         }
-        let image = BaseImage { hash: *hasher.finalize().as_bytes(), size };
-        Ok((Disk { base, size, flushed: BTreeMap::new(), pending: BTreeMap::new() }, image))
+        let indexed_size = u64::from_le_bytes(index[16..24].try_into().unwrap());
+        if indexed_size != size || index.len() != INDEX_HEADER + chunks(size) * 32 {
+            bail!(
+                "{} is the index of a {indexed_size}-byte image, but {} is {size} bytes: the image changed after it \
+                 was indexed (seedvm index {} builds it again)",
+                index_file.display(),
+                path.display(),
+                path.display()
+            );
+        }
+        let chunk_hashes = index[INDEX_HEADER..].as_chunks::<32>().0.to_vec();
+        let image = BaseImage { hash: *blake3::hash(&index).as_bytes(), size };
+        let disk = Disk {
+            base,
+            path: path.to_path_buf(),
+            size,
+            checked: vec![false; chunk_hashes.len()],
+            chunk_hashes,
+            flushed: BTreeMap::new(),
+            pending: BTreeMap::new(),
+        };
+        Ok((disk, image))
     }
 
-    fn block(&self, index: u64) -> Result<Block> {
-        if let Some(b) = self.pending.get(&index).or_else(|| self.flushed.get(&index)) {
+    /// Checks every chunk of the base image that bytes [offset, offset + len)
+    /// fall in and that has not been checked yet.
+    fn check_chunks(&mut self, offset: u64, len: usize) -> Result<()> {
+        let (first, last) = ((offset / CHUNK as u64) as usize, ((offset + len as u64 - 1) / CHUNK as u64) as usize);
+        let mut chunk = Vec::new();
+        for i in first..=last {
+            if self.checked[i] {
+                continue;
+            }
+            chunk.resize(chunk_len(self.size, i), 0);
+            self.base.read_exact_at(&mut chunk, (i * CHUNK) as u64).context("reading the disk image")?;
+            if blake3::hash(&chunk).as_bytes() != &self.chunk_hashes[i] {
+                bail!(
+                    "bytes {:#x}..{:#x} of the disk image {} do not match its index: the image changed after it was \
+                     indexed",
+                    i * CHUNK,
+                    i * CHUNK + chunk.len(),
+                    self.path.display()
+                );
+            }
+            self.checked[i] = true;
+        }
+        Ok(())
+    }
+
+    fn written_block(&self, index: u64) -> Option<&Block> {
+        self.pending.get(&index).or_else(|| self.flushed.get(&index))
+    }
+
+    /// One block as the guest sees it.
+    fn block(&mut self, index: u64) -> Result<Block> {
+        if let Some(b) = self.written_block(index) {
             return Ok(b.clone());
         }
+        let at = index * BLOCK as u64;
+        self.check_chunks(at, BLOCK)?;
         let mut b: Block = Box::new([0; BLOCK]);
-        self.base.read_exact_at(&mut b[..], index * BLOCK as u64).context("reading the disk image")?;
+        self.base.read_exact_at(&mut b[..], at).context("reading the disk image")?;
         Ok(b)
     }
 
@@ -132,34 +248,59 @@ impl Disk {
         Ok(())
     }
 
-    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.check_range(offset, buf.len())?;
-        let mut done = 0;
-        while done < buf.len() {
+    /// Reads `dest.len()` bytes at `offset` straight into guest memory:
+    /// written blocks from the overlay, each run of other blocks from the
+    /// base image in one read.
+    fn read(&mut self, offset: u64, dest: &VolatileSlice<'_>) -> Result<()> {
+        self.check_range(offset, dest.len())?;
+        let piece = |done: usize| {
             let at = offset + done as u64;
-            let (index, within) = (at / BLOCK as u64, (at % BLOCK as u64) as usize);
-            let n = (BLOCK - within).min(buf.len() - done);
-            buf[done..done + n].copy_from_slice(&self.block(index)?[within..within + n]);
+            let within = (at % BLOCK as u64) as usize;
+            (at / BLOCK as u64, within, (BLOCK - within).min(dest.len() - done))
+        };
+        let mut done = 0;
+        while done < dest.len() {
+            let (index, within, n) = piece(done);
+            if let Some(b) = self.written_block(index) {
+                dest.subslice(done, n)?.copy_from(&b[within..within + n]);
+                done += n;
+                continue;
+            }
+            let start = done;
             done += n;
+            while done < dest.len() && self.written_block(piece(done).0).is_none() {
+                done += piece(done).2;
+            }
+            let at = offset + start as u64;
+            self.check_chunks(at, done - start)?;
+            let part = dest.subslice(start, done - start)?;
+            let guard = part.ptr_guard_mut();
+            // SAFETY: the guard points at part.len() bytes of guest memory,
+            // which stays mapped while the guard lives. The vCPU is stopped in
+            // the exit that made this request and nothing else touches guest
+            // memory, so the slice is the only access to those bytes.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(guard.as_ptr(), part.len()) };
+            self.base.read_exact_at(bytes, at).context("reading the disk image")?;
         }
         Ok(())
     }
 
-    fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        self.check_range(offset, data.len())?;
+    /// Writes `src` (guest memory) at `offset`, into the overlay.
+    fn write(&mut self, offset: u64, src: &VolatileSlice<'_>) -> Result<()> {
+        self.check_range(offset, src.len())?;
         let mut done = 0;
-        while done < data.len() {
+        while done < src.len() {
             let at = offset + done as u64;
             let (index, within) = (at / BLOCK as u64, (at % BLOCK as u64) as usize);
-            let n = (BLOCK - within).min(data.len() - done);
-            let mut block = self.block(index)?;
-            block[within..within + n].copy_from_slice(&data[done..done + n]);
+            let n = (BLOCK - within).min(src.len() - done);
+            // A whole block replaces what was there; part of one changes it.
+            let mut block = if n == BLOCK { Box::new([0; BLOCK]) } else { self.block(index)? };
+            src.subslice(done, n)?.copy_to(&mut block[within..within + n]);
             self.pending.insert(index, block);
             done += n;
         }
         Ok(())
     }
-
     /// Everything written so far is now durable.
     fn flush(&mut self) {
         self.flushed.append(&mut self.pending);
@@ -181,19 +322,28 @@ impl Disk {
         }
     }
 
-    pub fn decode_overlay(&mut self, d: &mut Dec) -> Result<()> {
-        let mut decode = || -> Result<BTreeMap<u64, Block>> {
+    /// Reads what `encode_overlay` wrote, to its end.
+    pub fn decode_overlay(&mut self, r: &mut dyn Read) -> Result<()> {
+        fn read_u64(r: &mut dyn Read) -> Result<u64> {
+            let mut bytes = [0u8; 8];
+            r.read_exact(&mut bytes).context("the disk overlay ends early")?;
+            Ok(u64::from_le_bytes(bytes))
+        }
+        fn read_map(r: &mut dyn Read) -> Result<BTreeMap<u64, Block>> {
             let mut map = BTreeMap::new();
-            for _ in 0..d.u64()? {
-                let index = d.u64()?;
+            for _ in 0..read_u64(r)? {
+                let index = read_u64(r)?;
                 let mut block: Block = Box::new([0; BLOCK]);
-                block.copy_from_slice(d.take(BLOCK)?);
+                r.read_exact(&mut block[..]).context("the disk overlay ends early")?;
                 map.insert(index, block);
             }
             Ok(map)
-        };
-        self.flushed = decode()?;
-        self.pending = decode()?;
+        }
+        self.flushed = read_map(r)?;
+        self.pending = read_map(r)?;
+        if r.read(&mut [0u8; 1])? != 0 {
+            bail!("the disk overlay has bytes left over");
+        }
         Ok(())
     }
 
@@ -387,14 +537,12 @@ impl VirtioBlk {
                     if d.is_write_only() != (kind == VIRTIO_BLK_T_IN) {
                         bail!("virtio-blk: data descriptor with the wrong direction for request type {kind}");
                     }
-                    let mut buf = vec![0u8; d.len() as usize];
+                    let buffer = memory.get_slice(d.addr(), d.len() as usize).context("virtio-blk: a data buffer")?;
                     if kind == VIRTIO_BLK_T_IN {
-                        self.disk.read(offset, &mut buf)?;
-                        memory.write_slice(&buf, d.addr()).context("virtio-blk: writing read data")?;
+                        self.disk.read(offset, &buffer)?;
                         written += d.len();
                     } else {
-                        memory.read_slice(&mut buf, d.addr()).context("virtio-blk: reading write data")?;
-                        self.disk.write(offset, &buf)?;
+                        self.disk.write(offset, &buffer)?;
                     }
                     offset += u64::from(d.len());
                 }
@@ -468,46 +616,132 @@ impl VirtioBlk {
 mod tests {
     use super::*;
 
-    fn disk(blocks: u64) -> Disk {
+    /// A scratch image of `blocks` blocks of 7s, indexed; the caller removes it.
+    fn image(blocks: u64) -> PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/test-scratch");
         std::fs::create_dir_all(&dir).unwrap();
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir.join(format!("block-{}-{n}", std::process::id()));
         std::fs::write(&path, vec![7u8; blocks as usize * BLOCK]).unwrap();
+        write_index(&path).unwrap();
+        path
+    }
+
+    fn remove(path: &Path) {
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(index_path(path)).unwrap();
+    }
+
+    fn disk(blocks: u64) -> Disk {
+        let path = image(blocks);
         let (disk, image) = Disk::open(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
+        remove(&path);
         assert_eq!(image.size, blocks * BLOCK as u64);
         disk
+    }
+
+    fn read(d: &mut Disk, offset: u64, buf: &mut [u8]) -> Result<()> {
+        d.read(offset, &VolatileSlice::from(buf))
+    }
+
+    fn write(d: &mut Disk, offset: u64, data: &[u8]) -> Result<()> {
+        let mut copy = data.to_vec();
+        d.write(offset, &VolatileSlice::from(&mut copy[..]))
     }
 
     #[test]
     fn writes_land_in_the_overlay_and_flush_moves_them() {
         let mut d = disk(4);
-        d.write(4096 + 512, &[1u8; 1024]).unwrap();
+        write(&mut d, 4096 + 512, &[1u8; 1024]).unwrap();
         let mut buf = [0u8; 2048];
-        d.read(4096, &mut buf).unwrap();
+        read(&mut d, 4096, &mut buf).unwrap();
         assert!(buf[..512].iter().all(|&b| b == 7));
         assert!(buf[512..1536].iter().all(|&b| b == 1));
         assert!(buf[1536..].iter().all(|&b| b == 7));
         assert_eq!(d.written(), (0, 1));
         d.flush();
         assert_eq!(d.written(), (1, 0));
-        d.write(0, &[2u8; 8192]).unwrap();
+        write(&mut d, 0, &[2u8; 8192]).unwrap();
         assert_eq!(d.written(), (1, 2));
-        assert!(d.read(4 * 4096 - 512, &mut [0u8; 1024]).is_err());
+        assert!(read(&mut d, 4 * 4096 - 512, &mut [0u8; 1024]).is_err());
+    }
+
+    #[test]
+    fn a_read_mixes_overlay_blocks_and_runs_of_base_blocks() {
+        let mut d = disk(40);
+        write(&mut d, 3 * 4096, &[5u8; 4096]).unwrap();
+        write(&mut d, 20 * 4096 + 100, &[6u8; 10]).unwrap();
+        let mut buf = vec![0u8; 30 * 4096];
+        read(&mut d, 4096, &mut buf).unwrap();
+        for (i, b) in buf.iter().enumerate() {
+            let at = 4096 + i;
+            let expected = match at {
+                _ if at / 4096 == 3 => 5,
+                _ if (20 * 4096 + 100..20 * 4096 + 110).contains(&at) => 6,
+                _ => 7,
+            };
+            assert_eq!(*b, expected, "byte {at:#x}");
+        }
+    }
+
+    #[test]
+    fn a_changed_image_is_refused_where_it_changed() {
+        // Three chunks; the second changes after indexing.
+        let path = image(3 * (CHUNK / BLOCK) as u64);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&[8], CHUNK as u64 + 10).unwrap();
+        let (mut d, _) = Disk::open(&path).unwrap();
+        let mut buf = [0u8; 4096];
+        read(&mut d, 0, &mut buf).unwrap();
+        read(&mut d, 2 * CHUNK as u64, &mut buf).unwrap();
+        let err = read(&mut d, CHUNK as u64 + 8192, &mut buf).unwrap_err();
+        assert!(format!("{err:#}").contains("do not match its index"), "{err:#}");
+        // A whole-block write needs no read, and so no check.
+        write(&mut d, CHUNK as u64, &[1u8; 4096]).unwrap();
+        remove(&path);
+    }
+
+    #[test]
+    fn an_index_of_another_size_or_none_is_refused() {
+        let path = image(4);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&[0u8; BLOCK], 4 * BLOCK as u64).unwrap();
+        let err = Disk::open(&path).err().unwrap();
+        assert!(format!("{err:#}").contains("changed after it was indexed"), "{err:#}");
+        remove(&path);
+        std::fs::write(&path, vec![7u8; BLOCK]).unwrap();
+        let err = Disk::open(&path).err().unwrap();
+        assert!(format!("{err:#}").contains("seedvm index"), "{err:#}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_index_hash_stands_for_the_contents() {
+        let (a, b) = (image(4), image(4));
+        let ((_, ia), (_, ib)) = (Disk::open(&a).unwrap(), Disk::open(&b).unwrap());
+        assert_eq!(ia, ib);
+        std::fs::write(&b, vec![9u8; 4 * BLOCK]).unwrap();
+        write_index(&b).unwrap();
+        assert_ne!(Disk::open(&b).unwrap().1, ia);
+        remove(&a);
+        remove(&b);
     }
 
     #[test]
     fn the_overlay_round_trips() {
         let mut d = disk(4);
-        d.write(0, &[3u8; 600]).unwrap();
+        write(&mut d, 0, &[3u8; 600]).unwrap();
         d.flush();
-        d.write(8192, &[4u8; 4096]).unwrap();
+        write(&mut d, 8192, &[4u8; 4096]).unwrap();
         let mut e = Enc::default();
         d.encode_overlay(&mut e);
         let mut copy = disk(4);
-        copy.decode_overlay(&mut Dec::new(&e.0)).unwrap();
+        copy.decode_overlay(&mut &e.0[..]).unwrap();
+        let mut longer = e.0.clone();
+        longer.push(0);
+        assert!(disk(4).decode_overlay(&mut &longer[..]).is_err());
+        assert!(disk(4).decode_overlay(&mut &e.0[..e.0.len() - 1]).is_err());
         assert_eq!(copy.written(), (1, 1));
         assert_eq!(copy.overlay_hash(), d.overlay_hash());
     }

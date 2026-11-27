@@ -20,7 +20,7 @@ say() { echo "$@" | tee -a "$report"; }
 run_vmm() { # NAME SEED [seedvm run options...]
 	local name=$1 seed=$2
 	shift 2
-	"$vmm" run --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" --cpu "$cpu" "$@" \
+	"$vmm" run --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" --cpu "$cpu" --end-hashes "$@" \
 		>"$out/$name.serial" 2>"$out/$name.summary"
 }
 
@@ -45,7 +45,7 @@ perturbed_boot() {
 	local name=$1 seed=$2 status=0 pid poker
 	shift 2
 	# Started directly, not through run_vmm, so $! is the VMM itself.
-	"$vmm" run --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" --cpu "$cpu" "$@" \
+	"$vmm" run --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" --cpu "$cpu" --end-hashes "$@" \
 		>"$out/$name.serial" 2>"$out/$name.summary" &
 	pid=$!
 	(while kill -STOP "$pid" 2>/dev/null; do
@@ -80,7 +80,7 @@ fail() {
 resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume, checked like a boot
 	local name=$1 snap=$2 status=0
 	shift 2
-	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" "$@" \
+	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" --end-hashes "$@" \
 		>"$out/$name.serial" 2>"$out/$name.summary" || status=$?
 	check_boot "$name" "$status"
 }
@@ -88,7 +88,7 @@ resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume, checked like a 
 perturbed_resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume while the VMM is stopped and continued
 	local name=$1 snap=$2 status=0 pid poker
 	shift 2
-	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" "$@" \
+	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" --end-hashes "$@" \
 		>"$out/$name.serial" 2>"$out/$name.summary" &
 	pid=$!
 	(while kill -STOP "$pid" 2>/dev/null; do

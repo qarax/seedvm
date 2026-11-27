@@ -1,8 +1,6 @@
 //! Addresses of named symbols in the guest's vmlinux, from its ELF symbol
 //! table.
 
-use std::path::Path;
-
 use anyhow::{Context, Result, bail};
 
 const SHT_SYMTAB: u32 = 2;
@@ -19,15 +17,15 @@ fn u64_at(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
 
-/// The value of each of `names`, in order; an error names any that is
-/// missing. vmlinux is a 64-bit little-endian ELF file.
-pub fn lookup(vmlinux: &Path, names: &[&str]) -> Result<Vec<u64>> {
-    let elf = std::fs::read(vmlinux).with_context(|| format!("reading {}", vmlinux.display()))?;
+/// The value of each of `names` in `elf` (the vmlinux image), in order; an
+/// error names any that is missing. vmlinux is a 64-bit little-endian ELF
+/// file.
+pub fn lookup(elf: &[u8], names: &[&str]) -> Result<Vec<u64>> {
     if elf.len() < 64 || &elf[..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
-        bail!("{} is not a 64-bit little-endian ELF file", vmlinux.display());
+        bail!("the kernel is not a 64-bit little-endian ELF file");
     }
     let (shoff, shentsize, shnum) =
-        (u64_at(&elf, 0x28) as usize, u16_at(&elf, 0x3a) as usize, u16_at(&elf, 0x3c) as usize);
+        (u64_at(elf, 0x28) as usize, u16_at(elf, 0x3a) as usize, u16_at(elf, 0x3c) as usize);
     let section = |i: usize| -> &[u8] { &elf[shoff + i * shentsize..shoff + (i + 1) * shentsize] };
     let symtab = (0..shnum).map(section).find(|s| u32_at(s, 4) == SHT_SYMTAB).context("vmlinux has no symbol table")?;
     let strtab = section(u32_at(symtab, 0x28) as usize);
@@ -46,6 +44,6 @@ pub fn lookup(vmlinux: &Path, names: &[&str]) -> Result<Vec<u64>> {
     names
         .iter()
         .zip(found)
-        .map(|(name, value)| value.with_context(|| format!("{} has no symbol {name}", vmlinux.display())))
+        .map(|(name, value)| value.with_context(|| format!("the kernel has no symbol {name}")))
         .collect()
 }

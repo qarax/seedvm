@@ -10,10 +10,16 @@
 # unpacked over the minirootfs without running their scripts (the users they
 # would create are in rootfs/files/etc). The tree becomes a tar with sorted
 # names, owner root and one timestamp, and mke2fs builds the ext4 image from
-# that tar with a fixed UUID, hash seed and creation time.
+# that tar with a fixed UUID, hash seed and creation time. Last, seedvm
+# indexes the image (out/rootfs.ext4.index), so the VMM must be built first.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+seedvm=$here/../target/release/seedvm
+if [ ! -x "$seedvm" ]; then
+	echo "build.sh: $seedvm is missing; build it first (cargo build --release -p seedvm), it indexes the image" >&2
+	exit 1
+fi
 out=$here/../out/rootfs
 cache=$out/cache
 stage=$out/stage
@@ -59,4 +65,5 @@ rm -f "$out/rootfs.ext4.part"
 SOURCE_DATE_EPOCH=$epoch E2FSPROGS_FAKE_TIME=$epoch mke2fs -q -F -t ext4 -L seedvm-root -U "$uuid" \
 	-E hash_seed="$uuid",root_owner=0:0 -d "$out/root.tar" "$out/rootfs.ext4.part" "$size"
 mv "$out/rootfs.ext4.part" "$here/../out/rootfs.ext4"
+"$seedvm" index "$here/../out/rootfs.ext4"
 echo "build.sh: out/rootfs.ext4 ($(sha256sum <"$here/../out/rootfs.ext4" | cut -c1-16))"

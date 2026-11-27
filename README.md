@@ -68,22 +68,25 @@ Boot the guest:
 The guest's console goes to stdout. When the guest powers off, seedvm prints a
 summary line to stderr:
 
-    seedvm: exits=27915 trace=60be84c1... branches=218163652 ... memory=b2dc52c5...
+    seedvm: exits=27915 trace=60be84c1... branches=218163652 ...
 
-Run it again and `trace` and `memory` are the same. Change `--seed` and they
-differ.
+Run it again and `trace` is the same. Change `--seed` and it differs.
 
 - `trace` is a hash of everything the guest did: every exit, with registers,
   branch count and virtual time.
-- `memory` is a hash of guest RAM at power-off.
 - `branches` is how much work the guest did, which is also its clock.
+- With `--end-hashes`, `memory` is a hash of guest RAM at power-off (of the
+  pages that are not all zero, and where they are), and `disk` a hash of
+  everything the guest wrote to its disk.
 
 The rest of the line is host-side statistics, which never affect the guest:
 the exact stops (how many, how far the alarm skidded, single-steps per stop)
-and where the wall time went (`startup_ms`, of which `image_hash_ms`
-checking the disk image; `guest_ms` running freely; `stops_ms` in exact
-stops; `exits_ms` handling the guest's exits, with `exit_us` breaking them
-down by device as `device:count:microseconds`; `end_ms` hashing at the end).
+and where the wall time went (`startup_ms`, of which `image_index_ms`
+reading the disk image's index and, on a resume, `snapshot_load_ms` checking
+the snapshot's memory and `overlay_load_ms` loading its disk overlay;
+`guest_ms` running freely; `stops_ms` in exact stops; `exits_ms` handling
+the guest's exits, with `exit_us` breaking them down by device as
+`device:count:microseconds`; `end_ms` hashing at the end).
 `timer_fired` counts where timer interrupts fired (at a guest exit, at an
 exact stop, when the guest idled, at a stall) and `timer_late_us` how late
 they came.
@@ -93,10 +96,18 @@ they came.
 Build the root filesystem (Alpine Linux 3.24 with PostgreSQL, SQLite, etcd
 and Python; about 50 MB of downloads, cached under `out/rootfs/`):
 
-    rootfs/build.sh                    # root filesystem -> out/rootfs.ext4
+    rootfs/build.sh                    # root filesystem -> out/rootfs.ext4 and its index
 
 Every download is pinned by sha256 in `rootfs/lock` and comes from Alpine's
-official mirror, and two builds give byte-identical images. To change the
+official mirror, and two builds give byte-identical images.
+
+A disk image needs an index next to it, `IMAGE.index`: a hash of each 64 KiB
+of the image, written by `seedvm index IMAGE` (`rootfs/build.sh` runs it, so
+build the VMM first). A run reads only the index at start and checks each
+part of the image the first time the guest reads it, so a big image costs
+nothing up front; if the image changed after it was indexed, the run stops
+with an error at the first changed part it reads. Snapshots know an image by
+the hash of its index. To change the
 package set, edit `rootfs/packages` and regenerate the lock with
 `python3 rootfs/resolve.py`.
 
@@ -107,8 +118,8 @@ Run a workload from it. The init mounts the image, runs
         --seed 1 --memory 1024 --disk out/rootfs.ext4 --append seedvm.workload=postgres
 
 The workloads are `sqlite`, `postgres` (pgbench), `etcd` (a three-member
-cluster) and `python`. The summary line gains `disk`, a hash of everything
-the guest wrote.
+cluster) and `python`. The summary line gains `disk_flushed` and
+`disk_unflushed`, the blocks the guest wrote and did or did not flush.
 
 ## Options
 
@@ -117,7 +128,7 @@ the guest wrote.
 | `--seed N` | Boot seed. Feeds the guest's random number generator. |
 | `--append ARGS` | Extra kernel command line. The built-in init needs `seedvm.scale=N` (built-in test size) or `seedvm.workload=NAME` (a workload from the disk). |
 | `--memory MIB` | Guest RAM (default 256, at most 3072). |
-| `--disk IMAGE` | A disk with this base image, which is never written. A resume must be given the snapshot's. |
+| `--disk IMAGE` | A disk with this base image, which is never written and needs an index (`seedvm index IMAGE`). A resume must be given the snapshot's. |
 | `--cpu N` | Host core to pin the guest to (default 2). |
 | `--timer-slack NS` | How late a timer interrupt may come, in nanoseconds of virtual time (default 1000000, 1 ms; at most 1 s). 0 makes every timer deadline an exact stop. Part of the run: a resume continues with its snapshot's. |
 | `--snapshot-at B,...` | Stop at these branch counts (on run or resume: a snapshot carries none). |
@@ -126,6 +137,7 @@ the guest wrote.
 | `--probe-gap N` | Stop about every `N` branches and record the registers. Injects nothing; used to test exact stops. |
 | `--log FILE` | Write a record of every exit. |
 | `--memory-dump FILE` | Write guest RAM at power-off. |
+| `--end-hashes` | Hash guest RAM and the disk overlay at power-off (`memory` and `disk` in the summary line). Costs a pass over guest RAM, so it is off unless asked for; the test scripts ask. |
 
 ## Snapshots and branching
 
@@ -152,7 +164,10 @@ overlay if the run has a disk, and a small state file. Resuming never modifies
 it, and a run with a disk is resumed with `--disk` and the same base image. A
 snapshot only resumes with the kernel image, disk image and CPU features it was
 taken with; anything else is refused with a message saying what differs. It
-carries the run's timer slack, so a resume cannot change it.
+carries the run's timer slack, so a resume cannot change it. A resume checks
+the memory file against its hash before the guest runs, reading only the pages
+the file stores, on several cores, and then maps it, so guest RAM is read in
+only as the guest touches it.
 
 ## When two runs differ
 

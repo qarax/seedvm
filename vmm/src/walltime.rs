@@ -66,10 +66,12 @@ struct Spent {
 
 pub struct WallTime {
     started: Instant,
-    /// Hashing the disk's base image.
+    /// Opening the disk's base image and reading its index.
     pub image: Duration,
-    /// Reading and checking a snapshot.
+    /// Reading and checking a snapshot's state and memory.
     pub snapshot_load: Duration,
+    /// Reading, checking and decoding a snapshot's disk overlay.
+    pub overlay_load: Duration,
     /// From the start of the process to the guest's first instruction.
     startup: Duration,
     last: Instant,
@@ -89,6 +91,7 @@ impl WallTime {
             started: now,
             image: Duration::ZERO,
             snapshot_load: Duration::ZERO,
+            overlay_load: Duration::ZERO,
             startup: Duration::ZERO,
             last: now,
             guest: Duration::ZERO,
@@ -148,11 +151,12 @@ impl WallTime {
             .map(|((_, name), e)| format!("{name}:{}:{}", e.count, e.time.as_micros()))
             .collect();
         format!(
-            "startup_ms={} image_hash_ms={} snapshot_load_ms={} guest_ms={} stops_ms={} exits_ms={} host_returns={}:{} \
-             snapshots_ms={} end_ms={} exit_us={}",
+            "startup_ms={} image_index_ms={} snapshot_load_ms={} overlay_load_ms={} guest_ms={} stops_ms={} exits_ms={} \
+             host_returns={}:{} snapshots_ms={} end_ms={} exit_us={}",
             ms(self.startup),
             ms(self.image),
             ms(self.snapshot_load),
+            ms(self.overlay_load),
             ms(self.guest),
             ms(self.stops),
             ms(exits_total),

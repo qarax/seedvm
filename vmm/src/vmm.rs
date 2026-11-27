@@ -97,6 +97,16 @@ pub struct RunArgs {
     pub snapshots: Option<PathBuf>,
     /// The stall fault, from here on.
     pub stalls: Option<StallPlan>,
+    /// Hash guest memory and the disk overlay at power-off.
+    pub end_hashes: bool,
+}
+
+/// Guest memory's and the disk overlay's hashes at power-off.
+pub struct EndHashes {
+    /// `snapshot::memory_hash` of guest RAM.
+    pub memory: [u8; 32],
+    /// The overlay's, when the run has a disk.
+    pub disk: Option<blake3::Hash>,
 }
 
 pub struct Summary {
@@ -115,9 +125,11 @@ pub struct Summary {
     pub skipped: u64,
     /// How late the event timer may fire (the machine's, from the boot).
     pub timer_slack: u64,
-    pub memory: blake3::Hash,
-    /// The disk overlay's hash and its flushed and unflushed block counts.
-    pub disk: Option<(blake3::Hash, usize, usize)>,
+    /// When the run was asked for them.
+    pub hashes: Option<EndHashes>,
+    /// The disk overlay's flushed and unflushed block counts, when the run
+    /// has a disk.
+    pub disk_written: Option<(usize, usize)>,
     /// Console bytes the guest had written before this process began.
     pub console_from: u64,
     pub wall: Duration,
@@ -249,18 +261,15 @@ fn stack_words(memory: &GuestMemoryMmap, cr3: u64, rsp: u64) -> String {
     words.join(" ")
 }
 
-/// Hashes guest RAM, and writes it to `dump` when asked.
-fn memory_hash(memory: &GuestMemoryMmap, mut dump: Option<File>) -> Result<blake3::Hash> {
-    let mut hasher = blake3::Hasher::new();
+/// Writes guest RAM to `path`, byte for byte.
+fn dump_memory(memory: &GuestMemoryMmap, path: &Path) -> Result<()> {
+    let mut file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut chunk = vec![0u8; 1 << 20];
     for offset in (0..boot::memory_size(memory)).step_by(chunk.len()) {
         memory.read_slice(&mut chunk, GuestAddress(offset)).context("reading guest memory")?;
-        hasher.update(&chunk);
-        if let Some(file) = &mut dump {
-            file.write_all(&chunk).context("writing the memory dump")?;
-        }
+        file.write_all(&chunk).context("writing the memory dump")?;
     }
-    Ok(hasher.finalize())
+    Ok(())
 }
 
 /// What a return from KVM_RUN was, once the exit's data is consumed.
@@ -410,7 +419,8 @@ struct Vm {
     msrs: MsrSet,
 }
 
-fn create_vm(kernel: &Path, memory: GuestMemoryMmap, disk: Option<block::BaseImage>) -> Result<Vm> {
+/// `kernel` is the vmlinux image.
+fn create_vm(kernel: &[u8], memory: GuestMemoryMmap, disk: Option<block::BaseImage>) -> Result<Vm> {
     let kvm = Kvm::new().context("opening /dev/kvm")?;
     if !kvm.check_extension(Cap::SyncRegs) {
         bail!("KVM lacks KVM_CAP_SYNC_REGS");
@@ -432,7 +442,7 @@ fn create_vm(kernel: &Path, memory: GuestMemoryMmap, disk: Option<block::BaseIma
     let vcpu = vm.create_vcpu(0).context("KVM_CREATE_VCPU")?;
     let cpuid = cpuid::guest_cpuid(&kvm)?;
     vcpu.set_cpuid2(&cpuid).context("KVM_SET_CPUID2")?;
-    let identity = Identity::new(kernel, &cpuid, boot::memory_size(&memory), disk)?;
+    let identity = Identity::new(kernel, &cpuid, boot::memory_size(&memory), disk);
     let msrs = MsrSet::new(&kvm)?;
     Ok(Vm { _kvm: kvm, _vm: vm, vcpu, memory, identity, msrs })
 }
@@ -446,17 +456,17 @@ fn open_disk(path: Option<&Path>, wall: &mut WallTime) -> Result<Option<(Disk, b
 
 pub fn run(args: &RunArgs) -> Result<Summary> {
     let mut wall = WallTime::new();
-    pin_to_cpu(args.cpu)?;
+    let kernel = std::fs::read(&args.kernel).with_context(|| format!("reading {}", args.kernel.display()))?;
     let (vm, mut world) = match &args.start {
         Start::Boot { initramfs, seed, append, probe_gap, memory, timer_slack } => {
             let disk = open_disk(args.disk.as_deref(), &mut wall)?;
             let (disk, image) = disk.unzip();
-            let vm = create_vm(&args.kernel, boot::anonymous_memory(*memory)?, image)?;
+            let vm = create_vm(&kernel, boot::anonymous_memory(*memory)?, image)?;
             let mut rng = Rng::new(*seed);
             let mut rng_seed = [0u8; RNG_SEED_LEN];
             rng.fill(&mut rng_seed);
             let line = cmdline(append, disk.is_some());
-            let entry = boot::load(&vm.memory, &args.kernel, initramfs, &line, rng_seed)?;
+            let entry = boot::load(&vm.memory, &kernel, initramfs, &line, rng_seed)?;
             boot::setup_vcpu(&vm.vcpu, entry)?;
             let mut world = World {
                 machine: Machine::new(disk.map(VirtioBlk::new), *timer_slack),
@@ -464,7 +474,7 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
                 schedule: Schedule::new(rng, *probe_gap, args.stalls),
                 trace: Trace::new(),
                 counts: Counts { branches: 0, instructions: 0 },
-                entry_points: exact::entry_points(&args.kernel)?,
+                entry_points: exact::entry_points(&kernel)?,
             };
             world.schedule.add_snapshots(&args.snapshot_at, 0)?;
             (vm, world)
@@ -475,16 +485,18 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
             wall.snapshot_load = loading.elapsed();
             let disk = open_disk(args.disk.as_deref(), &mut wall)?;
             let (disk, image) = disk.unzip();
-            let vm = create_vm(&args.kernel, loaded.memory, image)?;
+            let vm = create_vm(&kernel, loaded.memory, image)?;
             loaded.identity.check(&vm.identity)?;
             loaded.vcpu.restore(&vm.vcpu)?;
             let mut world = World::decode(&loaded.vmm, disk)?;
-            if let (Some(block), Some(overlay)) = (&mut world.machine.block, &loaded.overlay) {
-                let mut d = Dec::new(overlay);
-                block.disk.decode_overlay(&mut d)?;
-                d.finish()?;
+            let loading = Instant::now();
+            match (&mut world.machine.block, loaded.overlay_hash) {
+                (Some(block), Some(hash)) => snapshot::load_overlay(snapshot, hash, |r| block.disk.decode_overlay(r))?,
+                (None, None) => {}
+                _ => unreachable!("Identity::check compared the snapshot's disk with this run's"),
             }
-            let here = exact::entry_points(&args.kernel)?;
+            wall.overlay_load = loading.elapsed();
+            let here = exact::entry_points(&kernel)?;
             if world.entry_points != here {
                 bail!(
                     "the snapshot's entry-point breakpoints {:x?} are not this VMM's for this kernel ({here:x?})",
@@ -511,6 +523,8 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
 }
 
 fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Result<Summary> {
+    // Pinned only now: loading a snapshot hashes its memory on several cores.
+    pin_to_cpu(args.cpu)?;
     let Vm { vcpu, memory, identity, msrs, .. } = vm;
     let mut vcpu = vcpu;
     vcpu.set_sync_valid_reg(SyncReg::Register);
@@ -790,17 +804,20 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     let ending = Instant::now();
     let World { trace, counts, clock, machine, .. } = world;
     let timer_slack = machine.timer_slack();
-    let disk = machine.block.as_ref().map(|b| {
-        let (flushed, pending) = b.disk.written();
-        (b.disk.overlay_hash(), flushed, pending)
-    });
+    let disk_written = machine.block.as_ref().map(|b| b.disk.written());
     let exits = trace.exits();
     let (trace, trace_without_stops) = trace.finish()?;
-    let dump = match &args.memory_dump {
-        Some(path) => Some(File::create(path).with_context(|| format!("creating {}", path.display()))?),
-        None => None,
+    let hashes = if args.end_hashes {
+        Some(EndHashes {
+            memory: snapshot::memory_hash(&memory)?,
+            disk: machine.block.as_ref().map(|b| b.disk.overlay_hash()),
+        })
+    } else {
+        None
     };
-    let memory = memory_hash(&memory, dump)?;
+    if let Some(path) = &args.memory_dump {
+        dump_memory(&memory, path)?;
+    }
     wall.end = ending.elapsed();
     let s = &stepper.stats;
     let host = format!(
@@ -832,8 +849,8 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         vtime: clock.now(counts.branches),
         skipped: clock.skipped(),
         timer_slack,
-        memory,
-        disk,
+        hashes,
+        disk_written,
         console_from,
         host,
         wall: wall.started().elapsed(),

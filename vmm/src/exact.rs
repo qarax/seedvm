@@ -38,8 +38,6 @@
 //!   unstepped until its next exit, and passing the target there stops the
 //!   VMM.
 
-use std::path::Path;
-
 use anyhow::{Context, Result, bail};
 use kvm_bindings::{
     KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_SINGLESTEP, KVM_GUESTDBG_USE_HW_BP, KVMIO, kvm_guest_debug, kvm_regs, kvm_sregs,
@@ -282,8 +280,8 @@ pub struct Stepper {
     pub stats: Stats,
 }
 
-/// The addresses of `ENTRY_POINTS` in vmlinux.
-pub fn entry_points(vmlinux: &Path) -> Result<[u64; 4]> {
+/// The addresses of `ENTRY_POINTS` in `vmlinux`, the kernel image.
+pub fn entry_points(vmlinux: &[u8]) -> Result<[u64; 4]> {
     Ok(symbols::lookup(vmlinux, &ENTRY_POINTS)?.try_into().unwrap())
 }
 

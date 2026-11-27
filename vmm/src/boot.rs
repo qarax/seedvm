@@ -2,7 +2,6 @@
 //! does it: the kernel starts at its entry point in long mode, with identity
 //! paging for the first GiB, a flat GDT, and boot_params in RSI.
 
-use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -66,18 +65,17 @@ pub fn register_memory(vm: &VmFd, memory: &GuestMemoryMmap) -> Result<()> {
     Ok(())
 }
 
-/// Loads the kernel, initramfs, command line, boot entropy and the boot
-/// structures; returns the kernel's entry point.
+/// Loads the kernel (the vmlinux image), initramfs, command line, boot
+/// entropy and the boot structures; returns the kernel's entry point.
 pub fn load(
     memory: &GuestMemoryMmap,
-    kernel: &Path,
+    kernel: &[u8],
     initramfs: &Path,
     cmdline: &str,
     rng_seed: [u8; RNG_SEED_LEN],
 ) -> Result<u64> {
-    let mut image = File::open(kernel).with_context(|| format!("opening {}", kernel.display()))?;
-    let loaded = Elf::load(memory, None, &mut image, Some(GuestAddress(HIGH_MEMORY)))
-        .with_context(|| format!("loading {}", kernel.display()))?;
+    let loaded = Elf::load(memory, None, &mut std::io::Cursor::new(kernel), Some(GuestAddress(HIGH_MEMORY)))
+        .context("loading the kernel")?;
 
     let size = memory_size(memory);
     let initrd = std::fs::read(initramfs).with_context(|| format!("reading {}", initramfs.display()))?;

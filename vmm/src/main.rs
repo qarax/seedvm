@@ -31,9 +31,10 @@ use crate::schedule::StallPlan;
 const USAGE: &str = "usage:
   seedvm run --kernel VMLINUX --initramfs CPIO --seed N [--memory MIB] [--disk IMAGE] [--cpu N]
             [--timer-slack NS] [--probe-gap BRANCHES] [--snapshot-at BRANCH,...] [--snapshots DIR]
-            [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE] [--append ARGS]
+            [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE] [--end-hashes] [--append ARGS]
   seedvm resume --kernel VMLINUX --snapshot DIR [--disk IMAGE] [--cpu N] [--snapshot-at BRANCH,...]
-            [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE]
+            [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE] [--end-hashes]
+  seedvm index IMAGE
   seedvm diff LOG_A LOG_B
   seedvm memdiff DUMP_A DUMP_B
   seedvm console LOG
@@ -63,6 +64,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm
         snapshot_at: Vec::new(),
         snapshots: None,
         stalls: None,
+        end_hashes: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().with_context(|| format!("{flag} needs a value"));
@@ -75,6 +77,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm
             (_, "--memory-dump") => run.memory_dump = Some(PathBuf::from(value()?)),
             (_, "--snapshots") => run.snapshots = Some(PathBuf::from(value()?)),
             (_, "--stalls") => run.stalls = Some(parse_stalls(&value()?)?),
+            (_, "--end-hashes") => run.end_hashes = true,
             (false, "--initramfs") => initramfs = Some(PathBuf::from(value()?)),
             (false, "--seed") => seed = Some(value()?.parse().context("--seed")?),
             (false, "--append") => append = value()?,
@@ -117,15 +120,21 @@ fn real_main() -> Result<ExitCode> {
     match args.next().as_deref() {
         Some(command @ ("run" | "resume")) => {
             let s = vmm::run(&parse_run(command == "resume", args)?)?;
-            let disk = match s.disk {
-                Some((hash, flushed, pending)) => {
-                    format!("{} disk_flushed={flushed} disk_unflushed={pending}", hash.to_hex())
-                }
-                None => "none".to_string(),
+            let hashes = match &s.hashes {
+                Some(h) => format!(
+                    "memory={} disk={} ",
+                    blake3::Hash::from(h.memory).to_hex(),
+                    h.disk.map_or("none".to_string(), |d| d.to_hex().to_string())
+                ),
+                None => String::new(),
+            };
+            let written = match s.disk_written {
+                Some((flushed, pending)) => format!("disk_flushed={flushed} disk_unflushed={pending} "),
+                None => String::new(),
             };
             eprintln!(
                 "seedvm: exits={} host_exits={} trace={} trace_without_stops={} branches={} instructions={} vtime_ns={} \
-                 skipped_ns={} timer_slack_ns={} memory={} disk={} console_from={} wall_ms={} {}",
+                 skipped_ns={} timer_slack_ns={} {hashes}{written}console_from={} wall_ms={} {}",
                 s.exits,
                 s.host_exits,
                 blake3::Hash::from(s.trace).to_hex(),
@@ -135,12 +144,16 @@ fn real_main() -> Result<ExitCode> {
                 s.vtime,
                 s.skipped,
                 s.timer_slack,
-                s.memory.to_hex(),
-                disk,
                 s.console_from,
                 s.wall.as_millis(),
                 s.host
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("index") => {
+            let (Some(image), None) = (args.next(), args.next()) else { bail!("{USAGE}") };
+            let index = block::write_index(image.as_ref())?;
+            eprintln!("seedvm: wrote {}", index.display());
             Ok(ExitCode::SUCCESS)
         }
         Some("diff") => {
