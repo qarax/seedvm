@@ -17,6 +17,7 @@ use crate::cmos::{self, Cmos};
 use crate::codec::{Dec, Enc};
 use crate::pic::{self, Pic};
 use crate::timer::{self, EventTimer};
+use crate::walltime::ExitClass;
 
 const SERIAL_BASE: u16 = 0x3f8;
 const SERIAL_IRQ: u8 = 4;
@@ -78,6 +79,20 @@ fn byte(port: u16, data: &[u8]) -> Result<u8> {
     match data {
         [value] => Ok(*value),
         _ => bail!("{}-byte access to byte port {port:#x}", data.len()),
+    }
+}
+
+/// Which device a port belongs to, for the host-time accounting; only ports
+/// `io_in` and `io_out` have handled get here.
+pub fn port_class(port: u16) -> ExitClass {
+    match port {
+        pic::MASTER_CMD | pic::MASTER_DATA | pic::SLAVE_CMD | pic::SLAVE_DATA => ExitClass::Pic,
+        cmos::INDEX | cmos::DATA => ExitClass::Cmos,
+        SERIAL_BASE..=0x3ff => ExitClass::Serial,
+        SEEDVM_CLOCK => ExitClass::Clock,
+        timer::ARM | timer::STOP => ExitClass::Timer,
+        SEEDVM_POWER_OFF => ExitClass::PowerOff,
+        _ => unreachable!("port {port:#x} has no device"),
     }
 }
 

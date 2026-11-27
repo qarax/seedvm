@@ -78,6 +78,13 @@ differ.
 - `memory` is a hash of guest RAM at power-off.
 - `branches` is how much work the guest did, which is also its clock.
 
+The rest of the line is host-side statistics, which never affect the guest:
+the exact stops (how many, how far the alarm skidded, single-steps per stop)
+and where the wall time went (`startup_ms`, of which `image_hash_ms`
+checking the disk image; `guest_ms` running freely; `stops_ms` in exact
+stops; `exits_ms` handling the guest's exits, with `exit_us` breaking them
+down by device as `device:count:microseconds`; `end_ms` hashing at the end).
+
 ## Running real software
 
 Build the root filesystem (Alpine Linux 3.24 with PostgreSQL, SQLite, etcd

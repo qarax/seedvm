@@ -19,6 +19,7 @@ mod timer;
 mod trace;
 mod vmm;
 mod vtime;
+mod walltime;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -126,7 +127,7 @@ fn real_main() -> Result<ExitCode> {
                 disk,
                 s.console_from,
                 s.wall.as_millis(),
-                s.stops
+                s.host
             );
             Ok(ExitCode::SUCCESS)
         }

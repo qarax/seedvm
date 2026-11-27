@@ -31,13 +31,14 @@ use crate::codec::{Dec, Enc};
 use crate::counters::{Counts, GuestCounters};
 use crate::cpuid;
 use crate::exact::{self, MARGIN, Stepper, translate};
-use crate::machine::{Effect, Machine};
+use crate::machine::{self, Effect, Machine};
 use crate::msr;
 use crate::rng::Rng;
 use crate::schedule::{Due, Schedule, StallPlan};
 use crate::snapshot::{self, Identity, MsrSet, VcpuState};
 use crate::trace::{ExitKind, Record, STOP_PROBE, STOP_STALL, STOP_TIMER, Trace, VISIBLE, regs_array};
 use crate::vtime::{NS_PER_BRANCH, VirtualClock};
+use crate::walltime::{ExitClass, Phase, WallTime};
 
 ioctl_iow_nr!(KVM_INTERRUPT, KVMIO, 0x86, kvm_interrupt);
 
@@ -100,8 +101,9 @@ pub struct Summary {
     pub exits: u64,
     /// The trace hash without the invisible stops (probes, snapshots).
     pub trace_without_stops: [u8; 32],
-    /// Host-side statistics of the exact stops, as key=value pairs.
-    pub stops: String,
+    /// Host-side statistics (exact stops, where the wall time went), as
+    /// key=value pairs.
+    pub host: String,
     /// Returns from KVM_RUN for host reasons (signals), which change nothing.
     pub host_exits: u64,
     pub trace: [u8; 32],
@@ -166,6 +168,17 @@ struct Access {
 impl Access {
     fn bare(kind: ExitKind) -> Self {
         Access { kind, addr: 0, size: 0, data: 0 }
+    }
+
+    fn class(&self) -> ExitClass {
+        match self.kind {
+            ExitKind::IoIn | ExitKind::IoOut => machine::port_class(self.addr as u16),
+            ExitKind::MmioRead | ExitKind::MmioWrite => ExitClass::Virtio,
+            ExitKind::Hlt => ExitClass::Hlt,
+            ExitKind::IrqWindowOpen => ExitClass::Window,
+            ExitKind::RdMsr | ExitKind::WrMsr => ExitClass::Msr,
+            ExitKind::Stop => unreachable!("a stop is not an exit"),
+        }
     }
 }
 
@@ -279,8 +292,6 @@ struct StopStats {
     landings: u64,
     /// Skid of each landing: branches past the alarm's overflow point.
     skids: Vec<u64>,
-    /// Host time from entering single-step to the stop.
-    stepping: Duration,
 }
 
 impl StopStats {
@@ -372,12 +383,19 @@ fn create_vm(kernel: &Path, memory: GuestMemoryMmap, disk: Option<block::BaseIma
     Ok(Vm { _kvm: kvm, _vm: vm, vcpu, memory, identity, msrs })
 }
 
-pub fn run(args: &RunArgs) -> Result<Summary> {
+fn open_disk(path: Option<&Path>, wall: &mut WallTime) -> Result<Option<(Disk, block::BaseImage)>> {
     let started = Instant::now();
+    let disk = path.map(Disk::open).transpose()?;
+    wall.image = started.elapsed();
+    Ok(disk)
+}
+
+pub fn run(args: &RunArgs) -> Result<Summary> {
+    let mut wall = WallTime::new();
     pin_to_cpu(args.cpu)?;
     let (vm, mut world) = match &args.start {
         Start::Boot { initramfs, seed, append, probe_gap, memory } => {
-            let disk = args.disk.as_deref().map(Disk::open).transpose()?;
+            let disk = open_disk(args.disk.as_deref(), &mut wall)?;
             let (disk, image) = disk.unzip();
             let vm = create_vm(&args.kernel, boot::anonymous_memory(*memory)?, image)?;
             let mut rng = Rng::new(*seed);
@@ -398,8 +416,10 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
             (vm, world)
         }
         Start::Resume { snapshot } => {
+            let loading = Instant::now();
             let loaded = snapshot::load(snapshot)?;
-            let disk = args.disk.as_deref().map(Disk::open).transpose()?;
+            wall.snapshot_load = loading.elapsed();
+            let disk = open_disk(args.disk.as_deref(), &mut wall)?;
             let (disk, image) = disk.unzip();
             let vm = create_vm(&args.kernel, loaded.memory, image)?;
             loaded.identity.check(&vm.identity)?;
@@ -425,7 +445,7 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
                 "seedvm-resume: branch {} from {} in {} ms",
                 world.counts.branches,
                 snapshot.display(),
-                started.elapsed().as_millis()
+                wall.started().elapsed().as_millis()
             );
             (vm, world)
         }
@@ -433,10 +453,10 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
     if let Some(path) = &args.log {
         world.trace.log_to(path)?;
     }
-    run_loop(vm, world, args, started)
+    run_loop(vm, world, args, wall)
 }
 
-fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Result<Summary> {
+fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Result<Summary> {
     let Vm { vcpu, memory, identity, msrs, .. } = vm;
     let mut vcpu = vcpu;
     vcpu.set_sync_valid_reg(SyncReg::Register);
@@ -450,7 +470,9 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
     let mut counters = GuestCounters::open(world.counts)?;
     let mut stats = StopStats::default();
     let mut host_exits = 0u64;
-    let mut stepping_since: Option<Instant> = None;
+    // What the host time since the guest last left KVM_RUN goes to.
+    let mut tail = Phase::Host;
+    wall.startup_done();
 
     loop {
         let World { machine, clock, schedule, trace, counts, .. } = &mut world;
@@ -465,16 +487,15 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
         }
         let stepping = target.is_some_and(|t| t - counts.branches <= MARGIN);
         if stepping {
+            tail = Phase::Stop;
             counters.disarm()?;
             if !stepper.active() {
                 stepper.start(&vcpu, &regs)?;
-                stepping_since = Some(Instant::now());
             }
             stepper.before_step(&vcpu, &memory, &regs, &sregs)?;
         } else {
             if stepper.active() {
                 stepper.stop(&vcpu)?;
-                stepping_since = None;
             }
             match target {
                 Some(t) => counters.arm(t - MARGIN, counts.branches)?,
@@ -483,7 +504,10 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
         }
         vcpu.get_kvm_run().request_interrupt_window = u8::from(!stepping && machine.pic.has_request());
 
+        wall.charge(tail);
         let result = vcpu.run();
+        wall.charge(if stepping { Phase::Stop } else { Phase::Guest });
+        tail = if stepping { Phase::Stop } else { Phase::Host };
         counts.branches = counters.branches()?;
         let now = clock.now(counts.branches);
         let exit = match result {
@@ -565,6 +589,9 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
                         stack_words(&memory, sregs.cr3, regs.rsp)
                     )
                 })?;
+                if !stepping {
+                    tail = Phase::Exit(access.class());
+                }
                 Event::Guest(access, effect)
             }
         };
@@ -598,9 +625,6 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
                     }
                 }
                 stats.stops += 1;
-                if let Some(since) = stepping_since.replace(Instant::now()) {
-                    stats.stepping += since.elapsed();
-                }
                 if reasons & VISIBLE != 0 {
                     Some((Access { kind: ExitKind::Stop, addr: reasons, size: 0, data: stalled }, Effect::None))
                 } else {
@@ -666,6 +690,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
             })?;
         }
         if snapshot_here && let Some(dir) = &args.snapshots {
+            wall.charge(tail);
             stats.snapshots += 1;
             counts.instructions = counters.instructions()?;
             let at = counts.branches;
@@ -688,14 +713,17 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
                 saved.dir.display(),
                 saved.millis,
                 saved.state_bytes,
-                started.elapsed().as_millis()
+                wall.started().elapsed().as_millis()
             );
+            wall.charge(Phase::Snapshot);
         }
         if effect == Effect::PowerOff {
             break;
         }
     }
 
+    wall.charge(tail);
+    let ending = Instant::now();
     let World { trace, counts, clock, machine, .. } = world;
     let disk = machine.block.as_ref().map(|b| {
         let (flushed, pending) = b.disk.written();
@@ -708,10 +736,11 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
         None => None,
     };
     let memory = memory_hash(&memory, dump)?;
+    wall.end = ending.elapsed();
     let s = &stepper.stats;
-    let stops = format!(
+    let host = format!(
         "stops={} probes={} stalls={} snapshots={} landings={} {} steps={} steps_per_stop={} us_per_stop={} rearms={} \
-         entry_stops={} tf_scrubbed={} pushf_fixed={}",
+         entry_stops={} tf_scrubbed={} pushf_fixed={} {}",
         stats.stops,
         stats.probes,
         stats.stalls,
@@ -720,11 +749,12 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
         stats.skid_summary(),
         s.steps,
         s.steps.checked_div(stats.stops).unwrap_or(0),
-        (stats.stepping.as_micros() as u64).checked_div(stats.stops).unwrap_or(0),
+        (wall.stops().as_micros() as u64).checked_div(stats.stops).unwrap_or(0),
         s.rearms,
         s.entries,
         s.scrubbed,
-        s.pushf
+        s.pushf,
+        wall.summary()
     );
     Ok(Summary {
         exits,
@@ -738,7 +768,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Resul
         memory,
         disk,
         console_from,
-        stops,
-        wall: started.elapsed(),
+        host,
+        wall: wall.started().elapsed(),
     })
 }
