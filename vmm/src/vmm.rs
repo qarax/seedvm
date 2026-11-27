@@ -1,0 +1,686 @@
+//! The VM and its single-threaded run loop.
+//!
+//! The core invariant: guest-visible state changes only at guest-caused exits
+//! (port I/O, HLT, an interrupt window opening, MSR accesses) and at exact
+//! stops, where the guest's branch count reaches a target from the schedule
+//! (a timer deadline, a probe, a stall or a snapshot). When KVM_RUN returns
+//! for a host reason (a signal, or a single-step on the way to a stop), the
+//! loop re-enters the guest having changed nothing it can see.
+//!
+//! A run starts from a boot or from a snapshot; either way the loop is the
+//! same, and a resumed run continues exactly as the snapshotted one would
+//! have.
+
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use kvm_bindings::{
+    KVM_CAP_PMU_CAPABILITY, KVM_EXIT_INTERNAL_ERROR, KVM_PMU_CAP_DISABLE, KVMIO, kvm_enable_cap, kvm_interrupt,
+};
+use kvm_ioctls::{Cap, Kvm, SyncReg, VcpuExit, VcpuFd, VmFd};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vmm_sys_util::ioctl::ioctl_with_ref;
+use vmm_sys_util::ioctl_iow_nr;
+
+use crate::boot::{self, MEMORY_SIZE, RNG_SEED_LEN};
+use crate::codec::{Dec, Enc};
+use crate::counters::{BranchAlarm, Counts, GuestCounters};
+use crate::cpuid;
+use crate::exact::{self, MARGIN, Stepper, translate};
+use crate::machine::{Effect, Machine};
+use crate::msr;
+use crate::rng::Rng;
+use crate::schedule::{Due, Schedule, StallPlan};
+use crate::snapshot::{self, Identity, MsrSet, VcpuState};
+use crate::trace::{ExitKind, Record, STOP_PROBE, STOP_STALL, STOP_TIMER, Trace, VISIBLE, regs_array};
+use crate::vtime::{NS_PER_BRANCH, VirtualClock};
+
+ioctl_iow_nr!(KVM_INTERRUPT, KVMIO, 0x86, kvm_interrupt);
+
+/// The guest's kernel command line. lpj presets the delay loop so the kernel
+/// does not calibrate it by spinning on jiffies: one loop is one conditional
+/// branch, NS_PER_BRANCH virtual nanoseconds, and a jiffy is 10 ms (HZ=100).
+/// panic=-1 with reboot=t turns a panic into a triple fault, which ends the
+/// run with an error.
+fn cmdline(append: &str) -> String {
+    let lpj = 10_000_000 / NS_PER_BRANCH;
+    let base = format!("console=ttyS0 lpj={lpj} panic=-1 reboot=t random.trust_bootloader=on random.trust_cpu=off");
+    if append.is_empty() { base } else { format!("{base} {append}") }
+}
+
+/// The TSS that KVM on Intel needs placed somewhere outside guest RAM.
+const TSS_ADDR: usize = 0xfffb_d000;
+const RFLAGS_IF: u64 = 1 << 9;
+
+/// Where a run starts.
+pub enum Start {
+    Boot {
+        initramfs: PathBuf,
+        seed: u64,
+        append: String,
+        /// Mean gap, in branches, between probe stops.
+        probe_gap: Option<u64>,
+    },
+    Resume {
+        snapshot: PathBuf,
+    },
+}
+
+pub struct RunArgs {
+    pub start: Start,
+    pub kernel: PathBuf,
+    pub cpu: usize,
+    pub log: Option<PathBuf>,
+    pub memory_dump: Option<PathBuf>,
+    /// Branch counts at which this invocation stops for a snapshot.
+    pub snapshot_at: Vec<u64>,
+    /// Where snapshot stops save their snapshots (DIR/<branch count>).
+    pub snapshots: Option<PathBuf>,
+    /// The stall fault, from here on.
+    pub stalls: Option<StallPlan>,
+}
+
+pub struct Summary {
+    pub exits: u64,
+    /// The trace hash without the invisible stops (probes, snapshots).
+    pub trace_without_stops: [u8; 32],
+    /// Host-side statistics of the exact stops, as key=value pairs.
+    pub stops: String,
+    /// Returns from KVM_RUN for host reasons (signals), which change nothing.
+    pub host_exits: u64,
+    pub trace: [u8; 32],
+    pub branches: u64,
+    pub instructions: u64,
+    pub vtime: u64,
+    pub skipped: u64,
+    pub memory: blake3::Hash,
+    /// Console bytes the guest had written before this process began.
+    pub console_from: u64,
+    pub wall: Duration,
+}
+
+fn pin_to_cpu(cpu: usize) -> Result<()> {
+    // SAFETY: cpu_set_t is plain data; CPU_SET writes inside it, and
+    // sched_setaffinity reads it.
+    let rc = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set)
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("pinning to CPU {cpu}"));
+    }
+    Ok(())
+}
+
+/// No virtual PMU: the guest cannot program counters (and its PMU MSRs do
+/// not exist). Must happen before the vCPU is created.
+fn disable_vpmu(vm: &VmFd) -> Result<()> {
+    let supported = vm.check_extension_raw(KVM_CAP_PMU_CAPABILITY.into());
+    if supported & KVM_PMU_CAP_DISABLE as i32 == 0 {
+        bail!("KVM cannot disable the vPMU (KVM_CAP_PMU_CAPABILITY is {supported:#x})");
+    }
+    let mut cap = kvm_enable_cap { cap: KVM_CAP_PMU_CAPABILITY, ..Default::default() };
+    cap.args[0] = KVM_PMU_CAP_DISABLE.into();
+    vm.enable_cap(&cap).context("disabling the vPMU")?;
+    Ok(())
+}
+
+fn inject(vcpu: &VcpuFd, vector: u8) -> Result<()> {
+    let irq = kvm_interrupt { irq: u32::from(vector) };
+    // SAFETY: KVM_INTERRUPT reads one kvm_interrupt, which outlives the call.
+    let rc = unsafe { ioctl_with_ref(vcpu, KVM_INTERRUPT(), &irq) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("KVM_INTERRUPT");
+    }
+    Ok(())
+}
+
+/// A guest-caused exit as the trace records it.
+struct Access {
+    kind: ExitKind,
+    /// Port or MSR index.
+    addr: u64,
+    size: u64,
+    data: u64,
+}
+
+impl Access {
+    fn bare(kind: ExitKind) -> Self {
+        Access { kind, addr: 0, size: 0, data: 0 }
+    }
+}
+
+/// Carries out what a guest-caused exit asks for.
+fn handle_exit(exit: VcpuExit<'_>, machine: &mut Machine, now: u64) -> Result<(Access, Effect)> {
+    Ok(match exit {
+        VcpuExit::IoIn(port, data) => {
+            machine.io_in(port, data, now)?;
+            let access =
+                Access { kind: ExitKind::IoIn, addr: port.into(), size: data.len() as u64, data: le_value(data) };
+            (access, Effect::None)
+        }
+        VcpuExit::IoOut(port, data) => {
+            let effect = machine.io_out(port, data, now)?;
+            let access =
+                Access { kind: ExitKind::IoOut, addr: port.into(), size: data.len() as u64, data: le_value(data) };
+            (access, effect)
+        }
+        VcpuExit::Hlt => (Access::bare(ExitKind::Hlt), Effect::None),
+        VcpuExit::IrqWindowOpen => (Access::bare(ExitKind::IrqWindowOpen), Effect::None),
+        VcpuExit::X86Rdmsr(m) => {
+            msr::read_faults(m.index, m.reason)?;
+            *m.error = 1;
+            (Access { kind: ExitKind::RdMsr, addr: m.index.into(), size: 8, data: 0 }, Effect::None)
+        }
+        VcpuExit::X86Wrmsr(m) => {
+            msr::write_faults(m.index, m.data, m.reason)?;
+            *m.error = 1;
+            (Access { kind: ExitKind::WrMsr, addr: m.index.into(), size: 8, data: m.data }, Effect::None)
+        }
+        VcpuExit::Shutdown => bail!("the guest shut down (a triple fault: a panic with reboot=t, or a crash)"),
+        VcpuExit::InternalError => bail!("KVM internal error"),
+        other => bail!("unhandled exit {other:?}"),
+    })
+}
+
+fn le_value(data: &[u8]) -> u64 {
+    data.iter().rev().fold(0, |acc, b| acc << 8 | u64::from(*b))
+}
+
+/// The words on top of the guest stack, so an error can be traced to its
+/// callers (resolve them with addr2line against vmlinux).
+fn stack_words(memory: &GuestMemoryMmap, cr3: u64, rsp: u64) -> String {
+    let words: Vec<String> = (0..48)
+        .map_while(|i| {
+            let pa = translate(memory, cr3, rsp + i * 8)?;
+            memory.read_obj::<u64>(GuestAddress(pa)).ok()
+        })
+        .map(|w| format!("{w:#x}"))
+        .collect();
+    words.join(" ")
+}
+
+/// Hashes guest RAM, and writes it to `dump` when asked.
+fn memory_hash(memory: &GuestMemoryMmap, mut dump: Option<File>) -> Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    let mut chunk = vec![0u8; 1 << 20];
+    for offset in (0..MEMORY_SIZE).step_by(chunk.len()) {
+        memory.read_slice(&mut chunk, GuestAddress(offset)).context("reading guest memory")?;
+        hasher.update(&chunk);
+        if let Some(file) = &mut dump {
+            file.write_all(&chunk).context("writing the memory dump")?;
+        }
+    }
+    Ok(hasher.finalize())
+}
+
+/// What a return from KVM_RUN was, once the exit's data is consumed.
+enum Exit {
+    /// A signal interrupted KVM_RUN: host-caused.
+    Host,
+    /// A single-step or entry breakpoint, with DR6.
+    Debug(u64),
+    /// A guest-caused exit, already carried out.
+    Guest(Result<(Access, Effect)>),
+}
+
+/// What the loop records and acts on. The set of these must be the same
+/// whichever way a run reaches a point (stepping or running freely), so a
+/// step that merely completes is none of them.
+enum Event {
+    Guest(Access, Effect),
+    /// The interrupt window opened at a step: where the hardware window exit
+    /// would have come if the guest had been running freely.
+    WindowOpen,
+    /// The guest reached the target branch count.
+    Stop,
+}
+
+/// Host-side statistics of exact stops (none of it is guest-visible).
+#[derive(Default)]
+struct StopStats {
+    stops: u64,
+    probes: u64,
+    stalls: u64,
+    snapshots: u64,
+    /// Alarm landings: KVM_RUN returned for the alarm's signal.
+    landings: u64,
+    /// Skid of each landing: branches past the alarm's overflow point.
+    skids: Vec<u64>,
+    /// Host time from entering single-step to the stop.
+    stepping: Duration,
+}
+
+impl StopStats {
+    /// The largest skid, and a histogram: bucket 0 counts skids of 0, bucket
+    /// k > 0 skids in [2^(k-1), 2^k).
+    fn skid_summary(&self) -> String {
+        let mut buckets = [0u64; 16];
+        for skid in &self.skids {
+            buckets[(u64::BITS - skid.leading_zeros()).min(15) as usize] += 1;
+        }
+        let hist: Vec<String> = buckets.iter().map(u64::to_string).collect();
+        format!("skid_max={} skid_hist={}", self.skids.iter().max().unwrap_or(&0), hist.join(","))
+    }
+}
+
+/// Everything of the VMM's that shapes what the guest does next: what a
+/// snapshot saves besides the vCPU and memory.
+struct World {
+    machine: Machine,
+    clock: VirtualClock,
+    schedule: Schedule,
+    trace: Trace,
+    counts: Counts,
+    entry_points: [u64; 4],
+}
+
+impl World {
+    fn encode(&self) -> Vec<u8> {
+        let mut e = Enc::default();
+        e.u64(self.counts.branches);
+        e.u64(self.counts.instructions);
+        e.u64(self.clock.skipped());
+        self.machine.encode(&mut e);
+        self.schedule.encode(&mut e);
+        self.trace.encode(&mut e);
+        for a in self.entry_points {
+            e.u64(a);
+        }
+        e.0
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut d = Dec::new(bytes);
+        let counts = Counts { branches: d.u64()?, instructions: d.u64()? };
+        let clock = VirtualClock::with_skipped(d.u64()?);
+        let (machine, schedule, trace) = (Machine::decode(&mut d)?, Schedule::decode(&mut d)?, Trace::decode(&mut d)?);
+        let entry_points = [d.u64()?, d.u64()?, d.u64()?, d.u64()?];
+        d.finish()?;
+        Ok(World { machine, clock, schedule, trace, counts, entry_points })
+    }
+}
+
+/// A VM with its memory and vCPU, before either is set up for a boot or a
+/// resume.
+struct Vm {
+    _kvm: Kvm,
+    _vm: VmFd,
+    vcpu: VcpuFd,
+    memory: GuestMemoryMmap,
+    identity: Identity,
+    msrs: MsrSet,
+}
+
+fn create_vm(kernel: &Path, memory: GuestMemoryMmap) -> Result<Vm> {
+    let kvm = Kvm::new().context("opening /dev/kvm")?;
+    if !kvm.check_extension(Cap::SyncRegs) {
+        bail!("KVM lacks KVM_CAP_SYNC_REGS");
+    }
+    snapshot::check_xsave_size(&kvm)?;
+    let vm = kvm.create_vm().context("KVM_CREATE_VM")?;
+    disable_vpmu(&vm)?;
+    msr::install(&vm)?;
+    vm.set_tss_address(TSS_ADDR).context("KVM_SET_TSS_ADDR")?;
+    boot::register_memory(&vm, &memory)?;
+    let vcpu = vm.create_vcpu(0).context("KVM_CREATE_VCPU")?;
+    let cpuid = cpuid::guest_cpuid(&kvm)?;
+    vcpu.set_cpuid2(&cpuid).context("KVM_SET_CPUID2")?;
+    let identity = Identity::new(kernel, &cpuid)?;
+    let msrs = MsrSet::new(&kvm)?;
+    Ok(Vm { _kvm: kvm, _vm: vm, vcpu, memory, identity, msrs })
+}
+
+pub fn run(args: &RunArgs) -> Result<Summary> {
+    let started = Instant::now();
+    pin_to_cpu(args.cpu)?;
+    let (vm, mut world) = match &args.start {
+        Start::Boot { initramfs, seed, append, probe_gap } => {
+            let vm = create_vm(&args.kernel, boot::anonymous_memory()?)?;
+            let mut rng = Rng::new(*seed);
+            let mut rng_seed = [0u8; RNG_SEED_LEN];
+            rng.fill(&mut rng_seed);
+            let entry = boot::load(&vm.memory, &args.kernel, initramfs, &cmdline(append), rng_seed)?;
+            boot::setup_vcpu(&vm.vcpu, entry)?;
+            let mut world = World {
+                machine: Machine::new(),
+                clock: VirtualClock::default(),
+                schedule: Schedule::new(rng, *probe_gap, args.stalls),
+                trace: Trace::new(),
+                counts: Counts { branches: 0, instructions: 0 },
+                entry_points: exact::entry_points(&args.kernel)?,
+            };
+            world.schedule.add_snapshots(&args.snapshot_at, 0)?;
+            (vm, world)
+        }
+        Start::Resume { snapshot } => {
+            let loaded = snapshot::load(snapshot)?;
+            let vm = create_vm(&args.kernel, loaded.memory)?;
+            loaded.identity.check(&vm.identity)?;
+            loaded.vcpu.restore(&vm.vcpu)?;
+            let mut world = World::decode(&loaded.vmm)?;
+            let here = exact::entry_points(&args.kernel)?;
+            if world.entry_points != here {
+                bail!(
+                    "the snapshot's entry-point breakpoints {:x?} are not this VMM's for this kernel ({here:x?})",
+                    world.entry_points
+                );
+            }
+            if let Some(plan) = args.stalls {
+                world.schedule.replace_stalls(plan, world.counts.branches);
+            }
+            world.schedule.add_snapshots(&args.snapshot_at, world.counts.branches)?;
+            eprintln!(
+                "detvm-resume: branch {} from {} in {} ms",
+                world.counts.branches,
+                snapshot.display(),
+                started.elapsed().as_millis()
+            );
+            (vm, world)
+        }
+    };
+    if let Some(path) = &args.log {
+        world.trace.log_to(path)?;
+    }
+    run_loop(vm, world, args, started)
+}
+
+fn run_loop(vm: Vm, mut world: World, args: &RunArgs, started: Instant) -> Result<Summary> {
+    let Vm { vcpu, memory, identity, msrs, .. } = vm;
+    let mut vcpu = vcpu;
+    vcpu.set_sync_valid_reg(SyncReg::Register);
+    vcpu.set_sync_valid_reg(SyncReg::SystemRegister);
+    exact::route_kicks(&vcpu)?;
+    let mut regs = vcpu.get_regs().context("KVM_GET_REGS")?;
+    let mut sregs = vcpu.get_sregs().context("KVM_GET_SREGS")?;
+
+    let console_from = world.machine.console_bytes();
+    let mut stepper = Stepper::new(world.entry_points);
+    let mut counters = GuestCounters::open(world.counts)?;
+    let mut alarm = BranchAlarm::open()?;
+    let mut stats = StopStats::default();
+    let mut host_exits = 0u64;
+    let mut stepping_since: Option<Instant> = None;
+
+    loop {
+        let World { machine, clock, schedule, trace, counts, .. } = &mut world;
+        // The next stop, and how to get there: freely with the alarm armed, or
+        // single-stepping once it is within MARGIN.
+        let timer_target = machine.next_deadline().map(|d| clock.branch_target(d));
+        let target = schedule.next(timer_target);
+        if let Some(t) = target
+            && t <= counts.branches
+        {
+            bail!("the next stop, at branch {t}, is not ahead of the guest (at {})", counts.branches);
+        }
+        let stepping = target.is_some_and(|t| t - counts.branches <= MARGIN);
+        if stepping {
+            alarm.disarm()?;
+            if !stepper.active() {
+                stepper.start(&vcpu, &regs)?;
+                stepping_since = Some(Instant::now());
+            }
+            stepper.before_step(&vcpu, &memory, &regs, &sregs)?;
+        } else {
+            if stepper.active() {
+                stepper.stop(&vcpu)?;
+                stepping_since = None;
+            }
+            match target {
+                Some(t) => alarm.arm(t - MARGIN, counts.branches)?,
+                None => alarm.disarm()?,
+            }
+        }
+        vcpu.get_kvm_run().request_interrupt_window = u8::from(!stepping && machine.pic.has_request());
+
+        let result = vcpu.run();
+        counts.branches = counters.branches()?;
+        let now = clock.now(counts.branches);
+        let exit = match result {
+            Ok(VcpuExit::Intr) => Exit::Host,
+            Err(e) if e.errno() == libc::EINTR => Exit::Host,
+            Err(e) => return Err(e).with_context(|| format!("KVM_RUN after exit #{}", trace.exits())),
+            Ok(VcpuExit::Debug(debug)) => Exit::Debug(debug.dr6),
+            Ok(exit) => {
+                machine.advance(now);
+                let handled = handle_exit(exit, machine, now);
+                // An event the guest armed for no later than now is due now.
+                machine.advance(now);
+                Exit::Guest(handled)
+            }
+        };
+        let synced = vcpu.sync_regs();
+        (regs, sregs) = (synced.regs, synced.sregs);
+        let seq = trace.exits();
+
+        if let Some(t) = target {
+            // Running freely, the guest must stop short of the target; stepping,
+            // it may reach it but never pass it.
+            if counts.branches > t || (!stepping && counts.branches >= t) {
+                bail!(
+                    "missed the stop at branch {t}: the guest is at branch {} (alarm at {:?}, margin {MARGIN}, {}), rip {:#x}\n\
+                     last debug exits: {}",
+                    counts.branches,
+                    alarm.armed(),
+                    if stepping { "stepping" } else { "running freely" },
+                    regs.rip,
+                    stepper.recent()
+                );
+            }
+            if let (false, Exit::Host, Some(at)) = (stepping, &exit, alarm.armed())
+                && counts.branches >= at
+            {
+                stats.landings += 1;
+                stats.skids.push(counts.branches - at);
+            }
+        }
+
+        let ready = vcpu.get_kvm_run().ready_for_interrupt_injection != 0;
+        let event = match exit {
+            Exit::Host => {
+                host_exits += 1;
+                exact::drain_kicks();
+                continue;
+            }
+            Exit::Debug(dr6) => {
+                if !stepping {
+                    bail!("debug exit (dr6 {dr6:#x}) while not stepping, at rip {:#x}", regs.rip);
+                }
+                regs = stepper.after_debug_exit(&vcpu, &memory, dr6, &regs, &sregs)?;
+                if target == Some(counts.branches) {
+                    Event::Stop
+                } else if machine.pic.has_request() && ready {
+                    Event::WindowOpen
+                } else {
+                    continue;
+                }
+            }
+            Exit::Guest(handled) => {
+                let (access, effect) = handled.with_context(|| {
+                    let run = vcpu.get_kvm_run();
+                    let detail = if run.exit_reason == KVM_EXIT_INTERNAL_ERROR {
+                        // SAFETY: the exit reason says `internal` is the live union member.
+                        let internal = unsafe { run.__bindgen_anon_1.internal };
+                        format!(
+                            ", suberror {} data {:x?}",
+                            internal.suberror,
+                            &internal.data[..internal.ndata as usize]
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "at exit #{seq}, rip {:#x}, virtual time {now} ns{detail}\nstack: {}",
+                        regs.rip,
+                        stack_words(&memory, sregs.cr3, regs.rsp)
+                    )
+                })?;
+                Event::Guest(access, effect)
+            }
+        };
+
+        let mut snapshot_here = false;
+        let main = match event {
+            Event::Guest(access, effect) => Some((access, effect)),
+            Event::WindowOpen => {
+                machine.advance(now);
+                Some((Access::bare(ExitKind::IrqWindowOpen), Effect::None))
+            }
+            Event::Stop => {
+                machine.advance(now);
+                let at = counts.branches;
+                let mut reasons = if timer_target == Some(at) { STOP_TIMER } else { 0 };
+                let mut stalled = 0;
+                for due in schedule.take(at) {
+                    match due {
+                        Due::Probe => {
+                            reasons |= STOP_PROBE;
+                            stats.probes += 1;
+                        }
+                        Due::Stall(ns) => {
+                            reasons |= STOP_STALL;
+                            stats.stalls += 1;
+                            clock.stall(ns);
+                            stalled += ns;
+                            machine.advance(clock.now(at));
+                        }
+                        Due::Snapshot => snapshot_here = true,
+                    }
+                }
+                stats.stops += 1;
+                if let Some(since) = stepping_since.replace(Instant::now()) {
+                    stats.stepping += since.elapsed();
+                }
+                if reasons & VISIBLE != 0 {
+                    Some((Access { kind: ExitKind::Stop, addr: reasons, size: 0, data: stalled }, Effect::None))
+                } else {
+                    // Invisible to the guest: a probe records the registers
+                    // and a snapshot stop records nothing; then the run does
+                    // what it would have done here without the stop.
+                    if reasons & STOP_PROBE != 0 {
+                        counts.instructions = counters.instructions()?;
+                        trace.record(&Record {
+                            seq,
+                            kind: ExitKind::Stop,
+                            addr: reasons,
+                            size: 0,
+                            data: 0,
+                            injected: 0,
+                            regs: regs_array(&regs),
+                            branches: counts.branches,
+                            vtime: now,
+                            instructions: counts.instructions,
+                        })?;
+                    }
+                    (machine.pic.has_request() && ready).then(|| (Access::bare(ExitKind::IrqWindowOpen), Effect::None))
+                }
+            }
+        };
+
+        let mut effect = Effect::None;
+        if let Some((Access { kind, addr, size, mut data }, main_effect)) = main {
+            effect = main_effect;
+            if kind == ExitKind::Hlt && !machine.pic.has_request() {
+                // Idle: nothing to deliver, so jump to the next event.
+                if regs.rflags & RFLAGS_IF == 0 {
+                    bail!("the guest halted with interrupts disabled at rip {:#x} (exit #{})", regs.rip, trace.exits());
+                }
+                let deadline = machine.next_deadline().ok_or_else(|| {
+                    anyhow!("the guest is idle with no timer armed at rip {:#x} (exit #{})", regs.rip, trace.exits())
+                })?;
+                data = clock.skip_to(counts.branches, deadline);
+                machine.advance(clock.now(counts.branches));
+            }
+            let injected = if machine.pic.has_request() && ready {
+                let vector = machine.pic.acknowledge();
+                inject(&vcpu, vector)?;
+                0x100 | u64::from(vector)
+            } else {
+                0
+            };
+
+            // An exit the VMM handled or an injection may have taken TF away.
+            stepper.disturbed();
+            counts.instructions = counters.instructions()?;
+            trace.record(&Record {
+                seq: trace.exits(),
+                kind,
+                addr,
+                size,
+                data,
+                injected,
+                regs: regs_array(&regs),
+                branches: counts.branches,
+                vtime: now,
+                instructions: counts.instructions,
+            })?;
+        }
+        if snapshot_here && let Some(dir) = &args.snapshots {
+            stats.snapshots += 1;
+            counts.instructions = counters.instructions()?;
+            let saved = snapshot::save(
+                &dir.join(counts.branches.to_string()),
+                &identity,
+                &VcpuState::capture(&vcpu, &msrs)?,
+                &world.encode(),
+                &memory,
+            )?;
+            eprintln!(
+                "detvm-snapshot: branch {} to {} in {} ms ({} bytes of state), {} ms after start",
+                world.counts.branches,
+                saved.dir.display(),
+                saved.millis,
+                saved.state_bytes,
+                started.elapsed().as_millis()
+            );
+        }
+        if effect == Effect::PowerOff {
+            break;
+        }
+    }
+
+    let World { trace, counts, clock, .. } = world;
+    let exits = trace.exits();
+    let (trace, trace_without_stops) = trace.finish()?;
+    let dump = match &args.memory_dump {
+        Some(path) => Some(File::create(path).with_context(|| format!("creating {}", path.display()))?),
+        None => None,
+    };
+    let memory = memory_hash(&memory, dump)?;
+    let s = &stepper.stats;
+    let stops = format!(
+        "stops={} probes={} stalls={} snapshots={} landings={} {} steps={} steps_per_stop={} us_per_stop={} rearms={} \
+         entry_stops={} tf_scrubbed={} pushf_fixed={}",
+        stats.stops,
+        stats.probes,
+        stats.stalls,
+        stats.snapshots,
+        stats.landings,
+        stats.skid_summary(),
+        s.steps,
+        s.steps.checked_div(stats.stops).unwrap_or(0),
+        (stats.stepping.as_micros() as u64).checked_div(stats.stops).unwrap_or(0),
+        s.rearms,
+        s.entries,
+        s.scrubbed,
+        s.pushf
+    );
+    Ok(Summary {
+        exits,
+        host_exits,
+        trace,
+        trace_without_stops,
+        branches: counts.branches,
+        instructions: counts.instructions,
+        vtime: clock.now(counts.branches),
+        skipped: clock.skipped(),
+        memory,
+        console_from,
+        stops,
+        wall: started.elapsed(),
+    })
+}

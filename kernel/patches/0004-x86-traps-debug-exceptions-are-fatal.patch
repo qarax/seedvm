@@ -1,0 +1,32 @@
+x86/traps: make every debug exception fatal
+
+The guest never uses debug exceptions itself: no kprobes, kgdb, ptrace
+single-step or hardware breakpoints. The detvm VMM single-steps the guest
+with the trap flag to reach exact stops and must leave no TF behind in the
+flag images the guest keeps. A #DB in the guest therefore means TF leaked
+(or the guest tried to debug itself, which detvm does not support): panic,
+which ends the run with an error, instead of letting it pass silently.
+
+diff -Naur a/arch/x86/kernel/traps.c b/arch/x86/kernel/traps.c
+--- a/arch/x86/kernel/traps.c
++++ b/arch/x86/kernel/traps.c
+@@ -1114,6 +1114,9 @@
+ 	irqentry_state_t irq_state = irqentry_nmi_enter(regs);
+ 	instrumentation_begin();
+ 
++	/* detvm: the guest takes no #DB; one means the VMM's trap flag leaked. */
++	panic("detvm: unexpected #DB in the kernel at %pS, dr6 %#lx\n", (void *)regs->ip, dr6);
++
+ 	/*
+ 	 * If something gets miswired and we end up here for a user mode
+ 	 * #DB, we will malfunction.
+@@ -1193,6 +1196,9 @@
+ 	irqentry_enter_from_user_mode(regs);
+ 	instrumentation_begin();
+ 
++	/* detvm: the guest takes no #DB; one means the VMM's trap flag leaked. */
++	panic("detvm: unexpected #DB in user space at %#lx, dr6 %#lx\n", regs->ip, dr6);
++
+ 	/*
+ 	 * Start the virtual/ptrace DR6 value with just the DR_STEP mask
+ 	 * of the real DR6. ptrace_triggered() will set the DR_TRAPn bits.

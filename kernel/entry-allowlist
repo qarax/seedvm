@@ -1,0 +1,7 @@
+# IDT entry stubs that may retire conditional branches, or reach something
+# other than error_entry, before the VMM's entry breakpoints can stop them:
+# "<stub> <why that cannot overshoot an exact stop>".
+asm_exc_int3 the VMM puts a breakpoint on its first instruction (ENTRY_POINTS in vmm/src/exact.rs)
+asm_exc_debug never delivered while stepping: KVM intercepts every #DB then, and patch 0004 makes any other #DB fatal
+asm_exc_double_fault reaches paranoid_entry; a double fault means the guest kernel is dying, and it panics
+asm_exc_nmi nothing raises an NMI: there is no local APIC and the VMM never injects one

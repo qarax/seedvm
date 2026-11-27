@@ -1,0 +1,8 @@
+# Functions in the 64-bit vDSO (embedded in vmlinux as data, mapped into
+# every process) allowed to contain RDTSC or RDTSCP: "<symbol> <why>".
+# All of them run in ring 3, where CR4.TSD (patch 0002) makes RDTSC and RDTSCP
+# fault, and only when the clocksource's vDSO clock mode is TSC, which the
+# detvm clocksource does not set (the TSC clocksource never registers).
+__vdso_gettimeofday reads the TSC only in VDSO_CLOCKMODE_TSC; ring 3, faults under CR4.TSD
+__vdso_clock_gettime reads the TSC only in VDSO_CLOCKMODE_TSC; ring 3, faults under CR4.TSD
+.altinstr_replacement rdtsc_ordered() alternatives for the two functions above

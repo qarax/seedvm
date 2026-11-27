@@ -1,0 +1,69 @@
+x86/tsc: return a guest-local counter from rdtsc() and rdtsc_ordered()
+
+Ring 0 must never execute RDTSC or RDTSCP under the detvm deterministic
+VMM: stock KVM cannot trap them, and the value is host time. Every in-kernel
+user goes through rdtsc() or rdtsc_ordered() (get_cycles() and
+random_get_entropy() call rdtsc() unconditionally because CONFIG_X86_TSC is
+always y on x86_64), so both now return the next value of a guest-local
+counter: monotonic, exit-free, and a function of the guest's own execution
+only. The vDSO keeps the real instructions: it runs in ring 3, where CR4.TSD
+(patch 0002) makes them fault, and without a TSC clocksource it never takes
+the path that reads the TSC.
+
+diff -Naur a/arch/x86/include/asm/tsc.h b/arch/x86/include/asm/tsc.h
+--- a/arch/x86/include/asm/tsc.h
++++ b/arch/x86/include/asm/tsc.h
+@@ -19,6 +19,7 @@
+  * CPU can and will speculatively execute that RDTSC, though, so the
+  * results can be non-monotonic if compared on different CPUs.
+  */
++#ifdef BUILD_VDSO
+ static __always_inline u64 rdtsc(void)
+ {
+ 	EAX_EDX_DECLARE_ARGS(val, low, high);
+@@ -63,6 +64,32 @@
+ 
+ 	return EAX_EDX_VAL(val, low, high);
+ }
++#else /* !BUILD_VDSO */
++/*
++ * detvm: the counter counts reads, not time. Time comes from the detvm
++ * clocksource; the TSC is hidden from CPUID, so the TSC clocksource, TSC
++ * calibration and TSC-based delays never run.
++ */
++extern u64 detvm_cycles;
++
++static __always_inline u64 detvm_next_cycle(void)
++{
++	u64 val = 1;
++
++	asm volatile("lock xaddq %0, %1" : "+r" (val), "+m" (detvm_cycles) : : "memory");
++	return val + 1;
++}
++
++static __always_inline u64 rdtsc(void)
++{
++	return detvm_next_cycle();
++}
++
++static __always_inline u64 rdtsc_ordered(void)
++{
++	return detvm_next_cycle();
++}
++#endif /* BUILD_VDSO */
+ 
+ /*
+  * Standard way to access the cycle counter.
+diff -Naur a/arch/x86/kernel/tsc.c b/arch/x86/kernel/tsc.c
+--- a/arch/x86/kernel/tsc.c
++++ b/arch/x86/kernel/tsc.c
+@@ -40,6 +40,9 @@
+ unsigned int __read_mostly tsc_khz;
+ EXPORT_SYMBOL(tsc_khz);
+ 
++/* detvm: what rdtsc() and rdtsc_ordered() return instead of the TSC. */
++u64 detvm_cycles;
++
+ #define KHZ	1000
+ 
+ /*

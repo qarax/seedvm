@@ -1,0 +1,3 @@
+# Functions in vmlinux allowed to contain RDTSC or RDTSCP, one per line:
+# "<symbol> <why it can never execute>". Patch 0001 removed every site, so
+# the list is empty, and kernel/check-rdtsc.sh fails if one appears.

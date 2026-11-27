@@ -1,0 +1,103 @@
+x86: keep CR4.TSD set so user-space RDTSC and RDTSCP always fault
+
+User space must not read the TSC either. Set CR4.TSD in cpu_init() instead
+of clearing it, pin it with the other CR4 bits that must not change after
+boot, and make the per-task PR_SET_TSC machinery a no-op: PR_TSC_SIGSEGV
+is the only mode, so the context switch never toggles TSD. A user RDTSC
+gets #GP and the task SIGSEGV: a loud failure instead of silent
+nondeterminism.
+
+diff -Naur a/arch/x86/kernel/cpu/common.c b/arch/x86/kernel/cpu/common.c
+--- a/arch/x86/kernel/cpu/common.c
++++ b/arch/x86/kernel/cpu/common.c
+@@ -402,7 +402,8 @@
+ 
+ /* These bits should not change their value after CPU init is finished. */
+ static const unsigned long cr4_pinned_mask = X86_CR4_SMEP | X86_CR4_SMAP | X86_CR4_UMIP |
+-					     X86_CR4_FSGSBASE | X86_CR4_CET | X86_CR4_FRED;
++					     X86_CR4_FSGSBASE | X86_CR4_CET | X86_CR4_FRED |
++					     X86_CR4_TSD;
+ static DEFINE_STATIC_KEY_FALSE_RO(cr_pinning);
+ static unsigned long cr4_pinned_bits __ro_after_init;
+ 
+@@ -2419,7 +2420,10 @@
+ 
+ 	if (IS_ENABLED(CONFIG_X86_64) || cpu_feature_enabled(X86_FEATURE_VME) ||
+ 	    boot_cpu_has(X86_FEATURE_TSC) || boot_cpu_has(X86_FEATURE_DE))
+-		cr4_clear_bits(X86_CR4_VME|X86_CR4_PVI|X86_CR4_TSD|X86_CR4_DE);
++		cr4_clear_bits(X86_CR4_VME|X86_CR4_PVI|X86_CR4_DE);
++
++	/* detvm: RDTSC and RDTSCP fault in user space, always. */
++	cr4_set_bits(X86_CR4_TSD);
+ 
+ 	if (IS_ENABLED(CONFIG_X86_64)) {
+ 		loadsegment(fs, 0);
+diff -Naur a/arch/x86/kernel/process.c b/arch/x86/kernel/process.c
+--- a/arch/x86/kernel/process.c
++++ b/arch/x86/kernel/process.c
+@@ -282,52 +282,21 @@
+ 	pkru_flush_thread();
+ }
+ 
++/* detvm: CR4.TSD is set in cpu_init() and pinned, so there is nothing to do. */
+ void disable_TSC(void)
+ {
+-	preempt_disable();
+-	if (!test_and_set_thread_flag(TIF_NOTSC))
+-		/*
+-		 * Must flip the CPU state synchronously with
+-		 * TIF_NOTSC in the current running context.
+-		 */
+-		cr4_set_bits(X86_CR4_TSD);
+-	preempt_enable();
+-}
+-
+-static void enable_TSC(void)
+-{
+-	preempt_disable();
+-	if (test_and_clear_thread_flag(TIF_NOTSC))
+-		/*
+-		 * Must flip the CPU state synchronously with
+-		 * TIF_NOTSC in the current running context.
+-		 */
+-		cr4_clear_bits(X86_CR4_TSD);
+-	preempt_enable();
+ }
+ 
+ int get_tsc_mode(unsigned long adr)
+ {
+-	unsigned int val;
+-
+-	if (test_thread_flag(TIF_NOTSC))
+-		val = PR_TSC_SIGSEGV;
+-	else
+-		val = PR_TSC_ENABLE;
+-
+-	return put_user(val, (unsigned int __user *)adr);
++	return put_user(PR_TSC_SIGSEGV, (unsigned int __user *)adr);
+ }
+ 
+ int set_tsc_mode(unsigned int val)
+ {
+ 	if (val == PR_TSC_SIGSEGV)
+-		disable_TSC();
+-	else if (val == PR_TSC_ENABLE)
+-		enable_TSC();
+-	else
+-		return -EINVAL;
+-
+-	return 0;
++		return 0;
++	return -EINVAL;
+ }
+ 
+ DEFINE_PER_CPU(u64, msr_misc_features_shadow);
+@@ -718,9 +687,6 @@
+ 		wrmsrq(MSR_IA32_DEBUGCTLMSR, debugctl);
+ 	}
+ 
+-	if ((tifp ^ tifn) & _TIF_NOTSC)
+-		cr4_toggle_bits_irqsoff(X86_CR4_TSD);
+-
+ 	if ((tifp ^ tifn) & _TIF_NOCPUID)
+ 		set_cpuid_faulting(!!(tifn & _TIF_NOCPUID));

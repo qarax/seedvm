@@ -1,0 +1,5 @@
+[toolchain]
+# The guest init is a static musl binary, hence the musl target.
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-unknown-linux-musl"]

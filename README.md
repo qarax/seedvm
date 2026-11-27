@@ -1,0 +1,182 @@
+# detvm
+
+detvm is a deterministic virtual machine monitor for Linux guests, built on
+stock KVM. Run a guest twice from the same seed and it executes identically:
+the same instructions, the same thread interleavings, the same clock readings,
+the same random numbers.
+
+That makes every failure reproducible, and it lets you snapshot a run and try
+different faults from the same point. It is the kind of hypervisor that
+deterministic simulation testing needs, in the spirit of Antithesis.
+
+**Status: experimental.** It boots a patched Linux 6.16 guest from an initramfs
+and runs a built-in test workload. There is no disk or network device yet.
+
+## What it does
+
+- **Deterministic runs.** Same seed, same run, whatever else the host is doing.
+- **Exact stops.** The guest can be stopped at an exact point in its
+  execution, so timer interrupts preempt it at the same instruction every run.
+- **Snapshots.** Save a run at an exact point and resume it later in a new
+  process. The resumed run ends exactly as the original did.
+- **Branching.** Resume one snapshot many times with different fault seeds to
+  explore different futures from the same state.
+- **Faults.** One so far: a stall, where time jumps forward while the guest
+  does not run (what a paused VM looks like from inside).
+
+## Requirements
+
+- A Linux host with `/dev/kvm` and an Intel CPU from Skylake to Coffee Lake.
+  Only an i7-8750H has been tested.
+- Permission to count guest kernel events:
+
+      sudo sysctl -w kernel.perf_event_paranoid=1
+
+- Rust via rustup (the toolchain and musl target are pinned in
+  `rust-toolchain.toml`).
+- For the guest kernel build: gcc, make, flex, bison, bc, libelf headers,
+  binutils, curl and patch.
+
+Nothing else needs root.
+
+## Quick start
+
+    kernel/build.sh                    # guest kernel   -> out/vmlinux
+    scripts/mkinitramfs.sh             # guest userspace -> out/initramfs.cpio
+    cargo build --release -p detvm     # the VMM        -> target/release/detvm
+
+The first kernel build downloads the Linux source (about 150 MB), verifies its
+checksum, applies the patches in `kernel/patches/` and compiles a minimal
+kernel.
+
+Boot the guest:
+
+    target/release/detvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
+        --seed 1 --append detvm.scale=1
+
+The guest's console goes to stdout. When the guest powers off, detvm prints a
+summary line to stderr:
+
+    detvm: exits=27915 trace=60be84c1... branches=218163652 ... memory=b2dc52c5...
+
+Run it again and `trace` and `memory` are the same. Change `--seed` and they
+differ.
+
+- `trace` is a hash of everything the guest did: every exit, with registers,
+  branch count and virtual time.
+- `memory` is a hash of guest RAM at power-off.
+- `branches` is how much work the guest did, which is also its clock.
+
+## Options
+
+| Option | Meaning |
+|---|---|
+| `--seed N` | Boot seed. Feeds the guest's random number generator. |
+| `--append ARGS` | Extra kernel command line. The built-in init needs `detvm.scale=N` (workload size). |
+| `--cpu N` | Host core to pin the guest to (default 2). |
+| `--snapshot-at B,...` | Stop at these branch counts. |
+| `--snapshots DIR` | Save a snapshot at each of those stops, in `DIR/<branch count>`. |
+| `--stalls SEED:GAP:MAX_NS` | Inject stalls about every `GAP` branches, each up to `MAX_NS` of virtual time, chosen by `SEED`. |
+| `--probe-gap N` | Stop about every `N` branches and record the registers. Injects nothing; used to test exact stops. |
+| `--log FILE` | Write a record of every exit. |
+| `--memory-dump FILE` | Write guest RAM at power-off. |
+
+## Snapshots and branching
+
+Take a snapshot partway through a run:
+
+    target/release/detvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
+        --seed 1 --append detvm.scale=1 \
+        --snapshot-at 120000000 --snapshots out/snaps
+
+Resume it. This ends with the same summary as the run above:
+
+    target/release/detvm resume --kernel out/vmlinux --snapshot out/snaps/120000000
+
+Branch from it with different faults. The same stall seed always gives the same
+continuation; another seed gives another one:
+
+    target/release/detvm resume --kernel out/vmlinux --snapshot out/snaps/120000000 \
+        --stalls 7:5000000:3000000
+    target/release/detvm resume --kernel out/vmlinux --snapshot out/snaps/120000000 \
+        --stalls 8:5000000:3000000
+
+A snapshot is a directory holding guest memory (a sparse file) and a small
+state file. Resuming never modifies it. A snapshot only resumes with the kernel
+image and CPU features it was taken with; anything else is refused with a
+message saying what differs.
+
+## When two runs differ
+
+Record both runs with `--log`, then:
+
+    target/release/detvm diff A.log B.log        # the first exit where they differ
+    target/release/detvm console A.log           # console lines with their branch counts
+    target/release/detvm exits A.log             # every exit
+    target/release/detvm memdiff A.mem B.mem     # pages that differ (from --memory-dump)
+
+## How it works
+
+- **One thread, one vCPU.** The VMM and every device model run on the vCPU
+  thread, so nothing races the guest. Concurrency inside the guest comes from
+  its own scheduler.
+- **Time is work done.** A host performance counter counts the guest's retired
+  conditional branches. Virtual time is that count times a constant, plus idle
+  time, which is skipped instantly.
+- **Nothing happens at a host-chosen moment.** Guest-visible events fire only
+  at exits the guest itself causes, or at an exact branch count. To stop at an
+  exact count, the counter interrupts the guest slightly early and the VMM
+  single-steps the rest of the way (`vmm/src/exact.rs`).
+- **No host clock or host randomness.** The guest kernel is patched so it never
+  reads the CPU's timestamp counter, and the CPU's random-number instructions
+  are hidden. Entropy comes from the seed.
+- **No in-kernel device emulation.** The interrupt controller, timer, serial
+  port and clock live in the VMM, which keeps all state in one place for
+  snapshots.
+- **Unknown means stop.** An I/O port, MSR or exit the VMM has not been taught
+  about ends the run with an error naming it.
+
+## Guest kernel
+
+Linux 6.16.9 with a minimal single-CPU configuration (`kernel/detvm.config`)
+and four patches:
+
+| Patch | What it does |
+|---|---|
+| 0001 | The kernel's timestamp-counter reads return a guest-local counter. |
+| 0002 | User-space timestamp-counter reads fault. |
+| 0003 | Adds a clock, a timer and power-off that talk to the VMM. |
+| 0004 | Any debug exception panics, so a single-stepping bug cannot pass silently. |
+
+The build fails if the kernel image still contains a timestamp-counter read, or
+if an exception entry path could escape the VMM's single-stepping.
+
+## Tests
+
+    cargo test -p detvm          # unit tests
+    scripts/experiment.sh        # boots many times and checks every run is identical
+    scripts/snapshots.sh         # checks snapshot, resume and branching
+    scripts/soak.sh              # long runs, to catch rare counter errors
+
+The scripts need the kernel, initramfs and VMM built first. They write a report
+under `out/`. The soak takes hours.
+
+## Limitations
+
+- One vCPU, Intel only, one CPU family tested.
+- The guest must run the patched kernel.
+- No disk or network device yet.
+- Debugging inside the guest (ptrace single-step, hardware watchpoints) is not
+  supported and stops the VMM with an error. So does 32-bit guest code.
+- Each exact stop costs about 8 ms of host time, which makes a CPU-bound guest
+  markedly slower than one without stops.
+- Snapshots are tied to the kernel image and the host CPU model.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `vmm/` | The VMM. |
+| `guest-init/` | The guest's init and test workloads. |
+| `kernel/` | Guest kernel config, patches and build script. |
+| `scripts/` | Initramfs build and the test scripts. |

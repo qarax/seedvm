@@ -1,0 +1,18 @@
+[package]
+name = "detvm"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+kvm-bindings = { version = "0.14", features = ["fam-wrappers", "serde"] }
+kvm-ioctls = "0.25"
+libc = "0.2"
+linux-loader = { version = "0.14", features = ["elf"] }
+vm-memory = { version = "0.18", features = ["backend-mmap"] }
+vm-superio = "0.8"
+vmm-sys-util = "0.15"
+zerocopy = "0.8"
