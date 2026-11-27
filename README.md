@@ -224,3 +224,9 @@ The soak takes hours.
 | `kernel/` | Guest kernel config, patches and build script. |
 | `rootfs/` | The root filesystem: package list and lock, build script, workloads. |
 | `scripts/` | Initramfs build and the test scripts. |
+
+## Licence
+
+The Rust code is licensed under either of the [MIT licence](LICENSE-MIT) or
+the [Apache License 2.0](LICENSE-APACHE), at your option. The kernel patches
+in `kernel/patches/` are derived from Linux and licensed under GPL-2.0.

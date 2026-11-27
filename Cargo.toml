@@ -4,7 +4,7 @@ members = ["vmm", "guest-init"]
 
 [workspace.package]
 edition = "2024"
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [profile.release]
