@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use kvm_bindings::{
     KVM_CAP_PMU_CAPABILITY, KVM_EXIT_INTERNAL_ERROR, KVM_PMU_CAP_DISABLE, KVMIO, kvm_enable_cap, kvm_interrupt,
 };
-use kvm_ioctls::{Cap, Kvm, SyncReg, VcpuExit, VcpuFd, VmFd};
+use kvm_ioctls::{Kvm, SyncReg, VcpuExit, VcpuFd, VmFd};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_sys_util::ioctl::ioctl_with_ref;
 use vmm_sys_util::ioctl_iow_nr;
@@ -30,6 +30,7 @@ use crate::boot::{self, RNG_SEED_LEN};
 use crate::codec::{Dec, Enc};
 use crate::counters::{Counts, GuestCounters};
 use crate::cpuid;
+use crate::doctor;
 use crate::exact::{self, MARGIN, Stepper, translate};
 use crate::machine::{self, Effect, Machine};
 use crate::msr;
@@ -194,12 +195,9 @@ fn pin_to_cpu(cpu: usize) -> Result<()> {
 }
 
 /// No virtual PMU: the guest cannot program counters (and its PMU MSRs do
-/// not exist). Must happen before the vCPU is created.
+/// not exist). Must happen before the vCPU is created; KVM can do it
+/// (doctor::kvm_capabilities).
 fn disable_vpmu(vm: &VmFd) -> Result<()> {
-    let supported = vm.check_extension_raw(KVM_CAP_PMU_CAPABILITY.into());
-    if supported & KVM_PMU_CAP_DISABLE as i32 == 0 {
-        bail!("KVM cannot disable the vPMU (KVM_CAP_PMU_CAPABILITY is {supported:#x})");
-    }
     let mut cap = kvm_enable_cap { cap: KVM_CAP_PMU_CAPABILITY, ..Default::default() };
     cap.args[0] = KVM_PMU_CAP_DISABLE.into();
     vm.enable_cap(&cap).context("disabling the vPMU")?;
@@ -477,10 +475,7 @@ struct Vm {
 /// `kernel` is the vmlinux image.
 fn create_vm(kernel: &[u8], memory: GuestMemoryMmap, disk: Option<block::BaseImage>) -> Result<Vm> {
     let kvm = Kvm::new().context("opening /dev/kvm")?;
-    if !kvm.check_extension(Cap::SyncRegs) {
-        bail!("KVM lacks KVM_CAP_SYNC_REGS");
-    }
-    snapshot::check_xsave_size(&kvm)?;
+    doctor::kvm_capabilities(&kvm)?;
     // KVM_CREATE_VM fails with EINTR when a signal is pending as it registers
     // its MMU notifier (as when the run is being stopped and continued);
     // the guest does not exist yet, so trying again changes nothing.
@@ -581,12 +576,6 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
                 world.schedule.replace_stalls(plan, world.counts.branches);
             }
             world.schedule.add_snapshots(&args.snapshot_at, world.counts.branches)?;
-            eprintln!(
-                "seedvm-resume: branch {} from {} in {} ms",
-                world.counts.branches,
-                snapshot.display(),
-                wall.started().elapsed().as_millis()
-            );
             (vm, world)
         }
     };
@@ -895,15 +884,13 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                 &memory,
                 overlay.as_deref(),
             )?;
-            eprintln!(
-                "seedvm-snapshot: branch {} to {} in {} ms ({} bytes of state), {} ms after start",
-                world.counts.branches,
-                snapshot.dir.display(),
-                snapshot.millis,
-                snapshot.state_bytes,
-                wall.started().elapsed().as_millis()
-            );
-            saved.push(snapshot.dir);
+            saved.push(Json::Obj(vec![
+                ("path", Json::str(snapshot.dir.display().to_string())),
+                ("branch", Json::Num(world.counts.branches)),
+                ("ms", Json::Num(snapshot.millis as u64)),
+                ("state_bytes", Json::Num(snapshot.state_bytes as u64)),
+                ("at_ms", Json::Num(wall.started().elapsed().as_millis() as u64)),
+            ]));
             wall.charge(Phase::Snapshot);
         }
         match (effect, ending) {
@@ -993,7 +980,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         ("console", output(args.console.as_deref(), Json::Null, 0)),
         ("stdout", output(args.stdout.as_deref(), Json::str("stdout"), 1)),
         ("stderr", output(args.stderr.as_deref(), Json::str("stderr"), 2)),
-        ("snapshots", Json::Arr(saved.iter().map(|p| path(p)).collect())),
+        ("snapshots", Json::Arr(saved)),
         (
             "stops",
             Json::Obj(vec![

@@ -34,11 +34,16 @@ const E820_RAM: u32 = 1;
 const SETUP_RNG_SEED: u32 = 9;
 pub const RNG_SEED_LEN: usize = 32;
 
-/// Anonymous, zero-filled guest RAM of `size` bytes.
-pub fn anonymous_memory(size: u64) -> Result<GuestMemoryMmap> {
-    if !(16 << 20..=MAX_MEMORY).contains(&size) || !size.is_multiple_of(1 << 20) {
-        bail!("guest memory must be a whole number of MiB from 16 MiB to {} MiB", MAX_MEMORY >> 20);
+/// `mib` MiB of guest RAM as bytes, if seedvm can give a guest that much.
+pub fn memory_bytes(mib: u64) -> Result<u64> {
+    match mib.checked_mul(1 << 20) {
+        Some(size) if (16 << 20..=MAX_MEMORY).contains(&size) => Ok(size),
+        _ => bail!("guest memory must be from 16 MiB to {} MiB", MAX_MEMORY >> 20),
     }
+}
+
+/// Anonymous, zero-filled guest RAM of `size` bytes (from memory_bytes).
+pub fn anonymous_memory(size: u64) -> Result<GuestMemoryMmap> {
     GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), size as usize)]).context("allocating guest memory")
 }
 

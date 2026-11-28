@@ -11,7 +11,7 @@ use kvm_bindings::{
     KVM_CAP_X86_USER_SPACE_MSR, KVM_MSR_EXIT_REASON_FILTER, KVM_MSR_EXIT_REASON_INVAL, KVM_MSR_EXIT_REASON_UNKNOWN,
     kvm_enable_cap,
 };
-use kvm_ioctls::{Cap, MsrExitReason, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VmFd};
+use kvm_ioctls::{MsrExitReason, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VmFd};
 
 /// What happens when the guest reads or writes an MSR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,13 +117,9 @@ fn bitmap(base: u32, allowed: impl Fn(&Decision) -> bool) -> Vec<u8> {
     bits
 }
 
-/// Turns on MSR exits to user space and installs the filter.
+/// Turns on MSR exits to user space and installs the filter; KVM can do
+/// both (doctor::kvm_capabilities).
 pub fn install(vm: &VmFd) -> Result<()> {
-    for cap in [Cap::X86UserSpaceMsr, Cap::X86MsrFilter] {
-        if !vm.check_extension(cap) {
-            bail!("KVM lacks {cap:?}");
-        }
-    }
     let mut cap = kvm_enable_cap { cap: KVM_CAP_X86_USER_SPACE_MSR, ..Default::default() };
     cap.args[0] = u64::from(KVM_MSR_EXIT_REASON_INVAL | KVM_MSR_EXIT_REASON_UNKNOWN | KVM_MSR_EXIT_REASON_FILTER);
     vm.enable_cap(&cap).context("enabling KVM_CAP_X86_USER_SPACE_MSR")?;

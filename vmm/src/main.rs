@@ -6,6 +6,7 @@ mod cmos;
 mod codec;
 mod counters;
 mod cpuid;
+mod doctor;
 mod exact;
 mod image;
 mod machine;
@@ -44,6 +45,7 @@ const USAGE: &str = "usage:
             [--stderr FILE]
   seedvm image import SOURCE IMAGE [--size MIB]
   seedvm install-guest VMLINUX INITRAMFS
+  seedvm doctor [--kernel VMLINUX] [--initramfs CPIO] [--memory MIB] [--result FILE]
   seedvm index IMAGE
   seedvm diff LOG_A LOG_B
   seedvm memdiff DUMP_A DUMP_B
@@ -65,6 +67,11 @@ fn parse_stalls(value: &str) -> Result<StallPlan> {
         bail!("--stalls needs a gap and a maximum above zero");
     }
     Ok(plan)
+}
+
+/// --memory MIB, as bytes.
+fn parse_memory(value: &str) -> Result<u64> {
+    boot::memory_bytes(value.parse().with_context(|| format!("--memory {value:?} is not a number of MiB"))?)
 }
 
 /// A duration in nanoseconds: a number, optionally ending in ns, us, ms or s.
@@ -93,17 +100,13 @@ fn data_dir() -> Result<PathBuf> {
 
 const GUEST_FILES: [&str; 2] = ["vmlinux", "initramfs.cpio"];
 
-/// The installed guest file `name` (one of GUEST_FILES).
+/// The guest's RAM without --memory.
+const DEFAULT_MEMORY_MIB: u64 = 256;
+
+/// Where the guest file `name` (one of GUEST_FILES) is installed; the
+/// doctor's checks (doctor.rs) find out whether it is there.
 fn installed(name: &str) -> Result<PathBuf> {
-    let path = data_dir()?.join(name);
-    if !path.exists() {
-        bail!(
-            "{} does not exist: install the guest (seedvm install-guest out/vmlinux out/initramfs.cpio) \
-             or name the files with --kernel and --initramfs",
-            path.display()
-        );
-    }
-    Ok(path)
+    Ok(data_dir()?.join(name))
 }
 
 /// `seedvm install-guest`: copies the guest kernel and initramfs into the
@@ -124,7 +127,7 @@ fn install_guest(kernel: &Path, initramfs: &Path) -> Result<()> {
 /// The run's arguments, and where its result goes.
 fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vmm::RunArgs, Option<PathBuf>)> {
     let (mut kernel, mut initramfs, mut seed, mut snapshot, mut image) = (None, None, None, None, None);
-    let (mut probe_gap, mut append, mut memory_mib) = (None, String::new(), 256u64);
+    let (mut probe_gap, mut append, mut memory) = (None, String::new(), DEFAULT_MEMORY_MIB << 20);
     let (mut timer_slack, mut result, mut env, mut workdir, mut command) =
         (timer::DEFAULT_SLACK, None, Vec::new(), None, None);
     let mut run = vmm::RunArgs {
@@ -153,7 +156,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (_, "--kernel") => kernel = Some(PathBuf::from(value()?)),
             (_, "--disk") => run.disk = Some(PathBuf::from(value()?)),
             (_, "--image") => image = Some(PathBuf::from(value()?)),
-            (false, "--memory") => memory_mib = value()?.parse().context("--memory")?,
+            (false, "--memory") => memory = parse_memory(&value()?)?,
             (_, "--cpu") => run.cpu = value()?.parse().context("--cpu")?,
             (_, "--log") => run.log = Some(PathBuf::from(value()?)),
             (_, "--memory-dump") => run.memory_dump = Some(PathBuf::from(value()?)),
@@ -230,7 +233,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             seed: seed.context("--seed is required")?,
             append,
             probe_gap,
-            memory: memory_mib << 20,
+            memory,
             timer_slack,
             command,
         }
@@ -250,9 +253,13 @@ fn run_or_resume(resume: bool, args: impl Iterator<Item = String>) -> Result<Exi
             None => Ok(()),
         }
     };
-    match vmm::run(&run) {
+    // The doctor's checks first, so what they find reads the same here.
+    let boot = match &run.start {
+        vmm::Start::Boot { initramfs, memory, .. } => Some((initramfs.as_path(), *memory)),
+        vmm::Start::Resume { .. } => None,
+    };
+    match doctor::require(doctor::checks(&run.kernel, boot)).and_then(|()| vmm::run(&run)) {
         Ok(finished) => {
-            eprintln!("seedvm: {}", finished.report.flatten());
             write_result(&finished.report)?;
             Ok(ExitCode::from(finished.verdict.exit_code()))
         }
@@ -286,6 +293,33 @@ fn real_main() -> Result<ExitCode> {
             image::import(source.as_ref(), target.as_ref(), size)?;
             eprintln!("seedvm: wrote {target}, {target}.index and {target}.config");
             Ok(ExitCode::SUCCESS)
+        }
+        Some("doctor") => {
+            let (mut kernel, mut initramfs, mut memory, mut result) = (None, None, DEFAULT_MEMORY_MIB << 20, None);
+            while let Some(flag) = args.next() {
+                let mut value = || args.next().with_context(|| format!("{flag} needs a value"));
+                match flag.as_str() {
+                    "--kernel" => kernel = Some(PathBuf::from(value()?)),
+                    "--initramfs" => initramfs = Some(PathBuf::from(value()?)),
+                    "--memory" => memory = parse_memory(&value()?)?,
+                    "--result" => result = Some(PathBuf::from(value()?)),
+                    _ => bail!("unknown option {flag}\n{USAGE}"),
+                }
+            }
+            let kernel = kernel.map_or_else(|| installed(GUEST_FILES[0]), Ok)?;
+            let initramfs = initramfs.map_or_else(|| installed(GUEST_FILES[1]), Ok)?;
+            let checks = doctor::checks(&kernel, Some((&initramfs, memory)));
+            for (name, outcome) in &checks {
+                match outcome {
+                    Ok(found) => println!("ok    {name}: {found}"),
+                    Err(p) => println!("FAIL  {name}: {}\n      to fix: {}", p.what, p.fix),
+                }
+            }
+            if let Some(path) = &result {
+                let doc = doctor::report(&checks).to_json() + "\n";
+                std::fs::write(path, doc).with_context(|| format!("writing {}", path.display()))?;
+            }
+            Ok(if checks.iter().all(|(_, o)| o.is_ok()) { ExitCode::SUCCESS } else { ExitCode::from(ERROR_EXIT) })
         }
         Some("install-guest") => {
             let (Some(kernel), Some(initramfs), None) = (args.next(), args.next(), args.next()) else {

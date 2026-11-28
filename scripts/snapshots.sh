@@ -83,11 +83,11 @@ same "console output" serial "$out/invisible.tsv"
 same "branch count" branches "$out/invisible.tsv"
 same "instruction count" instructions "$out/invisible.tsv"
 same "memory hash" memory "$out/invisible.tsv"
-# "seedvm-snapshot: branch B to DIR in T ms (N bytes of state), A ms after start":
+# Each snapshot in the result: taken at branch B in T ms, A ms after start;
 # the boot reached B after A ms less the time the earlier snapshots took.
 while read -r b took cold; do
 	say "  snapshot at branch $b: taken in $took ms; the boot got there in $cold ms"
-done < <(awk '/^seedvm-snapshot:/ { print $3, $7, $13 - $7 - spent; spent += $7 }' "$out/straight.summary")
+done < <(jq -r '.snapshots[] | "\(.branch) \(.ms) \(.at_ms)"' "$out/straight.json" | awk '{ print $1, $2, $3 - $2 - spent; spent += $2 }')
 for p in "${points[@]}"; do
 	say "  snapshot $p: memory $(stat -c %s "$out/snaps/$p/memory") bytes ($(du -k "$out/snaps/$p/memory" | cut -f1) KiB on disk), state $(stat -c %s "$out/snaps/$p/state") bytes"
 done
@@ -107,7 +107,7 @@ for p in "${points[@]}"; do
 		ends_like "p$p-$i" straight
 	done
 	stop_hog
-	times=$(for i in $(seq 1 "$resumes"); do sed -n 's/^seedvm-resume: .* in \([0-9]*\) ms$/\1/p' "$out/r$p-$i.summary"; done | sort -n)
+	times=$(for i in $(seq 1 "$resumes"); do field wall.startup_ms "r$p-$i"; done | sort -n)
 	say "  snapshot $p: $((resumes + perturbed)) continuations checked; resume took $(head -1 <<<"$times")-$(tail -1 <<<"$times") ms; host exits in the perturbed ones: $(for i in $(seq 1 "$perturbed"); do field host_exits "p$p-$i"; done | tr '\n' ' ')"
 done
 

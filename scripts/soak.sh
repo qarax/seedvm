@@ -35,7 +35,7 @@ record() {
 	local name=$1 trace
 	row "$name" >>"$table"
 	trace=$(values trace <(row "$name"))
-	say "  $name $(sed 's/^seedvm: //' "$out/$name.summary")"
+	say "  $(row "$name" | tr '\t' ' ')"
 	if [ -z "$first_trace" ]; then
 		first_trace=$trace
 		first_log=$out/$name.log

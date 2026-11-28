@@ -38,7 +38,7 @@ use kvm_bindings::{
     CpuId, Msrs, kvm_cpuid_entry2, kvm_debugregs, kvm_mp_state, kvm_msr_entry, kvm_regs, kvm_sregs, kvm_vcpu_events,
     kvm_xcrs, kvm_xsave,
 };
-use kvm_ioctls::{Cap, Kvm, VcpuFd};
+use kvm_ioctls::{Kvm, VcpuFd};
 use vm_memory::mmap::MmapRegionBuilder;
 use vm_memory::{Bytes, FileOffset, GuestAddress, GuestMemoryMmap, GuestRegionMmap};
 
@@ -259,16 +259,6 @@ impl VcpuState {
             .collect::<Result<_>>()?;
         Ok(VcpuState { regs, sregs, xsave, xcrs, msrs, debugregs: d.pod()?, events: d.pod()?, mp_state: d.pod()? })
     }
-}
-
-/// The XSAVE area must fit KVM_GET_XSAVE's 4 KiB (else KVM_GET_XSAVE2 would
-/// be needed).
-pub fn check_xsave_size(kvm: &Kvm) -> Result<()> {
-    let size = kvm.check_extension_int(Cap::Xsave2);
-    if size > 4096 {
-        bail!("this CPU's XSAVE area is {size} bytes; snapshots support 4096");
-    }
-    Ok(())
 }
 
 /// The page size of the memory hash.

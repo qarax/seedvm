@@ -37,7 +37,7 @@ loopback).
 - A Linux host with `/dev/kvm` and an Intel CPU of the Skylake family (Skylake,
   Kaby Lake, Coffee Lake, Comet Lake). Only an i7-8750H has been tested. Newer
   Intel CPUs and AMD are not supported yet.
-- Permission to count guest kernel events:
+- Permission to count guest kernel events (or CAP_PERFMON):
 
       sudo sysctl -w kernel.perf_event_paranoid=1
 
@@ -53,7 +53,8 @@ loopback).
   libarchive); `rootfs/build.sh` also needs curl and GNU tar, and fetching a
   container image needs skopeo.
 
-Nothing else needs root.
+Nothing else needs root. `seedvm doctor` checks the host (see
+[Checking a host](#checking-a-host)).
 
 ## Quick start
 
@@ -61,6 +62,7 @@ Nothing else needs root.
     scripts/mkinitramfs.sh             # guest userspace -> out/initramfs.cpio
     cargo build --release -p seedvm     # the VMM        -> target/release/seedvm
     target/release/seedvm install-guest out/vmlinux out/initramfs.cpio
+    target/release/seedvm doctor       # checks the host and the installed guest
 
 The first kernel build downloads the Linux source (about 150 MB), verifies its
 checksum, applies the patches in `kernel/patches/` and compiles a minimal
@@ -75,12 +77,16 @@ Boot the guest; with no command, its init runs a built-in experiment
     target/release/seedvm run --seed 1 --append seedvm.scale=1
 
 The guest's console (the kernel's messages, the init's and the command's
-output, in order) goes to `--console FILE` when asked for. When the guest
-powers off, seedvm prints a summary line to stderr:
+output, in order) goes to `--console FILE` when asked for. The run's
+result, a JSON document, goes to `--result FILE`; seedvm prints nothing of
+its own unless it fails (then an error on stderr), so in a run with a
+command, seedvm's stdout and stderr are the command's:
 
-    seedvm: verdict=success exit_code=0 status.exited=0 run.seed=1 ... trace=60be84c1... branches=218163652 ...
+    target/release/seedvm run --seed 1 --append seedvm.scale=1 --result out/run.json
+    jq '{verdict, trace, branches}' out/run.json
 
 Run it again and `trace` is the same. Change `--seed` and it differs.
+(`--result /dev/stderr` puts the result on the terminal.)
 
 - `trace` is a hash of everything the guest did: every exit, with registers,
   branch count and virtual time.
@@ -89,7 +95,7 @@ Run it again and `trace` is the same. Change `--seed` and it differs.
   pages that are not all zero, and where they are), and `disk` a hash of
   everything the guest wrote to its disk.
 
-The rest of the line is host-side statistics, which never affect the guest:
+The rest of the result is host-side statistics, which never affect the guest:
 `stops` (how many exact stops, how far the alarm skidded, single-steps per
 stop), `timer` (where timer interrupts fired: at a guest exit, at an exact
 stop, when the guest idled, at a stall; and how late they came) and `wall`,
@@ -113,11 +119,7 @@ Every run ends with a verdict, which is also seedvm's exit code:
 | `stuck_idle` | 4 | The guest went idle with nothing that could ever wake it (no timer armed, or interrupts disabled): a deadlock. |
 | `kernel_panic` | 5 | The guest kernel panicked or crashed. |
 
-`--result FILE` writes the run's result as one JSON document; the summary
-line is the same result, flattened: nested keys joined with dots
-(`stops.count`, `wall.guest_ms`), lists comma-separated, `null` written
-`none`, and spaces, commas, `=` and `%` in values written as `%XX`. The
-result holds `verdict` and `exit_code`; `status` (`exited` or
+`--result FILE` writes the run's result as one JSON document. It holds `verdict` and `exit_code`; `status` (`exited` or
 `signaled`, `null` if the command never reported); `run` (`seed`,
 `timer_slack_ns`, `command` with `argv`, `env` and `workdir`,
 `max_virtual_time_ns`, the `kernel`, `initramfs` and `disk` it used, and
@@ -126,7 +128,8 @@ result holds `verdict` and `exit_code`; `status` (`exited` or
 `disk` (with `--end-hashes`); `console` (where its output went, and its
 size), and `stdout` and `stderr` (where the command's went, and their sizes;
 `from` is how much of each the run had written before a resume began);
-`snapshots` (the directories this invocation saved); and the
+`snapshots` (what this invocation saved: each one's `path`, the `branch` it
+was taken at, `ms` it took, `state_bytes` and `at_ms` after start); and the
 statistics above. When seedvm fails once it has read its options, `--result`
 gets `{"verdict":"error","exit_code":2,"error":"..."}`; a usage error is
 only reported on stderr.
@@ -163,7 +166,7 @@ The image's workloads (`rootfs/files/seedvm/workloads/`) are `sqlite`,
 `postgres` (pgbench), `etcd` (a three-member cluster) and `python`. The
 command reaches the guest through the VMM, not the kernel command line, so
 any arguments work; it is part of the run, and a snapshot carries it. The
-summary line gains `disk.flushed` and `disk.unflushed`, the blocks the guest
+result gains `disk.flushed` and `disk.unflushed`, the blocks the guest
 wrote and did or did not flush.
 
 The command's standard output and standard error are seedvm's own (or the
@@ -212,6 +215,28 @@ A command after `--` replaces both the image's entrypoint and command (unlike
 override the image's. A run has no network, so the image must hold
 everything the command needs. Layers compressed with zstd are not read yet.
 
+## Checking a host
+
+    target/release/seedvm doctor
+
+checks that this host can run seedvm: `/dev/kvm` and the KVM features seedvm
+uses, the CPU model, that this process may count the guest's branches
+(`kernel.perf_event_paranoid` at 1 or less, or CAP_PERFMON) and read the count
+from user space (RDPMC), the guest kernel and initramfs a run would use
+(installed, or `--kernel` and `--initramfs`; the kernel must carry the
+current patches), and free memory (under a cgroup limit, the group's) for a
+guest of `--memory MIB`. Each line is `ok` or `FAIL`, and a failure names the
+command or setting that fixes it. `--result FILE` writes the same as JSON:
+
+    {"ok": false, "checks": [{"name": "counter", "ok": false,
+      "detail": "perf_event_open(...); kernel.perf_event_paranoid is 2, ...",
+      "fix": "sudo sysctl -w kernel.perf_event_paranoid=1, or ..."}, ...]}
+
+The exit code is 0 when every check passes and 2 otherwise. `run` and
+`resume` make the same checks before they start (a resume all but the
+initramfs and memory ones, which its snapshot settles) and stop at the first
+failure with the same words, as an error.
+
 ## Options
 
 | Option | Meaning |
@@ -250,7 +275,7 @@ Take a snapshot partway through a run:
         --seed 1 --append seedvm.scale=1 \
         --snapshot-at 120000000 --snapshots out/snaps
 
-Resume it. This ends with the same summary as the run above:
+Resume it. This ends with the same result as the run above:
 
     target/release/seedvm resume --kernel out/vmlinux --snapshot out/snaps/120000000
 
@@ -341,7 +366,8 @@ if an exception entry path could escape the VMM's single-stepping.
     scripts/soak.sh              # long runs, to catch rare counter errors
 
 The scripts need the kernel, initramfs and VMM built first (and
-`workloads.sh` builds the root filesystem). They write a report under `out/`.
+`workloads.sh` builds the root filesystem), and jq, which reads each run's
+result. They write a report under `out/`.
 The soak takes hours.
 
 ## Limitations

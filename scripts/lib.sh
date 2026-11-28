@@ -12,6 +12,11 @@ for f in "$vmm" "$kernel" "$initramfs"; do
 		exit 1
 	fi
 done
+# The scripts read each run's result (--result) with jq.
+if ! command -v jq >/dev/null; then
+	echo "$(basename "$0"): needs jq" >&2
+	exit 1
+fi
 
 report=$out/report.txt
 failed=0
@@ -21,13 +26,13 @@ run_vmm() { # NAME SEED [seedvm run options...]
 	local name=$1 seed=$2
 	shift 2
 	"$vmm" run --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" --cpu "$cpu" --end-hashes \
-		--console "$out/$name.serial" --stderr "$out/$name.stderr" "$@" >"$out/$name.stdout" 2>"$out/$name.summary"
+		--console "$out/$name.serial" --stderr "$out/$name.stderr" --result "$out/$name.json" "$@" >"$out/$name.stdout" 2>"$out/$name.err"
 }
 
 check_boot() { # NAME STATUS
-	if [ "$2" -ne 0 ] || ! grep -q '^seedvm: verdict=success ' "$out/$1.summary"; then
+	if [ "$2" -ne 0 ] || [ "$(jq -r .verdict "$out/$1.json" 2>/dev/null)" != success ]; then
 		echo "$(basename "$0"): boot $1 failed (exit $2):" >&2
-		cat "$out/$1.summary" >&2
+		cat "$out/$1.err" "$out/$1.json" >&2
 		exit 1
 	fi
 }
@@ -46,7 +51,7 @@ perturbed_boot() {
 	shift 2
 	# Started directly, not through run_vmm, so $! is the VMM itself.
 	"$vmm" run --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" --cpu "$cpu" --end-hashes \
-		--console "$out/$name.serial" --stderr "$out/$name.stderr" "$@" >"$out/$name.stdout" 2>"$out/$name.summary" &
+		--console "$out/$name.serial" --stderr "$out/$name.stderr" --result "$out/$name.json" "$@" >"$out/$name.stdout" 2>"$out/$name.err" &
 	pid=$!
 	(while kill -STOP "$pid" 2>/dev/null; do
 		sleep 0.002
@@ -81,7 +86,7 @@ resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume, checked like a 
 	local name=$1 snap=$2 status=0
 	shift 2
 	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" --end-hashes \
-		--console "$out/$name.serial" --stderr "$out/$name.stderr" "$@" >"$out/$name.stdout" 2>"$out/$name.summary" || status=$?
+		--console "$out/$name.serial" --stderr "$out/$name.stderr" --result "$out/$name.json" "$@" >"$out/$name.stdout" 2>"$out/$name.err" || status=$?
 	check_boot "$name" "$status"
 }
 
@@ -89,7 +94,7 @@ perturbed_resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume while 
 	local name=$1 snap=$2 status=0 pid poker
 	shift 2
 	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" --end-hashes \
-		--console "$out/$name.serial" --stderr "$out/$name.stderr" "$@" >"$out/$name.stdout" 2>"$out/$name.summary" &
+		--console "$out/$name.serial" --stderr "$out/$name.stderr" --result "$out/$name.json" "$@" >"$out/$name.stdout" 2>"$out/$name.err" &
 	pid=$!
 	(while kill -STOP "$pid" 2>/dev/null; do
 		sleep 0.002
@@ -122,9 +127,9 @@ ends_like() {
 	fi
 }
 
-row() { # NAME: the boot as a row of key=value fields
+row() { # NAME: the boot as a row of key=value fields, its result's (NAME.json) with dotted keys
 	printf 'name=%s\tserial=%s\t%s\n' "$1" "$(sha256sum <"$out/$1.serial" | cut -d' ' -f1)" \
-		"$(sed -n 's/^seedvm: //p' "$out/$1.summary" | tr ' ' '\t')"
+		"$(jq -r '[paths(scalars) as $p | "\($p | map(tostring) | join("."))=\(getpath($p) | tostring | gsub("[\t\n]"; " "))"] | join("\t")' "$out/$1.json")"
 }
 
 values() { # KEY TABLE: every value KEY takes, one per row

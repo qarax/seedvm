@@ -118,7 +118,7 @@ say "2. a snapshot in the middle of pgbench (branch $mid)"
 cat <(row pg-ref) <(row pg-straight) >"$out/pg-invisible.tsv"
 same "the snapshot stop is invisible: trace" trace "$out/pg-invisible.tsv"
 same "the snapshot stop is invisible: disk overlay" disk.hash "$out/pg-invisible.tsv"
-say "  $(grep '^seedvm-snapshot:' "$out/pg-straight.summary" | sed 's/^seedvm-snapshot: //')"
+say "  $(jq -r '.snapshots[0] | "branch \(.branch) to \(.path) in \(.ms) ms (\(.state_bytes) bytes of state), \(.at_ms) ms after start"' "$out/pg-straight.json")"
 say "  files: memory $(du -k "$snap/memory" | cut -f1) KiB on disk, disk overlay $(stat -c %s "$snap/disk") bytes, state $(stat -c %s "$snap/state") bytes"
 (cd "$snap" && sha256sum ./*) >"$out/snap.sha256"
 for i in 1 2 3; do
@@ -129,7 +129,7 @@ start_hog
 perturbed_resume pg-p1 "$snap" --disk "$rootfs"
 ends_like pg-p1 pg-straight
 stop_hog
-say "  3 resumes and 1 perturbed end as the straight run did (trace, exits, branches, instructions, memory, disk overlay, console); resume took $(sed -n 's/^seedvm-resume: .* in \([0-9]*\) ms$/\1/p' "$out/pg-r1.summary") ms"
+say "  3 resumes and 1 perturbed end as the straight run did (trace, exits, branches, instructions, memory, disk overlay, console); resume took $(field wall.startup_ms pg-r1) ms"
 for name in s21-a s21-b s22; do
 	seed=${name%-*}
 	resume "$name" "$snap" --disk "$rootfs" --stalls "${seed#s}:5000000:3000000"

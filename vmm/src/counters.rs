@@ -86,7 +86,11 @@ fn open_guest_event(name: &str, type_: u32, config: u64, sample_period: u64, ext
         let err = std::io::Error::last_os_error();
         let paranoid = std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").unwrap_or_default();
         return Err(err).with_context(|| {
-            format!("perf_event_open({name}, guest only); perf_event_paranoid is {} (needs <= 1)", paranoid.trim())
+            format!(
+                "perf_event_open({name}, guest only); kernel.perf_event_paranoid is {}, and counting the guest \
+                 kernel's events needs 1 or less, or CAP_PERFMON",
+                paranoid.trim()
+            )
         });
     }
     // SAFETY: fd is a file descriptor we just opened and nothing else owns.
@@ -150,10 +154,41 @@ struct UserCounter {
     page: *const PerfMmapPage,
 }
 
+impl Drop for UserCounter {
+    fn drop(&mut self) {
+        // SAFETY: unmaps the page map() mapped, which nothing uses after this.
+        unsafe { libc::munmap(self.page as *mut libc::c_void, 4096) };
+    }
+}
+
+/// Why this host cannot count the guest's branches as seedvm does.
+pub enum Unavailable {
+    /// perf refused this process the event (EACCES or EPERM).
+    Denied(anyhow::Error),
+    /// perf would not open the event for another reason.
+    Open(anyhow::Error),
+    /// The count cannot be read from user space (RDPMC).
+    UserRead(anyhow::Error),
+}
+
+/// Whether this host lets seedvm count the guest's branches and read the
+/// count from user space (doctor.rs): opens and maps the event `open` does.
+pub fn check_user_read() -> Result<(), Unavailable> {
+    let name = "retired conditional branches";
+    let file = open_guest_event(name, PERF_TYPE_RAW, BR_INST_RETIRED_CONDITIONAL, NEVER, 0).map_err(|e| {
+        match e.root_cause().downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) {
+            Some(libc::EACCES | libc::EPERM) => Unavailable::Denied(e),
+            _ => Unavailable::Open(e),
+        }
+    })?;
+    UserCounter::map(&file, name).map_err(Unavailable::UserRead)?;
+    Ok(())
+}
+
 impl UserCounter {
     fn map(file: &File, name: &str) -> Result<Self> {
         // SAFETY: maps the event's first page read-only; perf allows that
-        // page alone for any event. The mapping lives as long as the process.
+        // page alone for any event. Drop unmaps it.
         let page =
             unsafe { libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0) };
         if page == libc::MAP_FAILED {
@@ -179,6 +214,10 @@ impl UserCounter {
         loop {
             // SAFETY: the page stays mapped; perf updates it under `lock`,
             // and the loop retries until a read sees no update.
+            // The event is this thread's own, and perf updates the page only on
+            // this CPU in this thread's context (schedule in and out, the PMI),
+            // so a read never overlaps an update; the recheck covers preemption
+            // between the reads.
             let (seq, index, offset, width) = unsafe {
                 let seq = std::ptr::read_volatile(&(*p).lock);
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
