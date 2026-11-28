@@ -82,24 +82,34 @@ fail() {
 	failed=1
 }
 
-# explore_boots PREFIX SEEDS REPEAT [seedvm run options...]: quiet boots in
-# parallel through seedvm explore (each on a CPU of its own from this
-# process's affinity mask, SEEDVM_JOBS at a time if set), checked like boot's.
-# A boot is named PREFIX and its seed, or with REPEAT above 1 its repeat, and
-# gets the files a boot has: $out/NAME.json, .serial, .stdout and .stderr.
-explore_boots() {
-	local prefix=$1 seeds=$2 repeat=$3 status=0 doc jobs=()
-	shift 3
-	doc=$out/$prefix.explore.json
+# run_explore NAME [seedvm explore options...]: seedvm explore with the guest
+# kernel and --out $out/NAME, SEEDVM_JOBS at a time if set; its document goes
+# to $out/NAME.json, its stderr to $out/NAME.err and its exit code to
+# $explored.
+run_explore() {
+	local name=$1 jobs=()
+	shift
 	if [ -n "${SEEDVM_JOBS:-}" ]; then
 		jobs=(--jobs "$SEEDVM_JOBS")
 	fi
-	"$vmm" explore --kernel "$kernel" --initramfs "$initramfs" --seeds "$seeds" --repeat "$repeat" --end-hashes \
-		"${jobs[@]}" --out "$out/$prefix.runs" "$@" >"$doc" 2>"$out/$prefix.explore.err" || status=$?
-	if [ "$status" -ne 0 ]; then
-		echo "$(basename "$0"): boots $prefix* failed (explore exit $status):" >&2
-		cat "$out/$prefix.explore.err" >&2
-		jq -c '.groups' "$doc" >&2 || true
+	explored=0
+	"$vmm" explore --kernel "$kernel" "${jobs[@]}" --out "$out/$name" "$@" >"$out/$name.json" 2>"$out/$name.err" ||
+		explored=$?
+}
+
+# explore_boots PREFIX SEEDS REPEAT [seedvm run options...]: quiet boots in
+# parallel through seedvm explore (each on a CPU of its own from this
+# process's affinity mask), checked like boot's. A boot is named PREFIX and
+# its seed, or with REPEAT above 1 its repeat, and gets the files a boot has:
+# $out/NAME.json, .serial, .stdout and .stderr.
+explore_boots() {
+	local prefix=$1 seeds=$2 repeat=$3
+	shift 3
+	run_explore "$prefix" --initramfs "$initramfs" --seeds "$seeds" --repeat "$repeat" --end-hashes "$@"
+	if [ "$explored" -ne 0 ]; then
+		echo "$(basename "$0"): boots $prefix* failed (explore exit $explored):" >&2
+		cat "$out/$prefix.err" >&2
+		jq -c '.groups' "$out/$prefix.json" >&2 || true
 		exit 1
 	fi
 	local name result console stdout stderr
@@ -109,12 +119,31 @@ explore_boots() {
 		ln -s "$stdout" "$out/$name.stdout"
 		ln -s "$stderr" "$out/$name.stderr"
 	done < <(jq -r --arg p "$prefix" --argjson r "$repeat" \
-		'.runs[] | [$p + (if $r > 1 then .repeat else .seed end | tostring), .result, .console, .stdout, .stderr] | @tsv' "$doc")
+		'.runs[] | [$p + (if $r > 1 then .repeat else .seed end | tostring), .result, .console, .stdout, .stderr] | @tsv' \
+		"$out/$prefix.json")
 }
 
-# explore_cpus PREFIX: the CPUs explore_boots PREFIX ran on.
+# reproduces NAME: each run of exploration NAME that did not succeed ends the
+# same when run again from its command line: exit code, stdout and stderr.
+reproduces() {
+	local doc=$out/$1.json i n=0 cmd status
+	for i in $(jq -r '.runs | to_entries[] | select(.value.verdict != "success") | .key' "$doc"); do
+		cmd=$(jq -r ".runs[$i].reproduce" "$doc")
+		status=0
+		(cd "$(jq -r .explore.cwd "$doc")" && eval "$cmd") >"$out/$1.again.stdout" 2>"$out/$1.again.stderr" || status=$?
+		if [ "$status" != "$(jq -r ".runs[$i].exit_code" "$doc")" ] ||
+			! cmp -s "$out/$1.again.stdout" "$(jq -r ".runs[$i].stdout" "$doc")" ||
+			! cmp -s "$out/$1.again.stderr" "$(jq -r ".runs[$i].stderr" "$doc")"; then
+			fail "$(jq -r ".runs[$i].name" "$doc") of $1 does not reproduce: exit $status, output in $out/$1.again.*"
+		fi
+		n=$((n + 1))
+	done
+	say "  each of the $n failing runs ends the same run again from its command line (exit code, stdout, stderr)"
+}
+
+# explore_cpus NAME: the CPUs exploration NAME ran on.
 explore_cpus() {
-	jq -r '.explore.cpus | map(tostring) | join(",")' "$out/$1.explore.json"
+	jq -r '.explore.cpus | map(tostring) | join(",")' "$out/$1.json"
 }
 
 # allowed_cpus: the CPUs this process may run on, one a line.

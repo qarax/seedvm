@@ -296,7 +296,13 @@ pub fn explore(program: String, args: Vec<String>) -> Result<ExitCode> {
             "--seeds" => seeds = Some(parse_seeds(&flag, &value()?)?),
             "--stall-seeds" => stall_seeds = Some(parse_seeds(&flag, &value()?)?),
             "--stall-gap" => gap = Some(crate::parse_gap(&flag, &value()?)?),
-            "--stall-max" => max_ns = Some(crate::parse_duration(&flag, &value()?)?.max(1)),
+            "--stall-max" => {
+                let ns = crate::parse_duration(&flag, &value()?)?;
+                if ns == 0 {
+                    bail!("--stall-max must be above zero");
+                }
+                max_ns = Some(ns);
+            }
             "--repeat" => {
                 repeat = value()?.parse().context("--repeat")?;
                 if repeat == 0 {

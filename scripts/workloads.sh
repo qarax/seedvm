@@ -27,6 +27,12 @@
 #      and does not wrap at 4.29 s).
 #   4. One seed of the sqlite workload on every CPU this process may use: the
 #      trace, console output, memory and disk overlay must be the same on all.
+#   5. The flaky example's race (examples/flaky.py counter) under seeds 1 to 16,
+#      through seedvm explore: some seeds must fail and some pass, and every
+#      failing run must end the same (exit code, stdout, stderr) when run again
+#      from the command line explore gives for it.
+#   6. Its lease (examples/flaky.py lease): a snapshot of a run where the lease
+#      holds, then stall seeds 1 to 16 from it through explore: likewise.
 set -euo pipefail
 
 runs=${1:-20}
@@ -181,6 +187,36 @@ same "trace" trace "$out/cores.tsv"
 same "console output" serial "$out/cores.tsv"
 same "memory at power-off" memory "$out/cores.tsv"
 same "disk overlay at power-off" disk.hash "$out/cores.tsv"
+
+# found NAME WHAT: exploration NAME found runs that fail and runs that pass.
+found() {
+	if [ "$explored" -ne 1 ] || [ "$(jq '.counts.failed // 0' "$out/$1.json")" -eq 0 ] ||
+		[ "$(jq '.counts.success // 0' "$out/$1.json")" -eq 0 ]; then
+		fail "explore found no mix of failing and passing $2 (exit $explored): $(jq -c .counts "$out/$1.json")"
+	fi
+	while read -r line; do
+		say "  $line"
+	done < <(jq -r '.groups[] | "\(.verdict) \(.status | tojson): \(.seeds | map(tostring) | join(" "))"' "$out/$1.json")
+}
+
+# 5.
+flaky=$(cat "$repo/examples/flaky.py")
+say ""
+say "5. the flaky example's race (examples/flaky.py counter), boot seeds 1 to 16"
+run_explore race --initramfs "$initramfs" --seeds 1..16 --memory 512 --disk "$rootfs" -- python3 -c "$flaky" counter
+found race seeds
+reproduces race
+
+# 6.
+say ""
+say "6. its lease (examples/flaky.py lease): a snapshot, then stall seeds 1 to 16 from it"
+boot lease 1 --memory 512 --disk "$rootfs" --snapshot-at 60000000 --snapshots "$out/lease-snaps" \
+	-- python3 -c "$flaky" lease
+say "  the run without stalls: $(cat "$out/lease.stdout")"
+run_explore lease-stalls --snapshot "$out/lease-snaps/60000000" --disk "$rootfs" \
+	--stall-seeds 1..16 --stall-gap 100000000 --stall-max 80ms
+found lease-stalls "stall seeds"
+reproduces lease-stalls
 
 say ""
 if [ "$failed" -eq 0 ]; then

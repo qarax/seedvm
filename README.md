@@ -354,6 +354,55 @@ that all of them fit in free memory together: without `--jobs` it runs fewer
 at once if they do not, and an explicit `--jobs` that does not fit is refused,
 saying how many would.
 
+## For scripts and agents
+
+Nothing seedvm reports needs a person to read it: a run's verdict is its exit
+code, its result is one JSON document (`--result`), the command's output is
+seedvm's own stdout and stderr, and explore's document says what every run
+did and how to run each again. Here is the loop, end to end, with a
+deliberately flaky program, `examples/flaky.py`: two threads that race on a
+counter, which only some seeds' schedules break, and a lease that only a long
+pause (a stall) breaks.
+
+Check the host, and import an image (once):
+
+    target/release/seedvm doctor --result out/doctor.json
+    skopeo copy docker://docker.io/library/python:3.12-slim oci:out/images/python:latest
+    target/release/seedvm image import out/images/python out/images/python.ext4
+
+Run the program once, with a JSON result. The command carries the program, so
+the image needs no rebuild:
+
+    flaky=$(cat examples/flaky.py)
+    target/release/seedvm run --seed 1 --memory 512 --image out/images/python.ext4 \
+        --result out/run.json -- python3 -c "$flaky" counter
+    jq -c '{verdict, status, trace, vtime_ns}' out/run.json
+
+Search boot seeds for the race:
+
+    target/release/seedvm explore --seeds 1..32 --memory 512 --image out/images/python.ext4 \
+        --out out/race -- python3 -c "$flaky" counter >out/race.json
+    jq -c '.counts, (.groups[] | {verdict, status, seeds})' out/race.json
+
+Run a failing seed again. Its command line is in the document, and it ends the
+same way, with the same output:
+
+    eval "$(jq -r 'first(.groups[] | select(.verdict != "success")) | .reproduce' out/race.json)"
+
+Snapshot a run of the lease partway, then search stall seeds from the
+snapshot, each run a resume of it rather than a boot:
+
+    target/release/seedvm run --seed 1 --memory 512 --image out/images/python.ext4 \
+        --snapshot-at 60000000 --snapshots out/snaps -- python3 -c "$flaky" lease
+    target/release/seedvm explore --snapshot out/snaps/60000000 --image out/images/python.ext4 \
+        --stall-seeds 1..32 --stall-gap 100000000 --stall-max 80ms --out out/lease >out/lease.json
+    jq -c '.counts' out/lease.json
+    eval "$(jq -r 'first(.groups[] | select(.verdict != "success")) | .reproduce' out/lease.json)"
+
+`scripts/workloads.sh` runs the same loop on the root filesystem's Python and
+checks that explore finds failing and passing seeds and that every failing run
+ends the same when run again from its command line.
+
 ## When two runs differ
 
 Record both runs with `--log`, then:
@@ -460,6 +509,7 @@ hours.
 | `kernel/` | Guest kernel config, patches and build script. |
 | `rootfs/` | The root filesystem: package list and lock, build script, workloads. |
 | `scripts/` | Initramfs build and the test scripts. |
+| `examples/` | A deliberately flaky program, for explore (the loop above, and `workloads.sh`). |
 
 ## Licence
 
