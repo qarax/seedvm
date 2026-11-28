@@ -4,8 +4,8 @@
 //! The VMM describes the command in /proc/seedvm-run (kernel patch 0009): a
 //! sequence of records, each `KIND=VALUE` and a NUL. `arg` records are the
 //! arguments in order (the first names the program), `env` records the
-//! environment (`KEY=VALUE`), and one `workdir` record the working
-//! directory.
+//! environment (`KEY=VALUE`), one `workdir` record the working directory,
+//! and an optional `user` record (`UID:GID`) whom to run it as.
 //!
 //! This init stays PID 1: it mounts the root filesystem and the API
 //! filesystems, chroots into it, brings the loopback interface up, runs the
@@ -20,11 +20,13 @@ pub struct Command {
     argv: Vec<CString>,
     env: Vec<CString>,
     workdir: CString,
+    /// The uid and gid to run as; root without.
+    user: Option<(libc::uid_t, libc::gid_t)>,
 }
 
 /// The command a run description describes.
 pub fn parse(description: &[u8]) -> Command {
-    let (mut argv, mut env, mut workdir) = (Vec::new(), Vec::new(), None);
+    let (mut argv, mut env, mut workdir, mut user) = (Vec::new(), Vec::new(), None, None);
     let records = description.strip_suffix(&[0]).expect("the run description ends with a NUL");
     for record in records.split(|b| *b == 0) {
         let eq = record.iter().position(|b| *b == b'=').expect("a run description record has no '='");
@@ -33,11 +35,16 @@ pub fn parse(description: &[u8]) -> Command {
             b"arg" => argv.push(value),
             b"env" => env.push(value),
             b"workdir" => workdir = Some(value),
+            b"user" => {
+                let text = value.to_str().expect("a user record is uid:gid");
+                let (uid, gid) = text.split_once(':').expect("a user record is uid:gid");
+                user = Some((uid.parse().expect("a numeric uid"), gid.parse().expect("a numeric gid")));
+            }
             kind => panic!("unknown run description record {}", String::from_utf8_lossy(kind)),
         }
     }
     assert!(!argv.is_empty(), "the run description has no command");
-    Command { argv, env, workdir: workdir.expect("the run description has no workdir") }
+    Command { argv, env, workdir: workdir.expect("the run description has no workdir"), user }
 }
 
 fn check(rc: libc::c_int, what: &str) {
@@ -176,6 +183,11 @@ fn spawn_and_reap(command: &Command) -> libc::c_int {
             }
             if libc::chdir(command.workdir.as_ptr()) != 0 {
                 fail(&[b"cannot enter the working directory ", command.workdir.as_bytes()].concat(), 127);
+            }
+            if let Some((uid, gid)) = command.user
+                && (libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0)
+            {
+                fail(format!("cannot become user {uid}:{gid}").as_bytes(), 126);
             }
         }
         let Some(program) = find_program(&command.argv[0], &command.env) else {

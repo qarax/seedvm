@@ -7,9 +7,12 @@ use anyhow::{Result, bail};
 use crate::codec::{Dec, Enc};
 use crate::report::Json;
 
-/// The environment a command starts with; `--env` replaces or adds to it.
-pub const DEFAULT_ENV: [(&str, &str); 3] =
-    [("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"), ("HOME", "/root"), ("LANG", "C.UTF-8")];
+/// The PATH a command gets when nothing gives one (the same as docker's).
+pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The environment a command on a bare disk (`--disk`) starts with; `--env`
+/// replaces or adds to it. An image (`--image`) brings its own.
+pub const DEFAULT_ENV: [(&str, &str); 3] = [("PATH", DEFAULT_PATH), ("HOME", "/root"), ("LANG", "C.UTF-8")];
 
 /// The largest description the guest can read: 4096 pages.
 const MAX_DESCRIPTION: usize = 4096 * 4096;
@@ -17,15 +20,29 @@ const MAX_DESCRIPTION: usize = 4096 * 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
     pub argv: Vec<String>,
-    /// `KEY=VALUE`, the defaults first.
+    /// `KEY=VALUE`, the base environment's first.
     pub env: Vec<String>,
     pub workdir: String,
+    /// The uid and gid it runs as; root without.
+    pub user: Option<(u32, u32)>,
+}
+
+/// DEFAULT_ENV as `KEY=VALUE` entries.
+pub fn default_env() -> Vec<String> {
+    DEFAULT_ENV.iter().map(|(k, v)| format!("{k}={v}")).collect()
 }
 
 impl Command {
-    /// Checks what the command line gave. `env` holds `KEY=VALUE` entries,
-    /// each replacing the default of the same key or added after them.
-    pub fn new(argv: Vec<String>, env: &[String], workdir: String) -> Result<Self> {
+    /// Checks what the command line gave. `base` is the environment to start
+    /// from (`default_env`, or an image's), and `env` holds `KEY=VALUE`
+    /// entries, each replacing the base's of the same key or added after.
+    pub fn new(
+        argv: Vec<String>,
+        base: &[String],
+        env: &[String],
+        workdir: String,
+        user: Option<(u32, u32)>,
+    ) -> Result<Self> {
         if argv.is_empty() {
             bail!("the command is empty");
         }
@@ -35,9 +52,8 @@ impl Command {
         if !workdir.starts_with('/') {
             bail!("--workdir {workdir:?} is not an absolute path");
         }
-        let mut merged: Vec<(String, String)> =
-            DEFAULT_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        for entry in env {
+        let mut merged: Vec<(String, String)> = Vec::new();
+        for entry in base.iter().chain(env) {
             let Some((key, value)) = entry.split_once('=').filter(|(k, _)| !k.is_empty()) else {
                 bail!("--env {entry:?} is not KEY=VALUE");
             };
@@ -46,7 +62,8 @@ impl Command {
                 None => merged.push((key.to_string(), value.to_string())),
             }
         }
-        let command = Command { argv, env: merged.into_iter().map(|(k, v)| format!("{k}={v}")).collect(), workdir };
+        let env = merged.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let command = Command { argv, env, workdir, user };
         if command.description().len() > MAX_DESCRIPTION {
             bail!("the command and its environment take more than {MAX_DESCRIPTION} bytes");
         }
@@ -58,7 +75,8 @@ impl Command {
     pub fn description(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let records = self.argv.iter().map(|a| ("arg", a)).chain(self.env.iter().map(|e| ("env", e)));
-        for (kind, value) in records.chain([("workdir", &self.workdir)]) {
+        let user = self.user.map(|(uid, gid)| format!("{uid}:{gid}"));
+        for (kind, value) in records.chain([("workdir", &self.workdir)]).chain(user.iter().map(|u| ("user", u))) {
             out.extend_from_slice(kind.as_bytes());
             out.push(b'=');
             out.extend_from_slice(value.as_bytes());
@@ -73,6 +91,12 @@ impl Command {
             ("argv", strings(&self.argv)),
             ("env", strings(&self.env)),
             ("workdir", Json::str(self.workdir.as_str())),
+            (
+                "user",
+                Json::opt(self.user, |(uid, gid)| {
+                    Json::Obj(vec![("uid", Json::Num(uid.into())), ("gid", Json::Num(gid.into()))])
+                }),
+            ),
         ])
     }
 
@@ -84,13 +108,16 @@ impl Command {
             }
         }
         e.bytes(self.workdir.as_bytes());
+        e.opt_u64(self.user.map(|(uid, gid)| u64::from(uid) << 32 | u64::from(gid)));
     }
 
     pub fn decode(d: &mut Dec) -> Result<Self> {
         let string = |d: &mut Dec| -> Result<String> { Ok(String::from_utf8(d.bytes()?.to_vec())?) };
         let list = |d: &mut Dec| -> Result<Vec<String>> { (0..d.u64()?).map(|_| string(d)).collect() };
         let (argv, env) = (list(d)?, list(d)?);
-        Ok(Command { argv, env, workdir: String::from_utf8(d.bytes()?.to_vec())? })
+        let workdir = String::from_utf8(d.bytes()?.to_vec())?;
+        let user = d.opt_u64()?.map(|v| ((v >> 32) as u32, v as u32));
+        Ok(Command { argv, env, workdir, user })
     }
 }
 
@@ -99,8 +126,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_entries_replace_defaults_or_follow_them() {
-        let c = Command::new(vec!["sh".into()], &["HOME=/tmp".into(), "A=b=c".into()], "/".into()).unwrap();
+    fn env_entries_replace_the_base_or_follow_it() {
+        let env = ["HOME=/tmp".to_string(), "A=b=c".to_string()];
+        let c = Command::new(vec!["sh".into()], &default_env(), &env, "/".into(), None).unwrap();
         assert_eq!(c.env[1], "HOME=/tmp");
         assert_eq!(c.env.last().unwrap(), "A=b=c");
         assert_eq!(c.env.len(), DEFAULT_ENV.len() + 1);
@@ -112,22 +140,26 @@ mod tests {
             argv: vec!["sh".into(), "-c".into(), "echo hi".into()],
             env: vec!["A=1".into()],
             workdir: "/w".into(),
+            user: Some((65532, 7)),
         };
-        assert_eq!(c.description(), b"arg=sh\0arg=-c\0arg=echo hi\0env=A=1\0workdir=/w\0");
+        assert_eq!(c.description(), b"arg=sh\0arg=-c\0arg=echo hi\0env=A=1\0workdir=/w\0user=65532:7\0");
     }
 
     #[test]
     fn bad_commands_are_refused() {
-        assert!(Command::new(vec![], &[], "/".into()).is_err());
-        assert!(Command::new(vec!["a\0b".into()], &[], "/".into()).is_err());
-        assert!(Command::new(vec!["sh".into()], &["=x".into()], "/".into()).is_err());
-        assert!(Command::new(vec!["sh".into()], &["X".into()], "/".into()).is_err());
-        assert!(Command::new(vec!["sh".into()], &[], "relative".into()).is_err());
+        let new = |argv: Vec<String>, env: &[String], workdir: &str| Command::new(argv, &[], env, workdir.into(), None);
+        assert!(new(vec![], &[], "/").is_err());
+        assert!(new(vec!["a\0b".into()], &[], "/").is_err());
+        assert!(new(vec!["sh".into()], &["=x".into()], "/").is_err());
+        assert!(new(vec!["sh".into()], &["X".into()], "/").is_err());
+        assert!(new(vec!["sh".into()], &[], "relative").is_err());
     }
 
     #[test]
     fn round_trips() {
-        let c = Command::new(vec!["sh".into(), "x y".into()], &["A=1".into()], "/srv".into()).unwrap();
+        let c =
+            Command::new(vec!["sh".into(), "x y".into()], &default_env(), &["A=1".into()], "/srv".into(), Some((1, 2)))
+                .unwrap();
         let mut e = Enc::default();
         c.encode(&mut e);
         assert_eq!(Command::decode(&mut Dec::new(&e.0)).unwrap(), c);

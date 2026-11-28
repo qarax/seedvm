@@ -8,9 +8,13 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 blake3 = "1"
+flate2 = "1"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers", "serde"] }
 kvm-ioctls = "0.25"
 libc = "0.2"
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
 linux-loader = { version = "0.14", features = ["elf"] }
 vm-memory = { version = "0.18", features = ["backend-mmap"] }
 virtio-queue = "0.18"

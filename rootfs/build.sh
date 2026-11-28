@@ -9,15 +9,15 @@
 # out/rootfs/cache), and our files in rootfs/files. The packages are
 # unpacked over the minirootfs without running their scripts (the users they
 # would create are in rootfs/files/etc). The tree becomes a tar with sorted
-# names, owner root and one timestamp, and mke2fs builds the ext4 image from
-# that tar with a fixed UUID, hash seed and creation time. Last, seedvm
-# indexes the image (out/rootfs.ext4.index), so the VMM must be built first.
+# names, owner root and one timestamp, and seedvm image import makes the ext4
+# image from it the way it makes one from a container image (fixed UUID, hash
+# seed and timestamps) and indexes it, so the VMM must be built first.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 seedvm=$here/../target/release/seedvm
 if [ ! -x "$seedvm" ]; then
-	echo "build.sh: $seedvm is missing; build it first (cargo build --release -p seedvm), it indexes the image" >&2
+	echo "build.sh: $seedvm is missing; build it first (cargo build --release -p seedvm), it makes the image" >&2
 	exit 1
 fi
 out=$here/../out/rootfs
@@ -25,9 +25,6 @@ cache=$out/cache
 stage=$out/stage
 # 2026-01-01 00:00:00 UTC: what the guest's clock shows at virtual time zero.
 epoch=1767225600
-# "seedvm" in hex, then a fixed tail.
-uuid=73656564-766d-4072-8f6f-746673000001
-size=2G
 mkdir -p "$cache"
 
 files=()
@@ -61,9 +58,5 @@ cp -r --no-preserve=ownership,timestamps "$here/files/." "$stage/"
 
 tar --sort=name --format=gnu --numeric-owner --owner=0 --group=0 --mtime=@"$epoch" \
 	-cf "$out/root.tar" -C "$stage" .
-rm -f "$out/rootfs.ext4.part"
-SOURCE_DATE_EPOCH=$epoch E2FSPROGS_FAKE_TIME=$epoch mke2fs -q -F -t ext4 -L seedvm-root -U "$uuid" \
-	-E hash_seed="$uuid",root_owner=0:0 -d "$out/root.tar" "$out/rootfs.ext4.part" "$size"
-mv "$out/rootfs.ext4.part" "$here/../out/rootfs.ext4"
-"$seedvm" index "$here/../out/rootfs.ext4"
+"$seedvm" image import "$out/root.tar" "$here/../out/rootfs.ext4" --size 2048
 echo "build.sh: out/rootfs.ext4 ($(sha256sum <"$here/../out/rootfs.ext4" | cut -c1-16))"

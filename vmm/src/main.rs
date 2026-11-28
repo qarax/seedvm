@@ -7,6 +7,7 @@ mod codec;
 mod counters;
 mod cpuid;
 mod exact;
+mod image;
 mod machine;
 mod memdiff;
 mod msr;
@@ -32,15 +33,16 @@ use crate::report::Json;
 use crate::schedule::StallPlan;
 
 const USAGE: &str = "usage:
-  seedvm run [--kernel VMLINUX] [--initramfs CPIO] --seed N [--memory MIB] [--disk IMAGE] [--cpu N]
+  seedvm run [--kernel VMLINUX] [--initramfs CPIO] --seed N [--memory MIB] [--disk IMAGE | --image IMAGE] [--cpu N]
             [--timer-slack DURATION] [--max-virtual-time DURATION] [--probe-gap BRANCHES]
             [--snapshot-at BRANCH,...] [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
             [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
             [--stderr FILE] [--append ARGS] [--env KEY=VALUE]... [--workdir DIR] [-- COMMAND [ARGS...]]
-  seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE] [--cpu N] [--max-virtual-time DURATION]
+  seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE | --image IMAGE] [--cpu N] [--max-virtual-time DURATION]
             [--snapshot-at BRANCH,...] [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
             [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
             [--stderr FILE]
+  seedvm image import SOURCE IMAGE [--size MIB]
   seedvm install-guest VMLINUX INITRAMFS
   seedvm index IMAGE
   seedvm diff LOG_A LOG_B
@@ -121,7 +123,7 @@ fn install_guest(kernel: &Path, initramfs: &Path) -> Result<()> {
 
 /// The run's arguments, and where its result goes.
 fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vmm::RunArgs, Option<PathBuf>)> {
-    let (mut kernel, mut initramfs, mut seed, mut snapshot) = (None, None, None, None);
+    let (mut kernel, mut initramfs, mut seed, mut snapshot, mut image) = (None, None, None, None, None);
     let (mut probe_gap, mut append, mut memory_mib) = (None, String::new(), 256u64);
     let (mut timer_slack, mut result, mut env, mut workdir, mut command) =
         (timer::DEFAULT_SLACK, None, Vec::new(), None, None);
@@ -150,6 +152,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
         match (resume, flag.as_str()) {
             (_, "--kernel") => kernel = Some(PathBuf::from(value()?)),
             (_, "--disk") => run.disk = Some(PathBuf::from(value()?)),
+            (_, "--image") => image = Some(PathBuf::from(value()?)),
             (false, "--memory") => memory_mib = value()?.parse().context("--memory")?,
             (_, "--cpu") => run.cpu = value()?.parse().context("--cpu")?,
             (_, "--log") => run.log = Some(PathBuf::from(value()?)),
@@ -186,18 +189,41 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
         }
     }
     run.kernel = kernel.map_or_else(|| installed(GUEST_FILES[0]), Ok)?;
+    if let Some(image) = &image {
+        if run.disk.is_some() {
+            bail!("--image is the disk too: give --image or --disk, not both");
+        }
+        run.disk = Some(image.clone());
+    }
     run.start = if resume {
         vmm::Start::Resume { snapshot: snapshot.context("--snapshot is required")? }
     } else {
-        let command = match command {
-            Some(argv) => {
-                if run.disk.is_none() {
-                    bail!("a command runs in a root image: give one with --disk");
-                }
-                Some(run::Command::new(argv, &env, workdir.unwrap_or_else(|| "/".to_string()))?)
+        // An image (--image) brings its own command, environment, working
+        // directory and user; a bare disk (--disk) brings none.
+        let config = image.as_deref().map(image::Config::load).transpose()?;
+        let command = match (command, config) {
+            (None, None) if !env.is_empty() || workdir.is_some() => {
+                bail!("--env and --workdir need a command (-- COMMAND) or an image (--image)")
             }
-            None if !env.is_empty() || workdir.is_some() => bail!("--env and --workdir need a command (-- COMMAND)"),
-            None => None,
+            (None, None) => None,
+            (Some(argv), None) => {
+                if run.disk.is_none() {
+                    bail!("a command runs in a root image: give one with --disk or --image");
+                }
+                let workdir = workdir.unwrap_or_else(|| "/".to_string());
+                Some(run::Command::new(argv, &run::default_env(), &env, workdir, None)?)
+            }
+            (argv, Some(config)) => {
+                let argv = match argv {
+                    Some(argv) => argv,
+                    None => [config.entrypoint, config.cmd].concat(),
+                };
+                if argv.is_empty() {
+                    bail!("the image has no command of its own (no entrypoint or cmd): give one after --");
+                }
+                let workdir = workdir.or(config.workdir).unwrap_or_else(|| "/".to_string());
+                Some(run::Command::new(argv, &config.env, &env, workdir, config.user)?)
+            }
         };
         vmm::Start::Boot {
             initramfs: initramfs.map_or_else(|| installed(GUEST_FILES[1]), Ok)?,
@@ -245,6 +271,22 @@ fn real_main() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some(command @ ("run" | "resume")) => run_or_resume(command == "resume", args),
+        Some("image") => {
+            let (Some(verb), Some(source), Some(target)) = (args.next(), args.next(), args.next()) else {
+                bail!("{USAGE}")
+            };
+            if verb != "import" {
+                bail!("{USAGE}");
+            }
+            let size = match (args.next().as_deref(), args.next(), args.next()) {
+                (None, None, None) => None,
+                (Some("--size"), Some(mib), None) => Some(mib.parse().context("--size")?),
+                _ => bail!("{USAGE}"),
+            };
+            image::import(source.as_ref(), target.as_ref(), size)?;
+            eprintln!("seedvm: wrote {target}, {target}.index and {target}.config");
+            Ok(ExitCode::SUCCESS)
+        }
         Some("install-guest") => {
             let (Some(kernel), Some(initramfs), None) = (args.next(), args.next(), args.next()) else {
                 bail!("{USAGE}")

@@ -48,8 +48,10 @@ loopback).
   `rust-toolchain.toml`).
 - For the guest kernel build: gcc, make, flex, bison, bc, libelf headers,
   binutils, curl and patch.
-- For the root filesystem: curl, GNU tar and e2fsprogs 1.47.1 or later (its
-  `mke2fs` must be able to read a tarball, which needs libarchive).
+- For the root filesystem and for imported container images: e2fsprogs 1.47.1
+  or later (its `mke2fs` must be able to read a tarball, which needs
+  libarchive); `rootfs/build.sh` also needs curl and GNU tar, and fetching a
+  container image needs skopeo.
 
 Nothing else needs root.
 
@@ -142,8 +144,8 @@ package set, edit `rootfs/packages` and regenerate the lock with
 `python3 rootfs/resolve.py`.
 
 A disk image needs an index next to it, `IMAGE.index`: a hash of each 64 KiB
-of the image, written by `seedvm index IMAGE` (`rootfs/build.sh` runs it, so
-build the VMM first). A run reads only the index at start and checks each
+of the image, written by `seedvm index IMAGE` or by `seedvm image import`
+(which `rootfs/build.sh` uses to make its image, so build the VMM first). A run reads only the index at start and checks each
 part of the image the first time the guest reads it, so a big image costs
 nothing up front; if the image changed after it was indexed, the run stops
 with an error at the first changed part it reads. Snapshots know an image by
@@ -175,6 +177,41 @@ in the console, in order with everything else, and a program that cannot be
 started says so on the command's standard error (with status 127 or 126, as
 in a shell).
 
+## Images from containers
+
+seedvm runs container images: import one into a root image, then run it.
+seedvm does not pull from registries; skopeo does, into a directory or an
+archive:
+
+    skopeo copy docker://docker.io/library/python:3.12-slim oci:out/images/python:latest
+    target/release/seedvm image import out/images/python out/images/python.ext4
+
+SOURCE may be an OCI image layout (as above), an OCI archive (skopeo's
+`oci-archive:`), a docker archive (`docker save`, skopeo's
+`docker-archive:`), or a plain tar of a root filesystem (`rootfs/build.sh`
+makes its image this way). Of a multi-platform image, the linux/amd64 one is
+taken. The layers are checked against the image's digests and applied in
+order, whiteouts included, without root, and the same image always gives the
+same root image, byte for byte, whichever of the formats it came in. The root
+image is 2 GiB, or twice its contents when that is more (it is sparse), unless
+`--size MIB` says otherwise. Next to it are `IMAGE.index` and `IMAGE.config`,
+the container's configuration (entrypoint, command, environment, working
+directory, user) and an `id` that names the image's layers and that
+configuration.
+
+Run it with `--image` in place of `--disk`. Without a command, the image's
+own (its entrypoint and command) runs, with its environment (and, as docker
+gives them, a PATH when it sets none and HOME, the user's home directory), its
+working directory and its user:
+
+    target/release/seedvm run --seed 1 --image out/images/python.ext4
+    target/release/seedvm run --seed 1 --image out/images/python.ext4 -- python3 -c 'print(1 + 1)'
+
+A command after `--` replaces both the image's entrypoint and command (unlike
+`docker run`, which keeps the entrypoint), and `--env` and `--workdir`
+override the image's. A run has no network, so the image must hold
+everything the command needs. Layers compressed with zstd are not read yet.
+
 ## Options
 
 | Option | Meaning |
@@ -191,6 +228,7 @@ in a shell).
 | `--append ARGS` | Extra kernel command line. The built-in experiment reads `seedvm.scale=N`. |
 | `--memory MIB` | Guest RAM (default 256, at most 3072). |
 | `--disk IMAGE` | A disk with this base image, which is never written and needs an index (`seedvm index IMAGE`). A resume must be given the snapshot's. |
+| `--image IMAGE` | An imported image (`seedvm image import`) as the disk, with its configuration: without a command, the image's own runs. |
 | `--cpu N` | Host core to pin the guest to (default 2). |
 | `--timer-slack DURATION` | How late a timer interrupt may come, in virtual time (default 1 ms, at most 1 s). 0 makes every timer deadline an exact stop. Part of the run: a resume continues with its snapshot's. |
 | `--snapshot-at B,...` | Stop at these branch counts (on run or resume: a snapshot carries none). |
