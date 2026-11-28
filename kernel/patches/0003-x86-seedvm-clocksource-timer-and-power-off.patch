@@ -1,8 +1,9 @@
 x86: add the seedvm virtual-time clocksource, event timer and power-off port
 
 Timekeeping and timer events become functions of the guest's execution only:
-the clocksource reads virtual time from the VMM through a port I/O exit, and
-a one-shot event timer in nanoseconds of virtual time replaces the HPET and
+the clocksource reads virtual time from the VMM, all 64 bits in one port I/O
+exit (the IN gives the low half in EAX, and the VMM puts the high half in
+EDX as it completes the IN), so it never wraps; and a one-shot event timer in nanoseconds of virtual time replaces the HPET and
 the PIT as the clockevent device (its interrupt is still IRQ0 on the 8259).
 The PIT's 838 ns ticks made Linux's tick fire early and reprogram it for the
 remainder after nearly every tick; nanoseconds do not round. The TSC,
@@ -23,14 +24,15 @@ diff -Naur a/arch/x86/include/asm/time.h b/arch/x86/include/asm/time.h
 diff -Naur a/arch/x86/kernel/seedvm.c b/arch/x86/kernel/seedvm.c
 --- /dev/null
 +++ b/arch/x86/kernel/seedvm.c
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,91 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Guest side of the seedvm deterministic VMM's paravirtual port I/O device.
 + * The VMM derives virtual time from the guest's own retired branches plus
 + * skipped idle time, so it is a function of the guest's execution only.
 + *
-+ * Port 0xde0, 32-bit read: virtual time in nanoseconds, low 32 bits.
++ * Port 0xde0, 32-bit read: virtual time in nanoseconds, the low 32 bits in
++ *   EAX; the VMM puts the high 32 bits in EDX as it completes the read.
 + * Port 0xde4, 8-bit write: power off.
 + * Port 0xde8, 32-bit write: raise IRQ0 once virtual time has advanced by
 + *   this many nanoseconds (replacing any earlier request).
@@ -52,14 +54,18 @@ diff -Naur a/arch/x86/kernel/seedvm.c b/arch/x86/kernel/seedvm.c
 +
 +static u64 seedvm_clock_read(struct clocksource *cs)
 +{
-+	return inl(SEEDVM_PORT_CLOCK);
++	u32 lo, hi = SEEDVM_PORT_CLOCK;
++
++	/* IN from the port in DX; as it completes it, the VMM sets EDX too. */
++	asm volatile("inl %%dx, %%eax" : "=a" (lo), "+d" (hi));
++	return (u64)hi << 32 | lo;
 +}
 +
 +static struct clocksource seedvm_clocksource = {
 +	.name	= "seedvm",
 +	.rating	= 400,
 +	.read	= seedvm_clock_read,
-+	.mask	= CLOCKSOURCE_MASK(32),
++	.mask	= CLOCKSOURCE_MASK(64),
 +	.flags	= CLOCK_SOURCE_IS_CONTINUOUS | CLOCK_SOURCE_VALID_FOR_HRES,
 +};
 +

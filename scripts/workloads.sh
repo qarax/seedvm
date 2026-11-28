@@ -21,6 +21,9 @@
 #      (quiet and perturbed), to the straight run's end, disk overlay
 #      included; continuations with one stall seed agree, with another they
 #      differ; the snapshot's files do not change.
+#   3. A stall of more than 5 s between two reads of the guest's clock: after
+#      it, the guest's uptime agrees with virtual time (the clock is 64 bits,
+#      and does not wrap at 4.29 s).
 set -euo pipefail
 
 runs=${1:-20}
@@ -147,6 +150,21 @@ if (cd "$snap" && sha256sum --quiet -c "$out/snap.sha256"); then
 	say "  the snapshot's files are byte-identical to what the straight run wrote"
 else
 	fail "a snapshot file changed"
+fi
+
+# 3.
+say ""
+say "3. a stall of more than 5 s (stall seed 5) between two reads of the guest's clock"
+boot stall 1 --disk "$rootfs" --stalls 5:30000000:10000000000 \
+	-- sh -c 'cat /proc/uptime; i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done; cat /proc/uptime'
+read -r before after < <(cut -d' ' -f1 "$out/stall.stdout" | paste -sd' ')
+vtime=$(awk -v v="$(field vtime_ns stall)" 'BEGIN { printf "%.3f", v / 1e9 }')
+if [ "$(field stops.stalls stall)" != 1 ] || ! awk -v a="$before" -v b="$after" 'BEGIN { exit !(b - a > 5) }'; then
+	fail "the stall did not land between the reads: $(field stops.stalls stall) stalls, uptime $before s then $after s"
+elif awk -v b="$after" -v v="$vtime" 'BEGIN { d = v - b; exit !(d >= 0 && d < 0.05) }'; then
+	say "  the guest's uptime went from $before s to $after s across the stall; virtual time at the end: $vtime s"
+else
+	fail "after the stall the guest's uptime is $after s, virtual time $vtime s"
 fi
 
 say ""

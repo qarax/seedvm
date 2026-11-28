@@ -345,7 +345,7 @@ which also says why each option is there) and ten patches:
 |---|---|
 | 0001 | The kernel's timestamp-counter reads return a guest-local counter. |
 | 0002 | User-space timestamp-counter reads trap into the kernel. |
-| 0003 | Adds a clock, a timer and power-off that talk to the VMM. |
+| 0003 | Adds a clock (64 bits, read in one exit), a timer and power-off that talk to the VMM. |
 | 0004 | Any debug exception panics, so a single-stepping bug cannot pass silently. |
 | 0005 | User-space timestamp-counter reads return virtual time. |
 | 0006 | A console that hands the VMM a whole buffer per exit, instead of a serial port's two exits per byte. |

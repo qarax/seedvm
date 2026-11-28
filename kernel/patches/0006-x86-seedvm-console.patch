@@ -9,7 +9,7 @@ output only and passes bytes as written (no CR before LF).
 
 --- a/arch/x86/kernel/seedvm.c	2026-11-27 22:49:39.437624805 +0200
 +++ b/arch/x86/kernel/seedvm.c	2026-11-27 22:49:39.461624869 +0200
-@@ -9,20 +9,27 @@
+@@ -10,20 +10,27 @@
   * Port 0xde8, 32-bit write: raise IRQ0 once virtual time has advanced by
   *   this many nanoseconds (replacing any earlier request).
   * Port 0xdec, 8-bit write: cancel the request.
@@ -37,7 +37,7 @@ output only and passes bytes as written (no CR before LF).
  
  static u64 seedvm_clock_read(struct clocksource *cs)
  {
-@@ -84,3 +91,113 @@
+@@ -89,3 +96,113 @@
  	return clocksource_register_hz(&seedvm_clocksource, NSEC_PER_SEC);
  }
  core_initcall(seedvm_init);

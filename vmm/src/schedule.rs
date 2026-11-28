@@ -33,6 +33,15 @@ pub enum Due {
     Snapshot,
 }
 
+/// Whether `mean_gap` can drive a Generator: above zero, and small enough
+/// that twice it fits.
+pub fn check_gap(mean_gap: u64) -> Result<()> {
+    if mean_gap == 0 || mean_gap > u64::MAX / 2 {
+        bail!("the mean gap must be from 1 to {} branches", u64::MAX / 2);
+    }
+    Ok(())
+}
+
 /// A seeded stream of branch counts: each gap uniform in [1, 2 * mean].
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Generator {
@@ -42,7 +51,9 @@ struct Generator {
 
 impl Generator {
     fn after(&mut self, at: u64) -> u64 {
-        at + 1 + self.rng.next_u64() % (2 * self.mean_gap)
+        // Saturating: with a gap near the largest (check_gap), the next one
+        // may lie past any branch count, and then never comes.
+        at.saturating_add(1 + self.rng.next_u64() % (2 * self.mean_gap))
     }
 
     fn encode(&self, e: &mut Enc) {
@@ -51,7 +62,9 @@ impl Generator {
     }
 
     fn decode(d: &mut Dec) -> Result<Self> {
-        Ok(Generator { rng: Rng::new(d.u64()?), mean_gap: d.u64()? })
+        let (rng, mean_gap) = (Rng::new(d.u64()?), d.u64()?);
+        check_gap(mean_gap)?;
+        Ok(Generator { rng, mean_gap })
     }
 }
 
@@ -199,6 +212,14 @@ mod tests {
             at = next;
             stops.push((at, timer == Some(at), s.take(at)));
         }
+    }
+
+    #[test]
+    fn a_gap_is_positive_and_fits_twice() {
+        assert!(check_gap(0).is_err());
+        assert!(check_gap(1).is_ok());
+        assert!(check_gap(u64::MAX / 2).is_ok());
+        assert!(check_gap(u64::MAX / 2 + 1).is_err());
     }
 
     #[test]

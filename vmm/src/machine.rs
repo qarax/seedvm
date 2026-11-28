@@ -19,7 +19,9 @@ use crate::walltime::ExitClass;
 const TIMER_IRQ: u8 = 0;
 /// The seedvm paravirtual device (the guest side is kernel patches 0003 and
 /// 0006); its timer ports are in timer.rs.
-const SEEDVM_CLOCK: u16 = 0xde0;
+/// 32-bit read: virtual time in nanoseconds, the low half; the high half
+/// reaches the guest's EDX in the same exit (vmm.rs).
+pub const SEEDVM_CLOCK: u16 = 0xde0;
 const SEEDVM_POWER_OFF: u16 = 0xde4;
 /// 32-bit write: console output. The high 20 bits are the guest-physical
 /// address of a page-aligned buffer, the low 12 the number of bytes in it.
@@ -276,7 +278,6 @@ impl Machine {
                 data[0] = self.cmos.read(port, now)?;
             }
             SEEDVM_CLOCK => match data.len() {
-                // The low 32 bits; the guest clocksource has a 32-bit mask.
                 4 => data.copy_from_slice(&(now as u32).to_le_bytes()),
                 n => bail!("{n}-byte read of the seedvm clock port"),
             },

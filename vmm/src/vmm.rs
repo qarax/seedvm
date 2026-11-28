@@ -377,6 +377,16 @@ enum Fired {
 
 /// When the timer fired relative to its deadline (host-side statistics; none
 /// of it is guest-visible).
+/// The guest's interrupt window is open with an interrupt requested, as a
+/// step or a stop found it; a run without the stop would take KVM's
+/// IrqWindowOpen exit here. As at that exit (and every guest exit), the
+/// timer is brought up to now first, so the interrupt delivered is the one
+/// that run delivers.
+fn window_open(machine: &mut Machine, timers: &mut TimerStats, now: u64) -> (Access, Effect) {
+    timers.note(Fired::Exit, machine.advance(now), now);
+    (Access::bare(ExitKind::IrqWindowOpen), Effect::None)
+}
+
 #[derive(Default)]
 struct TimerStats {
     /// Counts by `Fired`.
@@ -662,6 +672,16 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
             Ok(exit) => {
                 timers.note(Fired::Exit, machine.advance(now), now);
                 let handled = handle_exit(exit, machine, &memory, now);
+                if let Ok((Access { kind: ExitKind::IoIn, addr, .. }, _)) = &handled
+                    && *addr == u64::from(machine::SEEDVM_CLOCK)
+                {
+                    // The clock is 64 bits, read in one exit: the IN gives the
+                    // guest the low half (machine.rs), and the high half goes
+                    // in EDX through the synced registers, which KVM writes
+                    // back before it completes the IN (kernel patch 0003).
+                    vcpu.sync_regs_mut().regs.rdx = now >> 32;
+                    vcpu.set_sync_dirty_reg(SyncReg::Register);
+                }
                 // An event the guest armed for no later than now is due now.
                 timers.note(Fired::Exit, machine.advance(now), now);
                 Exit::Guest(handled)
@@ -747,10 +767,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         let mut ending = None;
         let main = match event {
             Event::Guest(access, effect) => Some((access, effect)),
-            Event::WindowOpen => {
-                timers.note(Fired::Exit, machine.advance(now), now);
-                Some((Access::bare(ExitKind::IrqWindowOpen), Effect::None))
-            }
+            Event::WindowOpen => Some(window_open(machine, &mut timers, now)),
             Event::Stop if limit_target == Some(counts.branches) => {
                 // The time limit: the run ends here, before anything else
                 // due here happens but a snapshot. Nothing is recorded: the
@@ -812,7 +829,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                             instructions: counts.instructions,
                         })?;
                     }
-                    (machine.pic.has_request() && ready).then(|| (Access::bare(ExitKind::IrqWindowOpen), Effect::None))
+                    (machine.pic.has_request() && ready).then(|| window_open(machine, &mut timers, now))
                 }
             }
         };

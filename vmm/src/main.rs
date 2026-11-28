@@ -62,11 +62,18 @@ const ERROR_EXIT: u8 = 2;
 fn parse_stalls(value: &str) -> Result<StallPlan> {
     let parts: Vec<&str> = value.split(':').collect();
     let [seed, gap, max] = parts.as_slice() else { bail!("--stalls takes SEED:GAP:MAX_NS") };
-    let plan = StallPlan { seed: seed.parse()?, mean_gap: gap.parse()?, max_ns: max.parse()? };
-    if plan.mean_gap == 0 || plan.max_ns == 0 {
-        bail!("--stalls needs a gap and a maximum above zero");
+    let plan = StallPlan { seed: seed.parse()?, mean_gap: parse_gap("--stalls", gap)?, max_ns: max.parse()? };
+    if plan.max_ns == 0 {
+        bail!("--stalls needs a maximum above zero");
     }
     Ok(plan)
+}
+
+/// A mean gap in branches, for --probe-gap or --stalls (schedule.rs).
+fn parse_gap(flag: &str, value: &str) -> Result<u64> {
+    let gap = value.parse().with_context(|| format!("{flag}: {value:?} is not a number of branches"))?;
+    schedule::check_gap(gap).with_context(|| format!("{flag} {value}"))?;
+    Ok(gap)
 }
 
 /// --memory MIB, as bytes.
@@ -171,7 +178,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (false, "--initramfs") => initramfs = Some(PathBuf::from(value()?)),
             (false, "--seed") => seed = Some(value()?.parse().context("--seed")?),
             (false, "--append") => append = value()?,
-            (false, "--probe-gap") => probe_gap = Some(value()?.parse().context("--probe-gap")?),
+            (false, "--probe-gap") => probe_gap = Some(parse_gap("--probe-gap", &value()?)?),
             (false, "--env") => env.push(value()?),
             (false, "--workdir") => workdir = Some(value()?),
             (false, "--timer-slack") => {

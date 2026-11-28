@@ -9,7 +9,7 @@ User space cannot reach the ports itself (there is no IOPL or ioperm).
 
 --- a/arch/x86/kernel/seedvm.c	2026-11-28 07:28:28.610411724 +0200
 +++ b/arch/x86/kernel/seedvm.c	2026-11-28 07:28:38.567438328 +0200
-@@ -12,6 +12,11 @@
+@@ -13,6 +13,11 @@
   * Port 0xdf0, 32-bit write: console output. The high 20 bits are the
   *   physical address of a page-aligned buffer, the low 12 the number of bytes
   *   in it.
@@ -21,7 +21,7 @@ User space cannot reach the ports itself (there is no IOPL or ioperm).
   */
  #include <linux/clockchips.h>
  #include <linux/clocksource.h>
-@@ -20,9 +25,11 @@
+@@ -21,9 +26,11 @@
  #include <linux/init.h>
  #include <linux/io.h>
  #include <linux/notifier.h>
@@ -33,7 +33,7 @@ User space cannot reach the ports itself (there is no IOPL or ioperm).
  #include <asm/time.h>
  
  #define SEEDVM_PORT_CLOCK	0xde0
-@@ -30,6 +37,9 @@
+@@ -31,6 +38,9 @@
  #define SEEDVM_PORT_TIMER_ARM	0xde8
  #define SEEDVM_PORT_TIMER_STOP	0xdec
  #define SEEDVM_PORT_CONSOLE	0xdf0
@@ -43,7 +43,7 @@ User space cannot reach the ports itself (there is no IOPL or ioperm).
  
  static u64 seedvm_clock_read(struct clocksource *cs)
  {
-@@ -201,3 +211,64 @@
+@@ -206,3 +216,64 @@
  	return 0;
  }
  device_initcall(seedvm_tty_init);

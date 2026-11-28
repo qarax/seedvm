@@ -8,7 +8,7 @@ writable by every user, since the command may not run as root.
 
 --- a/arch/x86/kernel/seedvm.c	2026-11-28 09:00:49.465628794 +0200
 +++ b/arch/x86/kernel/seedvm.c	2026-11-28 09:00:49.494629681 +0200
-@@ -17,6 +17,8 @@
+@@ -18,6 +18,8 @@
   *   page-aligned buffer, the low 12 a page number: the VMM copies that page
   *   of the run description into the buffer.
   * Port 0xdfc, 32-bit write: the command's wait status.
@@ -17,7 +17,7 @@ writable by every user, since the command may not run as root.
   */
  #include <linux/clockchips.h>
  #include <linux/clocksource.h>
-@@ -40,6 +42,8 @@
+@@ -41,6 +43,8 @@
  #define SEEDVM_PORT_RUN_SIZE	0xdf4
  #define SEEDVM_PORT_RUN_PAGE	0xdf8
  #define SEEDVM_PORT_STATUS	0xdfc
@@ -26,7 +26,7 @@ writable by every user, since the command may not run as root.
  
  static u64 seedvm_clock_read(struct clocksource *cs)
  {
-@@ -264,10 +268,55 @@
+@@ -269,10 +273,55 @@
  	.proc_write	= seedvm_status_write,
  };
  
