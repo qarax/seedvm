@@ -1,0 +1,22 @@
+block: no I/O statistics for blk-mq queues
+
+Under the seedvm VMM every clock read is a VM exit, and the per-request I/O
+statistics read the clock when a request is submitted and when it ends: a
+third of PostgreSQL's clock reads under pgbench. Nothing in a seedvm guest
+reads the statistics (there is no sysfs), so blk-mq queues no longer keep
+them.
+
+--- a/block/blk-mq.c	2026-11-28 00:34:03.310292348 +0200
++++ b/block/blk-mq.c	2026-11-28 00:34:03.348292448 +0200
+@@ -4391,7 +4391,11 @@
+ 
+ 	if (!lim)
+ 		lim = &default_lim;
+-	lim->features |= BLK_FEAT_IO_STAT | BLK_FEAT_NOWAIT;
++	/*
++	 * seedvm: no I/O statistics. They time every request, and each clock
++	 * read is a VM exit.
++	 */
++	lim->features |= BLK_FEAT_NOWAIT;
+ 	if (set->nr_maps > HCTX_TYPE_POLL)
+ 		lim->features |= BLK_FEAT_POLL;

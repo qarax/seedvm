@@ -214,7 +214,7 @@ Record both runs with `--log`, then:
 ## Guest kernel
 
 Linux 6.16.9 with a minimal single-CPU configuration (`kernel/seedvm.config`,
-which also says why each option is there) and seven patches:
+which also says why each option is there) and eight patches:
 
 | Patch | What it does |
 |---|---|
@@ -225,6 +225,7 @@ which also says why each option is there) and seven patches:
 | 0005 | User-space timestamp-counter reads return virtual time. |
 | 0006 | A console that hands the VMM a whole buffer per exit, instead of a serial port's two exits per byte. |
 | 0007 | The interrupt controller acknowledges interrupts by itself (auto-EOI), so an interrupt costs no exits for it. |
+| 0008 | Block devices keep no I/O statistics, which read the clock for every request. |
 
 The build fails if the kernel image still contains a timestamp-counter read, or
 if an exception entry path could escape the VMM's single-stepping.
