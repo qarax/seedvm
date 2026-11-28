@@ -93,7 +93,8 @@ pub fn describe(status: libc::c_int) -> String {
 }
 
 /// The program `name` names: itself if it has a slash, else the first
-/// executable of that name in the command's PATH.
+/// executable regular file of that name in the command's PATH (a directory
+/// of that name is passed over, as a shell does).
 fn find_program(name: &CStr, env: &[CString]) -> Option<CString> {
     if name.to_bytes().contains(&b'/') {
         return Some(name.to_owned());
@@ -104,8 +105,14 @@ fn find_program(name: &CStr, env: &[CString]) -> Option<CString> {
         candidate.push(b'/');
         candidate.extend_from_slice(name.to_bytes());
         let candidate = CString::new(candidate).unwrap();
-        // SAFETY: a NUL-terminated path.
-        (unsafe { libc::access(candidate.as_ptr(), libc::X_OK) } == 0).then_some(candidate)
+        // SAFETY: a NUL-terminated path, and a stat buffer that outlives the call.
+        let runnable = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            libc::stat(candidate.as_ptr(), &mut st) == 0
+                && st.st_mode & libc::S_IFMT == libc::S_IFREG
+                && libc::access(candidate.as_ptr(), libc::X_OK) == 0
+        };
+        runnable.then_some(candidate)
     })
 }
 
@@ -114,6 +121,11 @@ pub fn run(command: &Command) -> libc::c_int {
     println!("seedvm-init: command {}", command.argv.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
     mount(c"devtmpfs", c"/dev", c"devtmpfs", 0);
     mount(c"/dev/vda", c"/newroot", c"ext4", 0);
+    // An image need not have its mount points (one built FROM scratch has
+    // none); they are made in the disk overlay, as the guest's own writes.
+    for dir in [c"/newroot/proc", c"/newroot/dev", c"/newroot/tmp", c"/newroot/run"] {
+        mkdir(dir);
+    }
     mount(c"proc", c"/newroot/proc", c"proc", 0);
     mount(c"devtmpfs", c"/newroot/dev", c"devtmpfs", 0);
     mkdir(c"/newroot/dev/shm");

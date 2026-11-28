@@ -15,7 +15,7 @@
 //! command, environment, working directory, user) is kept next to it in
 //! IMAGE.config, which `seedvm run --image` reads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -178,7 +178,8 @@ fn normalize(raw: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 /// Where a file's contents are: in which layer tar, at what offset, how long.
-#[derive(Clone, Copy, Debug)]
+/// Files hard-linked together share theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Data {
     layer: usize,
     offset: u64,
@@ -190,7 +191,6 @@ enum Kind {
     File,
     Dir,
     Symlink,
-    Hardlink,
     Char,
     Block,
     Fifo,
@@ -205,7 +205,7 @@ struct Node {
     gid: u64,
     mtime: u64,
     data: Option<Data>,
-    /// A symlink's target as written, or a hardlink's target path.
+    /// A symlink's target, as written.
     link: Option<Vec<u8>>,
     device: (u32, u32),
     xattrs: Vec<(String, Vec<u8>)>,
@@ -217,11 +217,14 @@ struct Tree {
     layers: Vec<File>,
 }
 
+/// The longest chain of symlinks a path may go through (the kernel's limit).
+const MAX_SYMLINKS: usize = 40;
+
 impl Tree {
-    /// Removes `path`'s descendants that came from layers below `layer`.
+    /// Removes `path`'s descendants that came from layers below `layer`;
+    /// for the root (the empty path), everything below `layer`.
     fn remove_below(&mut self, path: &[u8], layer: usize) {
-        let mut prefix = path.to_vec();
-        prefix.push(b'/');
+        let prefix = if path.is_empty() { Vec::new() } else { [path, b"/"].concat() };
         let doomed: Vec<Vec<u8>> = self
             .nodes
             .range(prefix.clone()..)
@@ -234,14 +237,65 @@ impl Tree {
         }
     }
 
-    /// Applies one layer: its whiteouts first, then its files.
+    /// `path` (normalized) with every symlink among its parent directories
+    /// followed inside the image, as extracting the layer onto the tree
+    /// would: over a lower bin -> usr/bin, a layer's bin/tool is
+    /// usr/bin/tool. An absolute target starts at the image's root, and ".."
+    /// stops there. The last component is not followed: the entry replaces
+    /// what is there.
+    fn resolve_parents(&self, path: &[u8]) -> Result<Vec<u8>> {
+        let shown = || String::from_utf8_lossy(path).into_owned();
+        let mut rest: VecDeque<Vec<u8>> = path.split(|b| *b == b'/').map(<[u8]>::to_vec).collect();
+        let last = rest.pop_back().expect("split yields at least one part");
+        let mut done: Vec<Vec<u8>> = Vec::new();
+        let mut hops = 0;
+        while let Some(part) = rest.pop_front() {
+            match part.as_slice() {
+                b"" | b"." => continue,
+                b".." => {
+                    done.pop();
+                    continue;
+                }
+                _ => done.push(part),
+            }
+            match self.nodes.get(&done.join(&b'/')) {
+                Some(Node { kind: Kind::Symlink, link: Some(target), .. }) => {
+                    hops += 1;
+                    if hops > MAX_SYMLINKS {
+                        bail!("/{}: too many levels of symbolic links", shown());
+                    }
+                    done.pop();
+                    if target.starts_with(b"/") {
+                        done.clear();
+                    }
+                    for c in target.split(|b| *b == b'/').rev() {
+                        rest.push_front(c.to_vec());
+                    }
+                }
+                Some(node) if node.kind != Kind::Dir => {
+                    bail!("/{}: /{} is not a directory", shown(), String::from_utf8_lossy(&done.join(&b'/')))
+                }
+                _ => {}
+            }
+        }
+        done.push(last);
+        Ok(done.join(&b'/'))
+    }
+
+    /// Applies one layer, entry by entry, as extracting it would: whiteouts
+    /// hide what lower layers put, an entry replaces what is at its path, and
+    /// a hard link becomes a file with its target's contents (write_tar links
+    /// such files again).
     fn apply(&mut self, layer: usize) -> Result<()> {
         let file = self.layers[layer].try_clone()?;
         let mut archive = tar::Archive::new(file);
-        let mut nodes = Vec::new();
         for entry in archive.entries().context("reading a layer")? {
             let mut entry = entry.context("reading a layer")?;
-            let Some(path) = normalize(&entry.path_bytes())? else { continue };
+            if entry.header().entry_type() == EntryType::XGlobalHeader {
+                continue;
+            }
+            let Some(written) = normalize(&entry.path_bytes())? else { continue };
+            let path = self.resolve_parents(&written)?;
             let (name, parent) = match path.iter().rposition(|b| *b == b'/') {
                 Some(i) => (&path[i + 1..], &path[..i]),
                 None => (&path[..], &b""[..]),
@@ -259,57 +313,63 @@ impl Tree {
                 self.remove_below(&hidden, layer);
                 continue;
             }
+            let shown = || String::from_utf8_lossy(&path).into_owned();
             let header = entry.header();
-            if header.entry_type() == EntryType::XGlobalHeader {
-                continue;
-            }
-            let kind = match header.entry_type() {
-                EntryType::Regular | EntryType::Continuous => Kind::File,
-                EntryType::Directory => Kind::Dir,
-                EntryType::Symlink => Kind::Symlink,
-                EntryType::Link => Kind::Hardlink,
-                EntryType::Char => Kind::Char,
-                EntryType::Block => Kind::Block,
-                EntryType::Fifo => Kind::Fifo,
-                other => bail!("{}: tar entry type {other:?} is not supported", String::from_utf8_lossy(&path)),
-            };
-            let (mut uid, mut gid, mut mtime) = (header.uid()?, header.gid()?, header.mtime()?);
-            let mode = header.mode()?;
-            let device = match kind {
-                Kind::Char | Kind::Block => (header.device_major()?.unwrap_or(0), header.device_minor()?.unwrap_or(0)),
-                _ => (0, 0),
-            };
-            let link = match kind {
-                Kind::Symlink => entry.link_name_bytes().map(|l| l.to_vec()),
-                Kind::Hardlink => {
-                    let target = entry.link_name_bytes().context("a hardlink without a target")?;
-                    Some(normalize(&target)?.context("a hardlink to the root")?)
+            let node = if header.entry_type() == EntryType::Link {
+                let target = entry.link_name_bytes().context("a hard link without a target")?;
+                let target = normalize(&target)?.context("a hard link to the root")?;
+                let target = self.resolve_parents(&target)?;
+                let shared = self.nodes.get(&target).with_context(|| {
+                    format!("/{} links to /{}, which is not there", shown(), String::from_utf8_lossy(&target))
+                })?;
+                if shared.kind == Kind::Dir {
+                    bail!("/{} is a hard link to a directory", shown());
                 }
-                _ => None,
-            };
-            let mut xattrs = Vec::new();
-            if let Some(pax) = entry.pax_extensions()? {
-                for ext in pax {
-                    let ext = ext?;
-                    let (key, value) = (ext.key().context("a PAX key that is not UTF-8")?, ext.value_bytes());
-                    let number = || -> Result<u64> {
-                        let text = std::str::from_utf8(value)?;
-                        Ok(text.split('.').next().unwrap_or("").parse()?)
-                    };
-                    match key {
-                        "uid" => uid = number()?,
-                        "gid" => gid = number()?,
-                        "mtime" => mtime = number()?,
-                        k if k.starts_with("SCHILY.xattr.") => xattrs.push((k.to_string(), value.to_vec())),
-                        _ => {}
+                Node { layer, ..shared.clone() }
+            } else {
+                let kind = match header.entry_type() {
+                    EntryType::Regular | EntryType::Continuous => Kind::File,
+                    EntryType::Directory => Kind::Dir,
+                    EntryType::Symlink => Kind::Symlink,
+                    EntryType::Char => Kind::Char,
+                    EntryType::Block => Kind::Block,
+                    EntryType::Fifo => Kind::Fifo,
+                    other => bail!("/{}: tar entry type {other:?} is not supported", shown()),
+                };
+                let (mut uid, mut gid, mut mtime) = (header.uid()?, header.gid()?, header.mtime()?);
+                let mode = header.mode()?;
+                let device = match kind {
+                    Kind::Char | Kind::Block => {
+                        (header.device_major()?.unwrap_or(0), header.device_minor()?.unwrap_or(0))
+                    }
+                    _ => (0, 0),
+                };
+                let link = match kind {
+                    Kind::Symlink => Some(entry.link_name_bytes().context("a symlink without a target")?.to_vec()),
+                    _ => None,
+                };
+                let mut xattrs = Vec::new();
+                if let Some(pax) = entry.pax_extensions()? {
+                    for ext in pax {
+                        let ext = ext?;
+                        let (key, value) = (ext.key().context("a PAX key that is not UTF-8")?, ext.value_bytes());
+                        let number = || -> Result<u64> {
+                            let text = std::str::from_utf8(value)?;
+                            Ok(text.split('.').next().unwrap_or("").parse()?)
+                        };
+                        match key {
+                            "uid" => uid = number()?,
+                            "gid" => gid = number()?,
+                            "mtime" => mtime = number()?,
+                            k if k.starts_with("SCHILY.xattr.") => xattrs.push((k.to_string(), value.to_vec())),
+                            _ => {}
+                        }
                     }
                 }
-            }
-            let data =
-                (kind == Kind::File).then(|| Data { layer, offset: entry.raw_file_position(), size: entry.size() });
-            nodes.push((path, Node { layer, kind, mode, uid, gid, mtime, data, link, device, xattrs }));
-        }
-        for (path, node) in nodes {
+                let data =
+                    (kind == Kind::File).then(|| Data { layer, offset: entry.raw_file_position(), size: entry.size() });
+                Node { layer, kind, mode, uid, gid, mtime, data, link, device, xattrs }
+            };
             if node.kind != Kind::Dir {
                 // A file over a directory hides the directory's contents.
                 self.remove_below(&path, layer);
@@ -368,13 +428,13 @@ impl Tree {
         Ok((uid, gid))
     }
 
-    /// Writes the tree as one tar, sorted by path, hardlinks last (after
-    /// their targets).
+    /// Writes the tree as one tar, sorted by path. Files that share their
+    /// contents (hard-linked in a layer) are hard links to the first of them.
     fn write_tar(&self, path: &Path) -> Result<u64> {
         let mut builder = tar::Builder::new(BufWriter::new(File::create(path)?));
         let mut content = 0u64;
-        let (links, others): (Vec<_>, Vec<_>) = self.nodes.iter().partition(|(_, n)| n.kind == Kind::Hardlink);
-        for (name, node) in others.into_iter().chain(links) {
+        let mut first: HashMap<Data, &[u8]> = HashMap::new();
+        for (name, node) in &self.nodes {
             if !node.xattrs.is_empty() {
                 builder.append_pax_extensions(node.xattrs.iter().map(|(k, v)| (k.as_str(), v.as_slice())))?;
             }
@@ -384,27 +444,27 @@ impl Tree {
             header.set_gid(node.gid);
             header.set_mtime(node.mtime);
             header.set_size(0);
-            let name = Path::new(OsStr::from_bytes(name));
+            let path_of = |name: &[u8]| Path::new(OsStr::from_bytes(name)).to_path_buf();
             match node.kind {
                 Kind::File => {
                     let data = node.data.expect("a file has data");
-                    header.set_entry_type(EntryType::Regular);
-                    header.set_size(data.size);
-                    content += data.size.div_ceil(4096) * 4096;
-                    let reader = At { file: &self.layers[data.layer], pos: data.offset, end: data.offset + data.size };
-                    builder.append_data(&mut header, name, reader)?;
-                }
-                Kind::Symlink | Kind::Hardlink => {
-                    let target = node.link.as_deref().expect("a link has a target");
-                    if node.kind == Kind::Hardlink && !self.nodes.contains_key(target) {
-                        bail!("/{} links to /{}, which no layer left", name.display(), String::from_utf8_lossy(target));
-                    }
-                    header.set_entry_type(if node.kind == Kind::Symlink {
-                        EntryType::Symlink
+                    if let Some(target) = first.get(&data) {
+                        header.set_entry_type(EntryType::Link);
+                        builder.append_link(&mut header, path_of(name), path_of(target))?;
                     } else {
-                        EntryType::Link
-                    });
-                    builder.append_link(&mut header, name, Path::new(OsStr::from_bytes(target)))?;
+                        first.insert(data, name);
+                        header.set_entry_type(EntryType::Regular);
+                        header.set_size(data.size);
+                        content += data.size.div_ceil(4096) * 4096;
+                        let reader =
+                            At { file: &self.layers[data.layer], pos: data.offset, end: data.offset + data.size };
+                        builder.append_data(&mut header, path_of(name), reader)?;
+                    }
+                }
+                Kind::Symlink => {
+                    let target = node.link.as_deref().expect("a symlink has a target");
+                    header.set_entry_type(EntryType::Symlink);
+                    builder.append_link(&mut header, path_of(name), Path::new(OsStr::from_bytes(target)))?;
                 }
                 Kind::Dir | Kind::Char | Kind::Block | Kind::Fifo => {
                     header.set_entry_type(match node.kind {
@@ -415,7 +475,7 @@ impl Tree {
                     });
                     header.set_device_major(node.device.0)?;
                     header.set_device_minor(node.device.1)?;
-                    builder.append_data(&mut header, name, io::empty())?;
+                    builder.append_data(&mut header, path_of(name), io::empty())?;
                 }
             }
             content += 4096;
@@ -568,12 +628,16 @@ fn read_source(source: &Path, scratch: &Path) -> Result<Source> {
     } else if dir.join("manifest.json").exists() {
         let manifest = read_json(&dir.join("manifest.json"))?;
         let image = &manifest[0];
-        let config = dir.join(image["Config"].as_str().context("a docker manifest without Config")?);
+        // Paths inside the archive: normalize refuses one that climbs out,
+        // and an absolute one is taken from the archive's root.
+        let inside = |p: &Value, what: &str| -> Result<PathBuf> {
+            let p = p.as_str().with_context(|| format!("the docker manifest's {what} is not a path"))?;
+            let p = normalize(p.as_bytes())?.with_context(|| format!("the docker manifest's {what} is the root"))?;
+            Ok(dir.join(OsStr::from_bytes(&p)))
+        };
+        let config = inside(&image["Config"], "Config")?;
         let layers = image["Layers"].as_array().context("a docker manifest without Layers")?;
-        let blobs = layers
-            .iter()
-            .map(|l| Ok(dir.join(l.as_str().context("a layer that is not a path")?)))
-            .collect::<Result<Vec<_>>>()?;
+        let blobs = layers.iter().map(|l| inside(l, "layer")).collect::<Result<Vec<_>>>()?;
         (config, blobs)
     } else {
         bail!("{} is neither an OCI layout (oci-layout) nor a docker archive (manifest.json)", source.display());
@@ -648,14 +712,19 @@ pub fn import(source: &Path, image: &Path, size_mib: Option<u64>) -> Result<()> 
 mod tests {
     use super::*;
 
-    /// A layer tar of `entries`: a path ending in / is a directory, any other a
-    /// file with those contents.
-    fn layer(entries: &[(&str, &str)]) -> File {
+    fn scratch() -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/test-scratch");
         fs::create_dir_all(&dir).unwrap();
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = dir.join(format!("layer-{}-{n}.tar", std::process::id()));
+        dir.join(format!("image-{}-{n}", std::process::id()))
+    }
+
+    /// A layer tar of `entries`: a path ending in / is a directory; contents
+    /// "-> T" make a symlink to T, "=> T" a hard link to T, and any other
+    /// contents a file.
+    fn layer(entries: &[(&str, &str)]) -> File {
+        let path = scratch();
         let mut builder = tar::Builder::new(File::create(&path).unwrap());
         for (name, contents) in entries {
             let mut header = Header::new_gnu();
@@ -663,16 +732,19 @@ mod tests {
             header.set_uid(0);
             header.set_gid(0);
             header.set_mtime(0);
-            match name.strip_suffix('/') {
-                Some(dir) => {
-                    header.set_entry_type(EntryType::Directory);
-                    header.set_size(0);
-                    builder.append_data(&mut header, dir, io::empty()).unwrap();
-                }
-                None => {
-                    header.set_size(contents.len() as u64);
-                    builder.append_data(&mut header, name, contents.as_bytes()).unwrap();
-                }
+            header.set_size(0);
+            if let Some(dir) = name.strip_suffix('/') {
+                header.set_entry_type(EntryType::Directory);
+                builder.append_data(&mut header, dir, io::empty()).unwrap();
+            } else if let Some(target) = contents.strip_prefix("-> ") {
+                header.set_entry_type(EntryType::Symlink);
+                builder.append_link(&mut header, name, target).unwrap();
+            } else if let Some(target) = contents.strip_prefix("=> ") {
+                header.set_entry_type(EntryType::Link);
+                builder.append_link(&mut header, name, target).unwrap();
+            } else {
+                header.set_size(contents.len() as u64);
+                builder.append_data(&mut header, name, contents.as_bytes()).unwrap();
             }
         }
         builder.into_inner().unwrap();
@@ -681,16 +753,143 @@ mod tests {
         file
     }
 
-    fn tree(layers: Vec<File>) -> Tree {
+    fn try_tree(layers: Vec<File>) -> Result<Tree> {
         let mut tree = Tree { nodes: BTreeMap::new(), layers };
         for i in 0..tree.layers.len() {
-            tree.apply(i).unwrap();
+            tree.apply(i)?;
         }
-        tree
+        Ok(tree)
+    }
+
+    fn tree(layers: Vec<File>) -> Tree {
+        try_tree(layers).unwrap()
     }
 
     fn paths(tree: &Tree) -> Vec<String> {
         tree.nodes.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect()
+    }
+
+    /// The tar write_tar makes of `tree`: each entry's path, type and link
+    /// target or contents.
+    fn written(tree: &Tree) -> Vec<(String, EntryType, String)> {
+        let path = scratch();
+        tree.write_tar(&path).unwrap();
+        let mut archive = tar::Archive::new(File::open(&path).unwrap());
+        let out = archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+                let kind = e.header().entry_type();
+                let rest = match e.link_name_bytes() {
+                    Some(target) => String::from_utf8_lossy(&target).into_owned(),
+                    None => {
+                        let mut s = String::new();
+                        e.read_to_string(&mut s).unwrap();
+                        s
+                    }
+                };
+                (name, kind, rest)
+            })
+            .collect();
+        fs::remove_file(&path).unwrap();
+        out
+    }
+
+    #[test]
+    fn an_opaque_root_hides_every_lower_file() {
+        let lower = layer(&[("a", "1"), ("b/", ""), ("b/c", "2")]);
+        let upper = layer(&[(".wh..wh..opq", ""), ("d", "3")]);
+        assert_eq!(paths(&tree(vec![lower, upper])), ["d"]);
+    }
+
+    #[test]
+    fn entries_follow_symlinked_parents_inside_the_image() {
+        let lower = layer(&[
+            ("usr/", ""),
+            ("usr/bin/", ""),
+            ("usr/bin/sh", "sh"),
+            ("bin", "-> usr/bin"),
+            ("lib", "-> /usr/lib"),
+            ("up", "-> ../../usr"),
+        ]);
+        let upper = layer(&[("bin/tool", "t"), ("lib/libc.so", "c"), ("up/share/", ""), ("up/share/x", "x")]);
+        let top = layer(&[("bin/.wh.sh", "")]);
+        let tree = tree(vec![lower, upper, top]);
+        assert_eq!(
+            paths(&tree),
+            ["bin", "lib", "up", "usr", "usr/bin", "usr/bin/tool", "usr/lib/libc.so", "usr/share", "usr/share/x"]
+        );
+        assert_eq!(tree.nodes[&b"bin"[..]].kind, Kind::Symlink);
+        assert_eq!(tree.contents(b"usr/bin/tool").unwrap(), b"t");
+    }
+
+    #[test]
+    fn symlink_loops_and_files_as_directories_are_refused() {
+        let looped = layer(&[("a", "-> b"), ("b", "-> a"), ("a/x", "1")]);
+        assert!(try_tree(vec![looped]).is_err());
+        let file_as_dir = layer(&[("f", "1"), ("f/x", "2")]);
+        assert!(try_tree(vec![file_as_dir]).is_err());
+    }
+
+    #[test]
+    fn a_hard_link_keeps_its_contents_when_its_target_goes() {
+        let lower = layer(&[("a", "A"), ("b", "=> a")]);
+        let gone = layer(&[(".wh.a", "")]);
+        let tree1 = tree(vec![lower, gone]);
+        assert_eq!(paths(&tree1), ["b"]);
+        assert_eq!(tree1.contents(b"b").unwrap(), b"A");
+        let lower = layer(&[("a", "A"), ("b", "=> a")]);
+        let replaced = layer(&[("a", "NEW")]);
+        let tree2 = tree(vec![lower, replaced]);
+        assert_eq!(tree2.contents(b"a").unwrap(), b"NEW");
+        assert_eq!(tree2.contents(b"b").unwrap(), b"A");
+        assert_eq!(
+            written(&tree2),
+            [("a".into(), EntryType::Regular, "NEW".into()), ("b".into(), EntryType::Regular, "A".into())]
+        );
+    }
+
+    #[test]
+    fn files_sharing_contents_are_written_as_links_to_the_first() {
+        // c links to a, and b to c: b sorts before c, its target.
+        let chain = layer(&[("a", "A"), ("c", "=> a"), ("b", "=> c")]);
+        assert_eq!(
+            written(&tree(vec![chain])),
+            [
+                ("a".into(), EntryType::Regular, "A".into()),
+                ("b".into(), EntryType::Link, "a".into()),
+                ("c".into(), EntryType::Link, "a".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_docker_manifest_names_files_inside_the_archive() {
+        for (config, layers) in [("../outside.json", "[]"), ("x.json", r#"["/etc/hostname"]"#)] {
+            let path = scratch();
+            let mut builder = tar::Builder::new(File::create(&path).unwrap());
+            let manifest = format!(r#"[{{"Config":"{config}","Layers":{layers}}}]"#);
+            for (name, contents) in
+                [("manifest.json", manifest.as_str()), ("x.json", r#"{"rootfs":{"diff_ids":["sha256:00"]}}"#)]
+            {
+                let mut header = Header::new_gnu();
+                header.set_mode(0o644);
+                header.set_size(contents.len() as u64);
+                header.set_mtime(0);
+                header.set_uid(0);
+                header.set_gid(0);
+                builder.append_data(&mut header, name, contents.as_bytes()).unwrap();
+            }
+            builder.into_inner().unwrap();
+            let work = scratch();
+            fs::create_dir_all(&work).unwrap();
+            let error = format!("{:#}", read_source(&path, &work).err().expect("refused"));
+            assert!(error.contains("climbs out") || error.contains(&work.display().to_string()), "{error}");
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir_all(&work).unwrap();
+        }
     }
 
     #[test]
