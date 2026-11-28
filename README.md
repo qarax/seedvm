@@ -58,20 +58,24 @@ Nothing else needs root.
     kernel/build.sh                    # guest kernel   -> out/vmlinux
     scripts/mkinitramfs.sh             # guest userspace -> out/initramfs.cpio
     cargo build --release -p seedvm     # the VMM        -> target/release/seedvm
+    target/release/seedvm install-guest out/vmlinux out/initramfs.cpio
 
 The first kernel build downloads the Linux source (about 150 MB), verifies its
 checksum, applies the patches in `kernel/patches/` and compiles a minimal
-kernel.
+kernel. `install-guest` copies the guest kernel and init into seedvm's data
+directory, `~/.local/share/seedvm` (`$SEEDVM_HOME` or
+`$XDG_DATA_HOME/seedvm` when set), where `run` and `resume` find them when
+`--kernel` and `--initramfs` are not given.
 
-Boot the guest:
+Boot the guest; with no command, its init runs a built-in experiment
+(`seedvm.scale=N` adds N rounds of soak work):
 
-    target/release/seedvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
-        --seed 1 --append seedvm.scale=1
+    target/release/seedvm run --seed 1 --append seedvm.scale=1
 
-The guest's console goes to stdout. When the guest powers off, seedvm prints a
-summary line to stderr:
+The guest's console goes to stdout (or to `--console FILE`). When the guest
+powers off, seedvm prints a summary line to stderr:
 
-    seedvm: exits=27915 trace=60be84c1... branches=218163652 ...
+    seedvm: verdict=success exit_code=0 status.exited=0 run.seed=1 ... trace=60be84c1... branches=218163652 ...
 
 Run it again and `trace` is the same. Change `--seed` and it differs.
 
@@ -83,16 +87,44 @@ Run it again and `trace` is the same. Change `--seed` and it differs.
   everything the guest wrote to its disk.
 
 The rest of the line is host-side statistics, which never affect the guest:
-the exact stops (how many, how far the alarm skidded, single-steps per stop)
-and where the wall time went (`startup_ms`, of which `image_index_ms`
-reading the disk image's index and, on a resume, `snapshot_load_ms` checking
-the snapshot's memory and `overlay_load_ms` loading its disk overlay;
+`stops` (how many exact stops, how far the alarm skidded, single-steps per
+stop), `timer` (where timer interrupts fired: at a guest exit, at an exact
+stop, when the guest idled, at a stall; and how late they came) and `wall`,
+where the wall time went: `startup_ms`, of which `image_index_ms` reading
+the disk image's index and, on a resume, `snapshot_load_ms` checking the
+snapshot's memory and `overlay_load_ms` loading its disk overlay;
 `guest_ms` running freely; `stops_ms` in exact stops; `exits_ms` handling
-the guest's exits, with `exit_us` breaking them down by device as
-`device:count:microseconds`; `end_ms` hashing at the end).
-`timer_fired` counts where timer interrupts fired (at a guest exit, at an
-exact stop, when the guest idled, at a stall) and `timer_late_us` how late
-they came.
+the guest's exits, broken down by device in `wall.exits`; `end_ms` hashing
+at the end.
+
+## Results and verdicts
+
+Every run ends with a verdict, which is also seedvm's exit code:
+
+| Verdict | Exit code | Meaning |
+|---|---|---|
+| `success` | 0 | The command exited with status 0 (without a command: the built-in experiment ran). |
+| `failed` | 1 | The command exited with another status or was killed by a signal (`status` says which), or the guest powered off before the command ended. |
+| `error` | 2 | seedvm failed: a usage error, a missing file, a refused snapshot, or a broken determinism check (such as a missed stop). The run proves nothing about the guest. |
+| `timeout` | 3 | Virtual time reached `--max-virtual-time`. |
+| `stuck_idle` | 4 | The guest went idle with nothing that could ever wake it (no timer armed, or interrupts disabled): a deadlock. |
+| `kernel_panic` | 5 | The guest kernel panicked or crashed. |
+
+`--result FILE` writes the run's result as one JSON document; the summary
+line is the same result, flattened: nested keys joined with dots
+(`stops.count`, `wall.guest_ms`), lists comma-separated, `null` written
+`none`, and spaces, commas, `=` and `%` in values written as `%XX`. The
+result holds `verdict` and `exit_code`; `status` (`exited` or
+`signaled`, `null` if the command never reported); `run` (`seed`,
+`timer_slack_ns`, `command` with `argv`, `env` and `workdir`,
+`max_virtual_time_ns`, the `kernel`, `initramfs` and `disk` it used, and
+`resumed_from` for a resume); `trace`, `trace_without_stops`, `exits`,
+`branches`, `instructions`, `vtime_ns` and `skipped_ns`; `memory` and
+`disk` (with `--end-hashes`); `console` (where its output went, and its
+size); `snapshots` (the directories this invocation saved); and the
+statistics above. When seedvm fails once it has read its options, `--result`
+gets `{"verdict":"error","exit_code":2,"error":"..."}`; a usage error is
+only reported on stderr.
 
 ## Running real software
 
@@ -114,33 +146,48 @@ nothing up front; if the image changed after it was indexed, the run stops
 with an error at the first changed part it reads. Snapshots know an image by
 the hash of its index.
 
-Run a workload from it. The init mounts the image, runs
-`/seedvm/workloads/NAME.sh` (from `rootfs/files/`) and powers off:
+Run a command from it. Everything after `--` is the command: the init mounts
+the image as the root filesystem, runs the command there with the
+environment (`--env`) and working directory (`--workdir`) the run gives,
+reports how it ended, and powers off:
 
-    target/release/seedvm run --kernel out/vmlinux --initramfs out/initramfs.cpio \
-        --seed 1 --memory 1024 --disk out/rootfs.ext4 --append seedvm.workload=postgres
+    target/release/seedvm run --seed 1 --memory 1024 --disk out/rootfs.ext4 \
+        -- sh /seedvm/workloads/postgres.sh
 
-The workloads are `sqlite`, `postgres` (pgbench), `etcd` (a three-member
-cluster) and `python`. The summary line gains `disk_flushed` and
-`disk_unflushed`, the blocks the guest wrote and did or did not flush.
+The image's workloads (`rootfs/files/seedvm/workloads/`) are `sqlite`,
+`postgres` (pgbench), `etcd` (a three-member cluster) and `python`. The
+command reaches the guest through the VMM, not the kernel command line, so
+any arguments work; it is part of the run, and a snapshot carries it. The
+summary line gains `disk.flushed` and `disk.unflushed`, the blocks the guest
+wrote and did or did not flush.
 
 ## Options
 
 | Option | Meaning |
 |---|---|
+| `-- COMMAND [ARGS...]` | Run this command in the root image (needs `--disk`). Without one, the init runs its built-in experiment. |
+| `--env KEY=VALUE` | Set an environment variable for the command (repeatable). The command starts with `PATH` (the usual directories), `HOME=/root` and `LANG=C.UTF-8`. |
+| `--workdir DIR` | The command's working directory (default `/`). |
 | `--seed N` | Boot seed. Feeds the guest's random number generator. |
-| `--append ARGS` | Extra kernel command line. The built-in init needs `seedvm.scale=N` (built-in test size) or `seedvm.workload=NAME` (a workload from the disk). |
+| `--max-virtual-time DURATION` | End the run when virtual time reaches this, with the verdict `timeout` (on run or resume). |
+| `--result FILE` | Write the run's result as JSON. |
+| `--console FILE` | Write the guest's console output to FILE instead of stdout. |
+| `--kernel VMLINUX`, `--initramfs CPIO` | The guest kernel and init (default: the installed ones, see Quick start). |
+| `--append ARGS` | Extra kernel command line. The built-in experiment reads `seedvm.scale=N`. |
 | `--memory MIB` | Guest RAM (default 256, at most 3072). |
 | `--disk IMAGE` | A disk with this base image, which is never written and needs an index (`seedvm index IMAGE`). A resume must be given the snapshot's. |
 | `--cpu N` | Host core to pin the guest to (default 2). |
-| `--timer-slack NS` | How late a timer interrupt may come, in nanoseconds of virtual time (default 1000000, 1 ms; at most 1 s). 0 makes every timer deadline an exact stop. Part of the run: a resume continues with its snapshot's. |
+| `--timer-slack DURATION` | How late a timer interrupt may come, in virtual time (default 1 ms, at most 1 s). 0 makes every timer deadline an exact stop. Part of the run: a resume continues with its snapshot's. |
 | `--snapshot-at B,...` | Stop at these branch counts (on run or resume: a snapshot carries none). |
 | `--snapshots DIR` | Save a snapshot at each of those stops, in `DIR/<branch count>`. |
 | `--stalls SEED:GAP:MAX_NS` | Inject stalls about every `GAP` branches, each up to `MAX_NS` of virtual time, chosen by `SEED`. |
 | `--probe-gap N` | Stop about every `N` branches and record the registers. Injects nothing; used to test exact stops. |
 | `--log FILE` | Write a record of every exit. |
 | `--memory-dump FILE` | Write guest RAM at power-off. |
-| `--end-hashes` | Hash guest RAM and the disk overlay at power-off (`memory` and `disk` in the summary line). Costs a pass over guest RAM, so it is off unless asked for; the test scripts ask. |
+| `--end-hashes` | Hash guest RAM and the disk overlay at power-off (`memory` and `disk.hash` in the result). Costs a pass over guest RAM, so it is off unless asked for; the test scripts ask. |
+
+A DURATION is a number of nanoseconds, or a number followed by `ns`, `us`,
+`ms` or `s` (`10s`, `500ms`).
 
 ## Snapshots and branching
 
@@ -214,7 +261,7 @@ Record both runs with `--log`, then:
 ## Guest kernel
 
 Linux 6.16.9 with a minimal single-CPU configuration (`kernel/seedvm.config`,
-which also says why each option is there) and eight patches:
+which also says why each option is there) and nine patches:
 
 | Patch | What it does |
 |---|---|
@@ -226,6 +273,7 @@ which also says why each option is there) and eight patches:
 | 0006 | A console that hands the VMM a whole buffer per exit, instead of a serial port's two exits per byte. |
 | 0007 | The interrupt controller acknowledges interrupts by itself (auto-EOI), so an interrupt costs no exits for it. |
 | 0008 | Block devices keep no I/O statistics, which read the clock for every request. |
+| 0009 | The init reads the command to run from the VMM and hands back its exit status. |
 
 The build fails if the kernel image still contains a timestamp-counter read, or
 if an exception entry path could escape the VMM's single-stepping.

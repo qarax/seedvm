@@ -1,0 +1,187 @@
+//! Runs the command the VMM asks for in the root filesystem (/dev/vda,
+//! ext4), and returns its wait status.
+//!
+//! The VMM describes the command in /proc/seedvm-run (kernel patch 0009): a
+//! sequence of records, each `KIND=VALUE` and a NUL. `arg` records are the
+//! arguments in order (the first names the program), `env` records the
+//! environment (`KEY=VALUE`), and one `workdir` record the working
+//! directory.
+//!
+//! This init stays PID 1: it mounts the root filesystem and the API
+//! filesystems, chroots into it, brings the loopback interface up, runs the
+//! command in a child, reaps everything until that child exits, kills what is
+//! left, and remounts the root filesystem read-only so that everything
+//! written reaches the disk before power-off.
+
+use std::ffi::{CStr, CString};
+use std::io::Write;
+
+pub struct Command {
+    argv: Vec<CString>,
+    env: Vec<CString>,
+    workdir: CString,
+}
+
+/// The command a run description describes.
+pub fn parse(description: &[u8]) -> Command {
+    let (mut argv, mut env, mut workdir) = (Vec::new(), Vec::new(), None);
+    let records = description.strip_suffix(&[0]).expect("the run description ends with a NUL");
+    for record in records.split(|b| *b == 0) {
+        let eq = record.iter().position(|b| *b == b'=').expect("a run description record has no '='");
+        let value = CString::new(&record[eq + 1..]).unwrap();
+        match &record[..eq] {
+            b"arg" => argv.push(value),
+            b"env" => env.push(value),
+            b"workdir" => workdir = Some(value),
+            kind => panic!("unknown run description record {}", String::from_utf8_lossy(kind)),
+        }
+    }
+    assert!(!argv.is_empty(), "the run description has no command");
+    Command { argv, env, workdir: workdir.expect("the run description has no workdir") }
+}
+
+fn check(rc: libc::c_int, what: &str) {
+    assert!(rc == 0, "{what}: {}", std::io::Error::last_os_error());
+}
+
+fn mount(source: &CStr, target: &CStr, fstype: &CStr, flags: libc::c_ulong) {
+    // SAFETY: NUL-terminated strings that outlive the call; no data argument.
+    let rc = unsafe { libc::mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), flags, std::ptr::null()) };
+    check(rc, &format!("mount {} on {}", fstype.to_string_lossy(), target.to_string_lossy()));
+}
+
+fn mkdir(path: &CStr) {
+    // SAFETY: a NUL-terminated path.
+    let rc = unsafe { libc::mkdir(path.as_ptr(), 0o755) };
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+        check(rc, &format!("mkdir {}", path.to_string_lossy()));
+    }
+}
+
+/// Sets IFF_UP on lo; the kernel then gives it 127.0.0.1/8.
+fn loopback_up() {
+    // SAFETY: a socket used only for the two ioctls below, then closed; the
+    // ifreq is plain data, NUL-terminated name included.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let mut req: libc::ifreq = std::mem::zeroed();
+        for (dst, src) in req.ifr_name.iter_mut().zip(b"lo\0") {
+            *dst = *src as libc::c_char;
+        }
+        check(libc::ioctl(fd, libc::SIOCGIFFLAGS as libc::Ioctl, &mut req), "SIOCGIFFLAGS lo");
+        req.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+        check(libc::ioctl(fd, libc::SIOCSIFFLAGS as libc::Ioctl, &req), "SIOCSIFFLAGS lo");
+        libc::close(fd);
+    }
+}
+
+/// How a wait status reads.
+pub fn describe(status: libc::c_int) -> String {
+    if libc::WIFEXITED(status) {
+        format!("status {}", libc::WEXITSTATUS(status))
+    } else {
+        format!("signal {}", libc::WTERMSIG(status))
+    }
+}
+
+/// The program `name` names: itself if it has a slash, else the first
+/// executable of that name in the command's PATH.
+fn find_program(name: &CStr, env: &[CString]) -> Option<CString> {
+    if name.to_bytes().contains(&b'/') {
+        return Some(name.to_owned());
+    }
+    let path = env.iter().find_map(|e| e.to_bytes().strip_prefix(b"PATH="))?;
+    path.split(|b| *b == b':').filter(|dir| !dir.is_empty()).find_map(|dir| {
+        let mut candidate = dir.to_vec();
+        candidate.push(b'/');
+        candidate.extend_from_slice(name.to_bytes());
+        let candidate = CString::new(candidate).unwrap();
+        // SAFETY: a NUL-terminated path.
+        (unsafe { libc::access(candidate.as_ptr(), libc::X_OK) } == 0).then_some(candidate)
+    })
+}
+
+/// Runs `command`; returns its wait status (127 if its program is not found).
+pub fn run(command: &Command) -> libc::c_int {
+    println!("seedvm-init: command {}", command.argv.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
+    mount(c"devtmpfs", c"/dev", c"devtmpfs", 0);
+    mount(c"/dev/vda", c"/newroot", c"ext4", 0);
+    mount(c"proc", c"/newroot/proc", c"proc", 0);
+    mount(c"devtmpfs", c"/newroot/dev", c"devtmpfs", 0);
+    mkdir(c"/newroot/dev/shm");
+    for dir in [c"/newroot/dev/shm", c"/newroot/tmp", c"/newroot/run"] {
+        mount(c"tmpfs", dir, c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+    }
+    // SAFETY: NUL-terminated paths.
+    unsafe {
+        check(libc::chroot(c"/newroot".as_ptr()), "chroot /newroot");
+        check(libc::chdir(c"/".as_ptr()), "chdir /");
+    }
+    loopback_up();
+
+    let status = match find_program(&command.argv[0], &command.env) {
+        Some(program) => spawn_and_reap(&program, command),
+        None => {
+            println!("seedvm-init: {}: not found", command.argv[0].to_string_lossy());
+            127 << 8
+        }
+    };
+    println!("seedvm-init: command exited with {}", describe(status));
+    // SAFETY: plain syscalls; kill(-1) spares PID 1.
+    unsafe {
+        libc::kill(-1, libc::SIGKILL);
+        let mut s = 0;
+        while libc::waitpid(-1, &mut s, 0) > 0 {}
+        libc::sync();
+        let rc = libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT | libc::MS_RDONLY,
+            std::ptr::null(),
+        );
+        check(rc, "remounting / read-only");
+    }
+    status
+}
+
+/// Starts the command in a child and reaps every process until that child
+/// exits; returns its wait status.
+fn spawn_and_reap(program: &CStr, command: &Command) -> libc::c_int {
+    let argv: Vec<*const libc::c_char> = command.argv.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
+    let envp: Vec<*const libc::c_char> = command.env.iter().map(|e| e.as_ptr()).chain([std::ptr::null()]).collect();
+    std::io::stdout().flush().unwrap();
+    // SAFETY: the child only calls async-signal-safe functions before execve.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        fn fail(what: &[u8], code: libc::c_int) -> ! {
+            let message = [b"seedvm-init: ".as_slice(), what, b"\n"].concat();
+            // SAFETY: writes the message and exits the child.
+            unsafe {
+                libc::write(1, message.as_ptr().cast(), message.len());
+                libc::_exit(code)
+            }
+        }
+        // SAFETY: NUL-terminated strings and NULL-terminated arrays of them.
+        unsafe {
+            libc::setsid();
+            if libc::chdir(command.workdir.as_ptr()) != 0 {
+                fail(&[b"cannot enter the working directory ", command.workdir.as_bytes()].concat(), 127);
+            }
+            libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        }
+        fail(&[b"cannot execute ", program.to_bytes()].concat(), 126);
+    }
+    // PID 1 reaps every orphan until the command itself exits.
+    loop {
+        let mut status = 0;
+        // SAFETY: waits for any child.
+        let reaped = unsafe { libc::waitpid(-1, &mut status, 0) };
+        assert!(reaped > 0, "waitpid: {}", std::io::Error::last_os_error());
+        if reaped == pid {
+            return status;
+        }
+    }
+}

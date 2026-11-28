@@ -14,9 +14,9 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use kvm_bindings::{
     KVM_CAP_PMU_CAPABILITY, KVM_EXIT_INTERNAL_ERROR, KVM_PMU_CAP_DISABLE, KVMIO, kvm_enable_cap, kvm_interrupt,
 };
@@ -33,7 +33,9 @@ use crate::cpuid;
 use crate::exact::{self, MARGIN, Stepper, translate};
 use crate::machine::{self, Effect, Machine};
 use crate::msr;
+use crate::report::Json;
 use crate::rng::Rng;
+use crate::run::Command;
 use crate::schedule::{Due, Schedule, StallPlan};
 use crate::snapshot::{self, Identity, MsrSet, VcpuState};
 use crate::trace::{ExitKind, Record, STOP_PROBE, STOP_STALL, STOP_TIMER, Trace, VISIBLE, regs_array};
@@ -78,6 +80,8 @@ pub enum Start {
         memory: u64,
         /// How late the event timer may fire, in virtual nanoseconds.
         timer_slack: u64,
+        /// What the guest init runs (none: its built-in experiment).
+        command: Option<Command>,
     },
     Resume {
         snapshot: PathBuf,
@@ -100,40 +104,75 @@ pub struct RunArgs {
     pub stalls: Option<StallPlan>,
     /// Hash guest memory and the disk overlay at power-off.
     pub end_hashes: bool,
+    /// End the run, with the verdict timeout, when virtual time reaches this.
+    pub max_virtual_time: Option<u64>,
+    /// Where the console's output goes (stdout without).
+    pub console: Option<PathBuf>,
 }
 
-/// Guest memory's and the disk overlay's hashes at power-off.
-pub struct EndHashes {
-    /// `snapshot::memory_hash` of guest RAM.
-    pub memory: [u8; 32],
-    /// The overlay's, when the run has a disk.
-    pub disk: Option<blake3::Hash>,
+/// How a run ended, as a verdict an agent or script can act on. The
+/// process exits with `exit_code`; 2 is a seedvm error (main.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The command exited with status 0 (or the built-in experiment ran).
+    Success,
+    /// The command exited with another status, was killed by a signal, or
+    /// the guest powered off before reporting how it ended.
+    Failed,
+    /// Virtual time reached --max-virtual-time.
+    Timeout,
+    /// The guest idled with nothing that could ever wake it: no timer armed,
+    /// or interrupts disabled. A deadlock.
+    StuckIdle,
+    /// The guest kernel panicked or crashed (a triple fault).
+    KernelPanic,
 }
 
-pub struct Summary {
-    pub exits: u64,
-    /// The trace hash without the invisible stops (probes, snapshots).
-    pub trace_without_stops: [u8; 32],
-    /// Host-side statistics (exact stops, where the wall time went), as
-    /// key=value pairs.
-    pub host: String,
-    /// Returns from KVM_RUN for host reasons (signals), which change nothing.
-    pub host_exits: u64,
-    pub trace: [u8; 32],
-    pub branches: u64,
-    pub instructions: u64,
-    pub vtime: u64,
-    pub skipped: u64,
-    /// How late the event timer may fire (the machine's, from the boot).
-    pub timer_slack: u64,
-    /// When the run was asked for them.
-    pub hashes: Option<EndHashes>,
-    /// The disk overlay's flushed and unflushed block counts, when the run
-    /// has a disk.
-    pub disk_written: Option<(usize, usize)>,
-    /// Console bytes the guest had written before this process began.
-    pub console_from: u64,
-    pub wall: Duration,
+impl Verdict {
+    pub fn name(self) -> &'static str {
+        match self {
+            Verdict::Success => "success",
+            Verdict::Failed => "failed",
+            Verdict::Timeout => "timeout",
+            Verdict::StuckIdle => "stuck_idle",
+            Verdict::KernelPanic => "kernel_panic",
+        }
+    }
+
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Verdict::Success => 0,
+            Verdict::Failed => 1,
+            Verdict::Timeout => 3,
+            Verdict::StuckIdle => 4,
+            Verdict::KernelPanic => 5,
+        }
+    }
+}
+
+/// Why the run loop ended.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    PowerOff,
+    Timeout,
+    StuckIdle,
+    Shutdown,
+}
+
+/// A finished run: its verdict and its result (report.rs), which holds the
+/// verdict too.
+pub struct Finished {
+    pub verdict: Verdict,
+    pub report: Json,
+}
+
+/// A wait status as the result shows it.
+fn status_json(status: u32) -> Json {
+    if status & 0x7f == 0 {
+        Json::Obj(vec![("exited", Json::Num(u64::from((status >> 8) & 0xff)))])
+    } else {
+        Json::Obj(vec![("signaled", Json::Num(u64::from(status & 0x7f)))])
+    }
 }
 
 fn pin_to_cpu(cpu: usize) -> Result<()> {
@@ -194,6 +233,7 @@ impl Access {
             ExitKind::Hlt => ExitClass::Hlt,
             ExitKind::IrqWindowOpen => ExitClass::Window,
             ExitKind::RdMsr | ExitKind::WrMsr => ExitClass::Msr,
+            ExitKind::Shutdown => ExitClass::PowerOff,
             ExitKind::Stop => unreachable!("a stop is not an exit"),
         }
     }
@@ -239,7 +279,7 @@ fn handle_exit(
             *m.error = 1;
             (Access { kind: ExitKind::WrMsr, addr: m.index.into(), size: 8, data: m.data }, Effect::None)
         }
-        VcpuExit::Shutdown => bail!("the guest shut down (a triple fault: a panic with reboot=t, or a crash)"),
+        VcpuExit::Shutdown => (Access::bare(ExitKind::Shutdown), Effect::Shutdown),
         VcpuExit::InternalError => bail!("KVM internal error"),
         other => bail!("unhandled exit {other:?}"),
     })
@@ -309,15 +349,14 @@ struct StopStats {
 }
 
 impl StopStats {
-    /// The largest skid, and a histogram: bucket 0 counts skids of 0, bucket
-    /// k > 0 skids in [2^(k-1), 2^k).
-    fn skid_summary(&self) -> String {
+    /// A histogram of the skids: bucket 0 counts skids of 0, bucket k > 0
+    /// skids in [2^(k-1), 2^k).
+    fn skid_histogram(&self) -> [u64; 16] {
         let mut buckets = [0u64; 16];
         for skid in &self.skids {
             buckets[(u64::BITS - skid.leading_zeros()).min(15) as usize] += 1;
         }
-        let hist: Vec<String> = buckets.iter().map(u64::to_string).collect();
-        format!("skid_max={} skid_hist={}", self.skids.iter().max().unwrap_or(&0), hist.join(","))
+        buckets
     }
 }
 
@@ -355,25 +394,34 @@ impl TimerStats {
         }
     }
 
-    fn summary(&mut self) -> String {
+    fn report(&mut self) -> Json {
         self.late.sort_unstable();
         let late = &self.late;
-        let us =
-            |p: usize| late.get((late.len() * p / 100).min(late.len().saturating_sub(1))).map_or(0, |ns| ns / 1000);
-        let [exits, stops, idle, stalls] = self.places;
-        format!(
-            "timer_fired=exits:{exits},stops:{stops},idle:{idle},stalls:{stalls} timer_late_us=p50:{},p90:{},p99:{},max:{}",
-            us(50),
-            us(90),
-            us(99),
-            late.last().map_or(0, |ns| ns / 1000)
-        )
+        let us = |p: usize| {
+            Json::Num(late.get((late.len() * p / 100).min(late.len().saturating_sub(1))).map_or(0, |ns| ns / 1000))
+        };
+        let [exits, stops, idle, stalls] = self.places.map(Json::Num);
+        Json::Obj(vec![
+            ("fired", Json::Obj(vec![("exits", exits), ("stops", stops), ("idle", idle), ("stalls", stalls)])),
+            (
+                "late_us",
+                Json::Obj(vec![
+                    ("p50", us(50)),
+                    ("p90", us(90)),
+                    ("p99", us(99)),
+                    ("max", Json::Num(late.last().map_or(0, |ns| ns / 1000))),
+                ]),
+            ),
+        ])
     }
 }
 
 /// Everything of the VMM's that shapes what the guest does next: what a
 /// snapshot saves besides the vCPU and memory.
 struct World {
+    /// The boot seed (reported; the generators it seeded are in the schedule
+    /// and in guest memory).
+    seed: u64,
     machine: Machine,
     clock: VirtualClock,
     schedule: Schedule,
@@ -385,6 +433,7 @@ struct World {
 impl World {
     fn encode(&self) -> Vec<u8> {
         let mut e = Enc::default();
+        e.u64(self.seed);
         e.u64(self.counts.branches);
         e.u64(self.counts.instructions);
         e.u64(self.clock.skipped());
@@ -397,15 +446,16 @@ impl World {
         e.0
     }
 
-    fn decode(bytes: &[u8], disk: Option<Disk>) -> Result<Self> {
+    fn decode(bytes: &[u8], disk: Option<Disk>, console: Box<dyn Write>) -> Result<Self> {
         let mut d = Dec::new(bytes);
+        let seed = d.u64()?;
         let counts = Counts { branches: d.u64()?, instructions: d.u64()? };
         let clock = VirtualClock::with_skipped(d.u64()?);
-        let machine = Machine::decode(&mut d, disk)?;
+        let machine = Machine::decode(&mut d, disk, console)?;
         let (schedule, trace) = (Schedule::decode(&mut d)?, Trace::decode(&mut d)?);
         let entry_points = [d.u64()?, d.u64()?, d.u64()?, d.u64()?];
         d.finish()?;
-        Ok(World { machine, clock, schedule, trace, counts, entry_points })
+        Ok(World { seed, machine, clock, schedule, trace, counts, entry_points })
     }
 }
 
@@ -455,11 +505,17 @@ fn open_disk(path: Option<&Path>, wall: &mut WallTime) -> Result<Option<(Disk, b
     Ok(disk)
 }
 
-pub fn run(args: &RunArgs) -> Result<Summary> {
+pub fn run(args: &RunArgs) -> Result<Finished> {
     let mut wall = WallTime::new();
     let kernel = std::fs::read(&args.kernel).with_context(|| format!("reading {}", args.kernel.display()))?;
+    let console: Box<dyn Write> = match &args.console {
+        Some(path) => Box::new(std::io::BufWriter::new(
+            File::create(path).with_context(|| format!("creating {}", path.display()))?,
+        )),
+        None => Box::new(std::io::stdout()),
+    };
     let (vm, mut world) = match &args.start {
-        Start::Boot { initramfs, seed, append, probe_gap, memory, timer_slack } => {
+        Start::Boot { initramfs, seed, append, probe_gap, memory, timer_slack, command } => {
             let disk = open_disk(args.disk.as_deref(), &mut wall)?;
             let (disk, image) = disk.unzip();
             let vm = create_vm(&kernel, boot::anonymous_memory(*memory)?, image)?;
@@ -470,7 +526,8 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
             let entry = boot::load(&vm.memory, &kernel, initramfs, &line, rng_seed)?;
             boot::setup_vcpu(&vm.vcpu, entry)?;
             let mut world = World {
-                machine: Machine::new(disk.map(VirtioBlk::new), *timer_slack),
+                seed: *seed,
+                machine: Machine::new(disk.map(VirtioBlk::new), *timer_slack, command.clone(), console),
                 clock: VirtualClock::default(),
                 schedule: Schedule::new(rng, *probe_gap, args.stalls),
                 trace: Trace::new(),
@@ -489,7 +546,15 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
             let vm = create_vm(&kernel, loaded.memory, image)?;
             loaded.identity.check(&vm.identity)?;
             loaded.vcpu.restore(&vm.vcpu)?;
-            let mut world = World::decode(&loaded.vmm, disk)?;
+            let mut world = World::decode(&loaded.vmm, disk, console)?;
+            if let Some(limit) = args.max_virtual_time
+                && limit <= world.clock.now(world.counts.branches)
+            {
+                bail!(
+                    "--max-virtual-time {limit} ns is not after the snapshot's virtual time ({} ns)",
+                    world.clock.now(world.counts.branches)
+                );
+            }
             let loading = Instant::now();
             match (&mut world.machine.block, loaded.overlay_hash) {
                 (Some(block), Some(hash)) => snapshot::load_overlay(snapshot, hash, |r| block.disk.decode_overlay(r))?,
@@ -523,7 +588,7 @@ pub fn run(args: &RunArgs) -> Result<Summary> {
     run_loop(vm, world, args, wall)
 }
 
-fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Result<Summary> {
+fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Result<Finished> {
     // Pinned only now: loading a snapshot hashes its memory on several cores.
     pin_to_cpu(args.cpu)?;
     let Vm { vcpu, memory, identity, msrs, .. } = vm;
@@ -541,17 +606,24 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     let mut stats = StopStats::default();
     let mut timers = TimerStats::default();
     let mut host_exits = 0u64;
+    let mut saved = Vec::new();
     // What the host time since the guest last left KVM_RUN goes to.
     let mut tail = Phase::Host;
     wall.startup_done();
 
-    loop {
+    let end = loop {
         let World { machine, clock, schedule, trace, counts, .. } = &mut world;
+        // The time limit, as a stop like the others; a stall can carry virtual
+        // time past it, and then the run ends at once.
+        let limit_target = match args.max_virtual_time {
+            Some(limit) if clock.now(counts.branches) >= limit => break End::Timeout,
+            limit => limit.map(|l| clock.branch_target(l)),
+        };
         // The next stop, and how to get there: freely with the alarm armed, or
         // single-stepping once it is within MARGIN. The timer's stop is at its
         // latest expiry; a guest exit at or after its deadline fires it before.
         let timer_target = machine.latest_timer_expiry().map(|d| clock.branch_target(d));
-        let target = schedule.next(timer_target);
+        let target = [schedule.next(timer_target), limit_target].into_iter().flatten().min();
         if let Some(t) = target
             && t <= counts.branches
         {
@@ -675,11 +747,21 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         };
 
         let mut snapshot_here = false;
+        let mut ending = None;
         let main = match event {
             Event::Guest(access, effect) => Some((access, effect)),
             Event::WindowOpen => {
                 timers.note(Fired::Exit, machine.advance(now), now);
                 Some((Access::bare(ExitKind::IrqWindowOpen), Effect::None))
+            }
+            Event::Stop if limit_target == Some(counts.branches) => {
+                // The time limit: the run ends here, before anything else
+                // due here happens but a snapshot. Nothing is recorded: the
+                // guest runs no further.
+                snapshot_here = schedule.take(counts.branches).contains(&Due::Snapshot);
+                stats.stops += 1;
+                ending = Some(End::Timeout);
+                None
             }
             Event::Stop => {
                 let at = counts.branches;
@@ -742,18 +824,24 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         if let Some((Access { kind, addr, size, mut data }, main_effect)) = main {
             effect = main_effect;
             if kind == ExitKind::Hlt && !machine.pic.has_request() {
-                // Idle: nothing to deliver, so jump to the next event.
-                if regs.rflags & RFLAGS_IF == 0 {
-                    bail!("the guest halted with interrupts disabled at rip {:#x} (exit #{})", regs.rip, trace.exits());
+                // Idle: nothing to deliver, so jump to the next event, or to
+                // the time limit if that comes first. With interrupts disabled
+                // or no timer armed, nothing can ever wake the guest.
+                match (machine.next_deadline().filter(|_| regs.rflags & RFLAGS_IF != 0), args.max_virtual_time) {
+                    (None, _) => ending = Some(End::StuckIdle),
+                    (Some(deadline), Some(limit)) if limit <= deadline => {
+                        data = clock.skip_to(counts.branches, limit);
+                        ending = Some(End::Timeout);
+                    }
+                    (Some(deadline), _) => {
+                        data = clock.skip_to(counts.branches, deadline);
+                        let after = clock.now(counts.branches);
+                        timers.note(Fired::Idle, machine.advance(after), after);
+                    }
                 }
-                let deadline = machine.next_deadline().ok_or_else(|| {
-                    anyhow!("the guest is idle with no timer armed at rip {:#x} (exit #{})", regs.rip, trace.exits())
-                })?;
-                data = clock.skip_to(counts.branches, deadline);
-                let after = clock.now(counts.branches);
-                timers.note(Fired::Idle, machine.advance(after), after);
             }
-            let injected = if machine.pic.has_request() && ready {
+            // Nothing is delivered to a guest that shut down.
+            let injected = if effect != Effect::Shutdown && machine.pic.has_request() && ready {
                 let vector = machine.pic.acknowledge();
                 inject(&vcpu, vector)?;
                 0x100 | u64::from(vector)
@@ -791,7 +879,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                 b.disk.encode_overlay(&mut e);
                 e.0
             });
-            let saved = snapshot::save(
+            let snapshot = snapshot::save(
                 &dir.join(at.to_string()),
                 &identity,
                 &VcpuState::capture(&vcpu, &msrs)?,
@@ -802,72 +890,118 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
             eprintln!(
                 "seedvm-snapshot: branch {} to {} in {} ms ({} bytes of state), {} ms after start",
                 world.counts.branches,
-                saved.dir.display(),
-                saved.millis,
-                saved.state_bytes,
+                snapshot.dir.display(),
+                snapshot.millis,
+                snapshot.state_bytes,
                 wall.started().elapsed().as_millis()
             );
+            saved.push(snapshot.dir);
             wall.charge(Phase::Snapshot);
         }
-        if effect == Effect::PowerOff {
-            break;
+        match (effect, ending) {
+            (Effect::PowerOff, _) => break End::PowerOff,
+            (Effect::Shutdown, _) => break End::Shutdown,
+            (Effect::None, Some(end)) => break end,
+            (Effect::None, None) => {}
         }
-    }
+    };
 
     wall.charge(tail);
     world.counts.instructions = counters.instructions()?;
     let ending = Instant::now();
-    let World { trace, counts, clock, machine, .. } = world;
-    let timer_slack = machine.timer_slack();
-    let disk_written = machine.block.as_ref().map(|b| b.disk.written());
+    world.machine.flush_console()?;
+    let World { seed, trace, counts, clock, machine, .. } = world;
+    let status = machine.status();
+    let verdict = match end {
+        End::PowerOff if status == Some(0) => Verdict::Success,
+        End::PowerOff => Verdict::Failed,
+        End::Timeout => Verdict::Timeout,
+        End::StuckIdle => Verdict::StuckIdle,
+        End::Shutdown => Verdict::KernelPanic,
+    };
     let exits = trace.exits();
     let (trace, trace_without_stops) = trace.finish()?;
-    let hashes = if args.end_hashes {
-        Some(EndHashes {
-            memory: snapshot::memory_hash(&memory)?,
-            disk: machine.block.as_ref().map(|b| b.disk.overlay_hash()),
-        })
-    } else {
-        None
-    };
+    let memory_hash = if args.end_hashes { Some(snapshot::memory_hash(&memory)?) } else { None };
     if let Some(path) = &args.memory_dump {
         dump_memory(&memory, path)?;
     }
     wall.end = ending.elapsed();
+
+    let hex = |h: [u8; 32]| Json::str(blake3::Hash::from(h).to_hex().as_str());
+    let path = |p: &Path| Json::str(p.display().to_string());
+    let (initramfs, resumed_from) = match &args.start {
+        Start::Boot { initramfs, .. } => (Some(initramfs), None),
+        Start::Resume { snapshot } => (None, Some(snapshot)),
+    };
     let s = &stepper.stats;
-    let host = format!(
-        "stops={} probes={} stalls={} snapshots={} landings={} {} steps={} steps_per_stop={} us_per_stop={} rearms={} \
-         entry_stops={} tf_scrubbed={} pushf_fixed={} {} {}",
-        stats.stops,
-        stats.probes,
-        stats.stalls,
-        stats.snapshots,
-        stats.landings,
-        stats.skid_summary(),
-        s.steps,
-        s.steps.checked_div(stats.stops).unwrap_or(0),
-        (wall.stops().as_micros() as u64).checked_div(stats.stops).unwrap_or(0),
-        s.rearms,
-        s.entries,
-        s.scrubbed,
-        s.pushf,
-        timers.summary(),
-        wall.summary()
-    );
-    Ok(Summary {
-        exits,
-        host_exits,
-        trace,
-        trace_without_stops,
-        branches: counts.branches,
-        instructions: counts.instructions,
-        vtime: clock.now(counts.branches),
-        skipped: clock.skipped(),
-        timer_slack,
-        hashes,
-        disk_written,
-        console_from,
-        host,
-        wall: wall.started().elapsed(),
-    })
+    let per_stop = |n: u64| Json::Num(n.checked_div(stats.stops).unwrap_or(0));
+    let report = Json::Obj(vec![
+        ("verdict", Json::str(verdict.name())),
+        ("exit_code", Json::Num(verdict.exit_code().into())),
+        ("status", Json::opt(status, status_json)),
+        (
+            "run",
+            Json::Obj(vec![
+                ("seed", Json::Num(seed)),
+                ("timer_slack_ns", Json::Num(machine.timer_slack())),
+                ("command", Json::opt(machine.command(), Command::to_json)),
+                ("max_virtual_time_ns", Json::opt(args.max_virtual_time, Json::Num)),
+                ("kernel", path(&args.kernel)),
+                ("initramfs", Json::opt(initramfs, |p| path(p))),
+                ("disk", Json::opt(args.disk.as_deref(), path)),
+                ("resumed_from", Json::opt(resumed_from, |p| path(p))),
+            ]),
+        ),
+        ("trace", hex(trace)),
+        ("trace_without_stops", hex(trace_without_stops)),
+        ("exits", Json::Num(exits)),
+        ("host_exits", Json::Num(host_exits)),
+        ("branches", Json::Num(counts.branches)),
+        ("instructions", Json::Num(counts.instructions)),
+        ("vtime_ns", Json::Num(clock.now(counts.branches))),
+        ("skipped_ns", Json::Num(clock.skipped())),
+        ("memory", Json::opt(memory_hash, hex)),
+        (
+            "disk",
+            Json::opt(machine.block.as_ref(), |b| {
+                let (flushed, unflushed) = b.disk.written();
+                Json::Obj(vec![
+                    ("hash", if args.end_hashes { hex(*b.disk.overlay_hash().as_bytes()) } else { Json::Null }),
+                    ("flushed", Json::Num(flushed as u64)),
+                    ("unflushed", Json::Num(unflushed as u64)),
+                ])
+            }),
+        ),
+        (
+            "console",
+            Json::Obj(vec![
+                ("path", args.console.as_deref().map_or(Json::str("stdout"), path)),
+                ("from", Json::Num(console_from)),
+                ("bytes", Json::Num(machine.console_bytes() - console_from)),
+            ]),
+        ),
+        ("snapshots", Json::Arr(saved.iter().map(|p| path(p)).collect())),
+        (
+            "stops",
+            Json::Obj(vec![
+                ("count", Json::Num(stats.stops)),
+                ("probes", Json::Num(stats.probes)),
+                ("stalls", Json::Num(stats.stalls)),
+                ("snapshots", Json::Num(stats.snapshots)),
+                ("landings", Json::Num(stats.landings)),
+                ("skid_max", Json::Num(stats.skids.iter().copied().max().unwrap_or(0))),
+                ("skid_hist", Json::Arr(stats.skid_histogram().into_iter().map(Json::Num).collect())),
+                ("steps", Json::Num(s.steps)),
+                ("steps_per_stop", per_stop(s.steps)),
+                ("us_per_stop", per_stop(wall.stops().as_micros() as u64)),
+                ("rearms", Json::Num(s.rearms)),
+                ("entry_stops", Json::Num(s.entries)),
+                ("tf_scrubbed", Json::Num(s.scrubbed)),
+                ("pushf_fixed", Json::Num(s.pushf)),
+            ]),
+        ),
+        ("timer", timers.report()),
+        ("wall", wall.report()),
+    ]);
+    Ok(Finished { verdict, report })
 }

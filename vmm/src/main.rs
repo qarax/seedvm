@@ -11,7 +11,9 @@ mod machine;
 mod memdiff;
 mod msr;
 mod pic;
+mod report;
 mod rng;
+mod run;
 mod schedule;
 mod snapshot;
 mod symbols;
@@ -21,24 +23,36 @@ mod vmm;
 mod vtime;
 mod walltime;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 
+use crate::report::Json;
 use crate::schedule::StallPlan;
 
 const USAGE: &str = "usage:
-  seedvm run --kernel VMLINUX --initramfs CPIO --seed N [--memory MIB] [--disk IMAGE] [--cpu N]
-            [--timer-slack NS] [--probe-gap BRANCHES] [--snapshot-at BRANCH,...] [--snapshots DIR]
-            [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE] [--end-hashes] [--append ARGS]
-  seedvm resume --kernel VMLINUX --snapshot DIR [--disk IMAGE] [--cpu N] [--snapshot-at BRANCH,...]
-            [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE] [--end-hashes]
+  seedvm run [--kernel VMLINUX] [--initramfs CPIO] --seed N [--memory MIB] [--disk IMAGE] [--cpu N]
+            [--timer-slack DURATION] [--max-virtual-time DURATION] [--probe-gap BRANCHES]
+            [--snapshot-at BRANCH,...] [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
+            [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--append ARGS]
+            [--env KEY=VALUE]... [--workdir DIR] [-- COMMAND [ARGS...]]
+  seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE] [--cpu N] [--max-virtual-time DURATION]
+            [--snapshot-at BRANCH,...] [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
+            [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE]
+  seedvm install-guest VMLINUX INITRAMFS
   seedvm index IMAGE
   seedvm diff LOG_A LOG_B
   seedvm memdiff DUMP_A DUMP_B
   seedvm console LOG OUTPUT
-  seedvm exits LOG";
+  seedvm exits LOG
+
+A DURATION is a number of nanoseconds, or a number with ns, us, ms or s.";
+
+/// The process's exit code for a seedvm error (usage, environment, a
+/// determinism violation); run and resume otherwise exit with their
+/// verdict's (vmm::Verdict::exit_code).
+const ERROR_EXIT: u8 = 2;
 
 fn parse_stalls(value: &str) -> Result<StallPlan> {
     let parts: Vec<&str> = value.split(':').collect();
@@ -50,10 +64,66 @@ fn parse_stalls(value: &str) -> Result<StallPlan> {
     Ok(plan)
 }
 
-fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm::RunArgs> {
+/// A duration in nanoseconds: a number, optionally ending in ns, us, ms or s.
+fn parse_duration(flag: &str, value: &str) -> Result<u64> {
+    let (number, unit) = [("ns", 1), ("us", 1_000), ("ms", 1_000_000), ("s", 1_000_000_000)]
+        .into_iter()
+        .find_map(|(suffix, unit)| value.strip_suffix(suffix).map(|n| (n, unit)))
+        .unwrap_or((value, 1));
+    let n: u64 = number.parse().with_context(|| format!("{flag} {value:?} is not a duration"))?;
+    n.checked_mul(unit).with_context(|| format!("{flag} {value:?} is too long"))
+}
+
+/// Where `seedvm install-guest` puts the guest kernel and initramfs, and
+/// where run and resume find them without --kernel and --initramfs:
+/// $SEEDVM_HOME, else $XDG_DATA_HOME/seedvm, else ~/.local/share/seedvm.
+fn data_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("SEEDVM_HOME") {
+        return Ok(dir.into());
+    }
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir).join("seedvm"));
+    }
+    let home = std::env::var_os("HOME").context("neither SEEDVM_HOME nor HOME is set")?;
+    Ok(PathBuf::from(home).join(".local/share/seedvm"))
+}
+
+const GUEST_FILES: [&str; 2] = ["vmlinux", "initramfs.cpio"];
+
+/// The installed guest file `name` (one of GUEST_FILES).
+fn installed(name: &str) -> Result<PathBuf> {
+    let path = data_dir()?.join(name);
+    if !path.exists() {
+        bail!(
+            "{} does not exist: install the guest (seedvm install-guest out/vmlinux out/initramfs.cpio) \
+             or name the files with --kernel and --initramfs",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+/// `seedvm install-guest`: copies the guest kernel and initramfs into the
+/// data directory.
+fn install_guest(kernel: &Path, initramfs: &Path) -> Result<()> {
+    let dir = data_dir()?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    for (source, name) in [kernel, initramfs].into_iter().zip(GUEST_FILES) {
+        let (part, target) = (dir.join(format!("{name}.part")), dir.join(name));
+        std::fs::copy(source, &part).with_context(|| format!("copying {} to {}", source.display(), part.display()))?;
+        std::fs::rename(&part, &target)
+            .with_context(|| format!("renaming {} to {}", part.display(), target.display()))?;
+        eprintln!("seedvm: installed {}", target.display());
+    }
+    Ok(())
+}
+
+/// The run's arguments, and where its result goes.
+fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vmm::RunArgs, Option<PathBuf>)> {
     let (mut kernel, mut initramfs, mut seed, mut snapshot) = (None, None, None, None);
     let (mut probe_gap, mut append, mut memory_mib) = (None, String::new(), 256u64);
-    let mut timer_slack = timer::DEFAULT_SLACK;
+    let (mut timer_slack, mut result, mut env, mut workdir, mut command) =
+        (timer::DEFAULT_SLACK, None, Vec::new(), None, None);
     let mut run = vmm::RunArgs {
         start: vmm::Start::Resume { snapshot: PathBuf::new() },
         kernel: PathBuf::new(),
@@ -65,8 +135,14 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm
         snapshots: None,
         stalls: None,
         end_hashes: false,
+        max_virtual_time: None,
+        console: None,
     };
     while let Some(flag) = args.next() {
+        if flag == "--" && !resume {
+            command = Some(args.by_ref().collect::<Vec<_>>());
+            break;
+        }
         let mut value = || args.next().with_context(|| format!("{flag} needs a value"));
         match (resume, flag.as_str()) {
             (_, "--kernel") => kernel = Some(PathBuf::from(value()?)),
@@ -78,18 +154,23 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm
             (_, "--snapshots") => run.snapshots = Some(PathBuf::from(value()?)),
             (_, "--stalls") => run.stalls = Some(parse_stalls(&value()?)?),
             (_, "--end-hashes") => run.end_hashes = true,
+            (_, "--max-virtual-time") => run.max_virtual_time = Some(parse_duration(&flag, &value()?)?),
+            (_, "--result") => result = Some(PathBuf::from(value()?)),
+            (_, "--console") => run.console = Some(PathBuf::from(value()?)),
             (false, "--initramfs") => initramfs = Some(PathBuf::from(value()?)),
             (false, "--seed") => seed = Some(value()?.parse().context("--seed")?),
             (false, "--append") => append = value()?,
             (false, "--probe-gap") => probe_gap = Some(value()?.parse().context("--probe-gap")?),
+            (false, "--env") => env.push(value()?),
+            (false, "--workdir") => workdir = Some(value()?),
             (false, "--timer-slack") => {
-                timer_slack = value()?.parse().context("--timer-slack")?;
+                timer_slack = parse_duration(&flag, &value()?)?;
                 if timer_slack > timer::MAX_SLACK {
                     bail!("--timer-slack is at most {} ns", timer::MAX_SLACK);
                 }
             }
-            (true, "--timer-slack") => {
-                bail!("--timer-slack belongs to the run: a resume continues with its snapshot's")
+            (true, "--timer-slack" | "--env" | "--workdir" | "--") => {
+                bail!("{flag} belongs to the run: a resume continues with its snapshot's")
             }
             (_, "--snapshot-at") => {
                 run.snapshot_at =
@@ -99,55 +180,71 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<vmm
             _ => bail!("unknown option {flag}\n{USAGE}"),
         }
     }
-    run.kernel = kernel.context("--kernel is required")?;
+    run.kernel = kernel.map_or_else(|| installed(GUEST_FILES[0]), Ok)?;
     run.start = if resume {
         vmm::Start::Resume { snapshot: snapshot.context("--snapshot is required")? }
     } else {
+        let command = match command {
+            Some(argv) => {
+                if run.disk.is_none() {
+                    bail!("a command runs in a root image: give one with --disk");
+                }
+                Some(run::Command::new(argv, &env, workdir.unwrap_or_else(|| "/".to_string()))?)
+            }
+            None if !env.is_empty() || workdir.is_some() => bail!("--env and --workdir need a command (-- COMMAND)"),
+            None => None,
+        };
         vmm::Start::Boot {
-            initramfs: initramfs.context("--initramfs is required")?,
+            initramfs: initramfs.map_or_else(|| installed(GUEST_FILES[1]), Ok)?,
             seed: seed.context("--seed is required")?,
             append,
             probe_gap,
             memory: memory_mib << 20,
             timer_slack,
+            command,
         }
     };
-    Ok(run)
+    Ok((run, result))
+}
+
+/// `seedvm run` and `seedvm resume`: the summary line on stderr, the JSON
+/// result to `--result` (on an error too), and the verdict's exit code.
+fn run_or_resume(resume: bool, args: impl Iterator<Item = String>) -> Result<ExitCode> {
+    let (run, result) = parse_run(resume, args)?;
+    let write_result = |doc: &Json| -> Result<()> {
+        match &result {
+            Some(path) => {
+                std::fs::write(path, doc.to_json() + "\n").with_context(|| format!("writing {}", path.display()))
+            }
+            None => Ok(()),
+        }
+    };
+    match vmm::run(&run) {
+        Ok(finished) => {
+            eprintln!("seedvm: {}", finished.report.flatten());
+            write_result(&finished.report)?;
+            Ok(ExitCode::from(finished.verdict.exit_code()))
+        }
+        Err(e) => {
+            write_result(&Json::Obj(vec![
+                ("verdict", Json::str("error")),
+                ("exit_code", Json::Num(ERROR_EXIT.into())),
+                ("error", Json::str(format!("{e:#}"))),
+            ]))?;
+            Err(e)
+        }
+    }
 }
 
 fn real_main() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some(command @ ("run" | "resume")) => {
-            let s = vmm::run(&parse_run(command == "resume", args)?)?;
-            let hashes = match &s.hashes {
-                Some(h) => format!(
-                    "memory={} disk={} ",
-                    blake3::Hash::from(h.memory).to_hex(),
-                    h.disk.map_or("none".to_string(), |d| d.to_hex().to_string())
-                ),
-                None => String::new(),
+        Some(command @ ("run" | "resume")) => run_or_resume(command == "resume", args),
+        Some("install-guest") => {
+            let (Some(kernel), Some(initramfs), None) = (args.next(), args.next(), args.next()) else {
+                bail!("{USAGE}")
             };
-            let written = match s.disk_written {
-                Some((flushed, pending)) => format!("disk_flushed={flushed} disk_unflushed={pending} "),
-                None => String::new(),
-            };
-            eprintln!(
-                "seedvm: exits={} host_exits={} trace={} trace_without_stops={} branches={} instructions={} vtime_ns={} \
-                 skipped_ns={} timer_slack_ns={} {hashes}{written}console_from={} wall_ms={} {}",
-                s.exits,
-                s.host_exits,
-                blake3::Hash::from(s.trace).to_hex(),
-                blake3::Hash::from(s.trace_without_stops).to_hex(),
-                s.branches,
-                s.instructions,
-                s.vtime,
-                s.skipped,
-                s.timer_slack,
-                s.console_from,
-                s.wall.as_millis(),
-                s.host
-            );
+            install_guest(kernel.as_ref(), initramfs.as_ref())?;
             Ok(ExitCode::SUCCESS)
         }
         Some("index") => {
@@ -185,7 +282,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("seedvm: error: {e:#}");
-            ExitCode::from(2)
+            ExitCode::from(ERROR_EXIT)
         }
     }
 }

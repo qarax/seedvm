@@ -1,0 +1,110 @@
+x86: seedvm run description and status
+
+The guest init runs what the VMM asks: the command, its environment and its
+working directory come from the VMM through /proc/seedvm-run, a page per
+port exit, rather than on the kernel command line (whose length and quoting
+do not suit arbitrary commands). The command's wait status goes back through
+/proc/seedvm-status, and the VMM turns it into the run's verdict at power-off.
+User space cannot reach the ports itself (there is no IOPL or ioperm).
+
+--- a/arch/x86/kernel/seedvm.c	2026-11-28 07:28:28.610411724 +0200
++++ b/arch/x86/kernel/seedvm.c	2026-11-28 07:28:38.567438328 +0200
+@@ -12,6 +12,11 @@
+  * Port 0xdf0, 32-bit write: console output. The high 20 bits are the
+  *   physical address of a page-aligned buffer, the low 12 the number of bytes
+  *   in it.
++ * Port 0xdf4, 32-bit read: the size of the run description, in bytes.
++ * Port 0xdf8, 32-bit write: the high 20 bits are the physical address of a
++ *   page-aligned buffer, the low 12 a page number: the VMM copies that page
++ *   of the run description into the buffer.
++ * Port 0xdfc, 32-bit write: the command's wait status.
+  */
+ #include <linux/clockchips.h>
+ #include <linux/clocksource.h>
+@@ -20,9 +25,11 @@
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/notifier.h>
++#include <linux/proc_fs.h>
+ #include <linux/reboot.h>
+ #include <linux/tty.h>
+ #include <linux/tty_driver.h>
++#include <linux/uaccess.h>
+ #include <asm/time.h>
+ 
+ #define SEEDVM_PORT_CLOCK	0xde0
+@@ -30,6 +37,9 @@
+ #define SEEDVM_PORT_TIMER_ARM	0xde8
+ #define SEEDVM_PORT_TIMER_STOP	0xdec
+ #define SEEDVM_PORT_CONSOLE	0xdf0
++#define SEEDVM_PORT_RUN_SIZE	0xdf4
++#define SEEDVM_PORT_RUN_PAGE	0xdf8
++#define SEEDVM_PORT_STATUS	0xdfc
+ 
+ static u64 seedvm_clock_read(struct clocksource *cs)
+ {
+@@ -201,3 +211,64 @@
+ 	return 0;
+ }
+ device_initcall(seedvm_tty_init);
++
++/*
++ * The run: /proc/seedvm-run reads what the VMM asks the init to run (the
++ * command, its environment and working directory), a page per exit, and a
++ * wait status written to /proc/seedvm-status goes to the VMM, which makes it
++ * the run's verdict when the machine powers off.
++ */
++static char seedvm_run_page[PAGE_SIZE] __page_aligned_bss;
++static DEFINE_MUTEX(seedvm_run_lock);
++
++static ssize_t seedvm_run_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++	u32 size = inl(SEEDVM_PORT_RUN_SIZE);
++	size_t done = 0;
++	ssize_t err = 0;
++
++	mutex_lock(&seedvm_run_lock);
++	while (done < count && *ppos < size) {
++		size_t within = *ppos & (PAGE_SIZE - 1);
++		size_t n = min3(count - done, PAGE_SIZE - within, (size_t)(size - *ppos));
++
++		outl((u32)__pa_symbol(seedvm_run_page) | (u32)(*ppos >> PAGE_SHIFT), SEEDVM_PORT_RUN_PAGE);
++		if (copy_to_user(buf + done, seedvm_run_page + within, n)) {
++			err = -EFAULT;
++			break;
++		}
++		done += n;
++		*ppos += n;
++	}
++	mutex_unlock(&seedvm_run_lock);
++	return done ? done : err;
++}
++
++static ssize_t seedvm_status_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
++{
++	u32 status;
++	int err = kstrtou32_from_user(buf, count, 0, &status);
++
++	if (err)
++		return err;
++	outl(status, SEEDVM_PORT_STATUS);
++	return count;
++}
++
++static const struct proc_ops seedvm_run_ops = {
++	.proc_read	= seedvm_run_read,
++	.proc_lseek	= default_llseek,
++};
++
++static const struct proc_ops seedvm_status_ops = {
++	.proc_write	= seedvm_status_write,
++};
++
++static int __init seedvm_run_init(void)
++{
++	if (!proc_create("seedvm-run", 0400, NULL, &seedvm_run_ops) ||
++	    !proc_create("seedvm-status", 0200, NULL, &seedvm_status_ops))
++		return -ENOMEM;
++	return 0;
++}
++device_initcall(seedvm_run_init);

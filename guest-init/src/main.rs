@@ -3,16 +3,17 @@
 //! Exercises what would expose nondeterminism: clocks, the kernel RNG,
 //! instructions that read host state, threads contending on a lock, sleeps,
 //! scheduling and CPU-bound work, then `seedvm.scale` soak rounds (see
-//! soak.rs; the kernel command line must carry seedvm.scale=N). Everything it
-//! observes goes to the serial console; then it powers the machine off.
+//! soak.rs; seedvm.scale=N on the kernel command line asks for N). Everything
+//! it observes goes to the console; then it powers the machine off.
 //!
 //! Run as `init child N` it is the worker the soak rounds fork and exec.
-//! With seedvm.workload=NAME on the command line it runs an unmodified
-//! program from the root filesystem instead (workload.rs).
+//! When the VMM gives it a command (/proc/seedvm-run), it runs that in the
+//! root filesystem instead (command.rs). Either way it hands the VMM a wait
+//! status (/proc/seedvm-status) before powering off.
 
+mod command;
 mod preempt;
 mod soak;
-mod workload;
 
 use std::arch::asm;
 use std::ffi::CStr;
@@ -203,10 +204,15 @@ fn main() {
     }
     println!("seedvm-init: start");
     mount_proc();
-    match cmdline_value("seedvm.workload") {
-        Some(name) => workload::run(&name),
-        None => experiment(),
-    }
+    let description = fs::read("/proc/seedvm-run").unwrap();
+    let status = if description.is_empty() {
+        experiment();
+        0
+    } else {
+        command::run(&command::parse(&description))
+    };
+    // After command::run this is the root filesystem's /proc, which it mounted.
+    fs::write("/proc/seedvm-status", status.to_string()).unwrap();
     println!("seedvm-init: powering off");
     std::io::stdout().flush().unwrap();
     // SAFETY: plain syscalls; reboot does not return when it succeeds.
@@ -217,13 +223,10 @@ fn main() {
     panic!("reboot(RB_POWER_OFF): {}", std::io::Error::last_os_error());
 }
 
-/// The built-in experiment workload; the command line must carry
-/// seedvm.scale=N (soak rounds).
+/// The built-in experiment: seedvm.scale=N on the kernel command line asks
+/// for N soak rounds (none without it).
 fn experiment() {
-    let scale: u64 = cmdline_value("seedvm.scale")
-        .expect("the kernel command line must carry seedvm.scale=N or seedvm.workload=NAME")
-        .parse()
-        .expect("seedvm.scale must be a number");
+    let scale: u64 = cmdline_value("seedvm.scale").map_or(0, |s| s.parse().expect("seedvm.scale must be a number"));
     println!("seedvm-init: scale {scale}");
     print_clocks("start");
 

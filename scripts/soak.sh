@@ -67,7 +67,7 @@ same "branch count" branches "$table"
 spread "instruction count" instructions "$table"
 spread "memory hash" memory "$table"
 spread "host-caused exits" host_exits "$table"
-spread "wall time (ms)" wall_ms "$table"
+spread "wall time (ms)" wall.total_ms "$table"
 if [ "$failed" -eq 0 ]; then
 	rm -f "$first_log"
 	say "VERDICT: counters agree"

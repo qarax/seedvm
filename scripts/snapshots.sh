@@ -146,7 +146,7 @@ for i in 0 1 2 3 4; do row "b11-$i"; done >"$out/b11.tsv"
 same "seed 11, five continuations: trace" trace "$out/b11.tsv"
 same "seed 11, five continuations: console output" serial "$out/b11.tsv"
 same "seed 11, five continuations: memory" memory "$out/b11.tsv"
-say "  stalls in each: $(values stalls "$out/b11.tsv" | sort -u | tr '\n' ' ')"
+say "  stalls in each: $(values stops.stalls "$out/b11.tsv" | sort -u | tr '\n' ' ')"
 cat <(row b11-0) <(row b12-0) <(row b13-0) <(row r$blocked-1) >"$out/bseeds.tsv"
 consoles=$(distinct serial "$out/bseeds.tsv")
 racy=$(for f in b11-0 b12-0 b13-0 r$blocked-1; do grep -o 'racy=[0-9]*' "$out/$f.serial"; done)
@@ -163,7 +163,7 @@ boot fresh-stalls-1 1 "${base[@]}" --stalls 11:5000000:3000000
 boot fresh-stalls-2 1 "${base[@]}" --stalls 11:5000000:3000000
 cat <(row fresh-stalls-1) <(row fresh-stalls-2) >"$out/fresh.tsv"
 same "fresh runs with stall seed 11: trace" trace "$out/fresh.tsv"
-say "  stalls in the fresh runs: $(field stalls fresh-stalls-1); trace differs from the run without stalls: $([ "$(field trace fresh-stalls-1)" != "$(field trace plain)" ] && echo yes || echo NO)"
+say "  stalls in the fresh runs: $(field stops.stalls fresh-stalls-1); trace differs from the run without stalls: $([ "$(field trace fresh-stalls-1)" != "$(field trace plain)" ] && echo yes || echo NO)"
 
 # 6.
 say ""

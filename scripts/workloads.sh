@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Unmodified programs from the root filesystem (rootfs/build.sh), run by the
-# guest init as seedvm.workload=NAME.
+# Unmodified programs from the root filesystem (rootfs/build.sh), each run as
+# a command: seedvm run ... -- sh /seedvm/workloads/NAME.sh.
 #
 #   scripts/workloads.sh [RUNS]      (RUNS same-seed runs per workload,
 #                                     default 20; PERTURBED, default 2)
@@ -60,30 +60,31 @@ app_output() {
 # 1.
 for w in "${workloads[@]}"; do
 	name=${w%%:*}
-	opts=(--memory "${w##*:}" --disk "$rootfs" --append "seedvm.workload=$name")
+	opts=(--memory "${w##*:}" --disk "$rootfs")
+	cmd=(-- sh "/seedvm/workloads/$name.sh")
 	table=$out/$name.tsv
 	for i in $(seq 1 "$runs"); do
-		boot "$name-$i" 1 "${opts[@]}"
+		boot "$name-$i" 1 "${opts[@]}" "${cmd[@]}"
 		row "$name-$i" >>"$table"
 	done
 	start_hog
 	for i in $(seq 1 "$perturbed"); do
-		perturbed_boot "$name-p$i" 1 "${opts[@]}"
+		perturbed_boot "$name-p$i" 1 "${opts[@]}" "${cmd[@]}"
 		row "$name-p$i" >>"$table"
 	done
 	stop_hog
 	for seed in 2 3; do
-		boot "$name-seed$seed" "$seed" "${opts[@]}"
+		boot "$name-seed$seed" "$seed" "${opts[@]}" "${cmd[@]}"
 	done
 	say ""
 	say "1. $name ($runs runs and $perturbed perturbed, seed 1, ${w##*:} MiB)"
-	if ! grep -q "workload $name exited with status 0" "$out/$name-1.serial"; then
-		fail "$name did not exit with status 0: $(grep 'workload .* exited' "$out/$name-1.serial")"
+	if [ "$(field verdict "$name-1")" != success ]; then
+		fail "$name did not succeed: verdict $(field verdict "$name-1"), $(grep 'command exited' "$out/$name-1.serial")"
 	fi
 	same "trace" trace "$table"
 	same "console output" serial "$table"
 	same "memory at power-off" memory "$table"
-	same "disk overlay at power-off" disk "$table"
+	same "disk overlay at power-off" disk.hash "$table"
 	same "exits" exits "$table"
 	same "branches" branches "$table"
 	outputs=$(for r in "$name-1" "$name-seed2" "$name-seed3"; do app_output "$name" "$r" | sha256sum; done | sort -u | wc -l)
@@ -95,28 +96,28 @@ for w in "${workloads[@]}"; do
 		say "    seed 1: $line"
 	done < <(app_output "$name" "$name-1" | head -8)
 	vtime=$(field vtime_ns "$name-1")
-	wall=$(field wall_ms "$name-1")
+	wall=$(field wall.total_ms "$name-1")
 	say "  cost: $(awk -v v="$vtime" 'BEGIN { printf "%.3f", v / 1e9 }') virtual seconds ($(awk -v v="$(field skipped_ns "$name-1")" 'BEGIN { printf "%.3f", v / 1e9 }') of them idle, skipped) in $(awk -v w="$wall" 'BEGIN { printf "%.1f", w / 1e3 }') wall seconds;" \
-		"$(field exits "$name-1") exits, $(field stops "$name-1") stops, $(field disk_flushed "$name-1") disk blocks written;" \
+		"$(field exits "$name-1") exits, $(field stops.count "$name-1") stops, $(field disk.flushed "$name-1") disk blocks written;" \
 		"wall/virtual $(awk -v w="$wall" -v v="$vtime" 'BEGIN { printf "%.1f", w * 1e6 / v }')x"
 done
 
 # 2.
 opts=(--memory 1024 --disk "$rootfs")
-boot pg-ref 1 "${opts[@]}" --append seedvm.workload=postgres --log "$out/pg-ref.log"
+boot pg-ref 1 "${opts[@]}" --log "$out/pg-ref.log" -- sh /seedvm/workloads/postgres.sh
 "$vmm" console "$out/pg-ref.log" "$out/pg-ref.serial" >"$out/pg-ref.console"
 rm -f "$out/pg-ref.log"
 line() { # TEXT: branch count at which the console line containing TEXT began
 	awk -F'\t' -v t="$1" 'index($3, t) { print $1; exit }' "$out/pg-ref.console"
 }
 mid=$((($(line 'starting vacuum...end.') + $(line 'transaction type:')) / 2))
-boot pg-straight 1 "${opts[@]}" --append seedvm.workload=postgres --snapshot-at "$mid" --snapshots "$out/snaps"
+boot pg-straight 1 "${opts[@]}" --snapshot-at "$mid" --snapshots "$out/snaps" -- sh /seedvm/workloads/postgres.sh
 snap=$out/snaps/$mid
 say ""
 say "2. a snapshot in the middle of pgbench (branch $mid)"
 cat <(row pg-ref) <(row pg-straight) >"$out/pg-invisible.tsv"
 same "the snapshot stop is invisible: trace" trace "$out/pg-invisible.tsv"
-same "the snapshot stop is invisible: disk overlay" disk "$out/pg-invisible.tsv"
+same "the snapshot stop is invisible: disk overlay" disk.hash "$out/pg-invisible.tsv"
 say "  $(grep '^seedvm-snapshot:' "$out/pg-straight.summary" | sed 's/^seedvm-snapshot: //')"
 say "  files: memory $(du -k "$snap/memory" | cut -f1) KiB on disk, disk overlay $(stat -c %s "$snap/disk") bytes, state $(stat -c %s "$snap/state") bytes"
 (cd "$snap" && sha256sum ./*) >"$out/snap.sha256"
@@ -135,7 +136,7 @@ for name in s21-a s21-b s22; do
 done
 cat <(row s21-a) <(row s21-b) >"$out/s21.tsv"
 same "stall seed 21, two continuations: trace" trace "$out/s21.tsv"
-same "stall seed 21, two continuations: disk overlay" disk "$out/s21.tsv"
+same "stall seed 21, two continuations: disk overlay" disk.hash "$out/s21.tsv"
 same "stall seed 21, two continuations: console" serial "$out/s21.tsv"
 if [ "$(field trace s21-a)" = "$(field trace s22)" ] || cmp -s "$out/s21-a.serial" "$out/s22.serial"; then
 	fail "stall seeds 21 and 22 lead to the same continuation"

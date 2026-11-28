@@ -25,7 +25,7 @@ run_vmm() { # NAME SEED [seedvm run options...]
 }
 
 check_boot() { # NAME STATUS
-	if [ "$2" -ne 0 ] || ! grep -q '^seedvm: exits=' "$out/$1.summary"; then
+	if [ "$2" -ne 0 ] || ! grep -q '^seedvm: verdict=success ' "$out/$1.summary"; then
 		echo "$(basename "$0"): boot $1 failed (exit $2):" >&2
 		cat "$out/$1.summary" >&2
 		exit 1
@@ -110,13 +110,13 @@ field() { # KEY NAME
 # REFERENCE did, with the console output REFERENCE had left at its start.
 ends_like() {
 	local name=$1 ref=$2 key from
-	for key in trace exits branches instructions memory disk; do
+	for key in trace exits branches instructions memory disk.hash; do
 		if [ "$(field "$key" "$name")" != "$(field "$key" "$ref")" ]; then
 			fail "$name ends with $key $(field "$key" "$name"), $ref with $(field "$key" "$ref")"
 			return
 		fi
 	done
-	from=$(field console_from "$name")
+	from=$(field console.from "$name")
 	if ! tail -c +"$((from + 1))" "$out/$ref.serial" | cmp -s - "$out/$name.serial"; then
 		fail "$name's console output is not $ref's from byte $from on"
 	fi
@@ -124,7 +124,7 @@ ends_like() {
 
 row() { # NAME: the boot as a row of key=value fields
 	printf 'name=%s\tserial=%s\t%s\n' "$1" "$(sha256sum <"$out/$1.serial" | cut -d' ' -f1)" \
-		"$(sed -n 's/^seedvm: exits=/exits=/p' "$out/$1.summary" | tr ' ' '\t')"
+		"$(sed -n 's/^seedvm: //p' "$out/$1.summary" | tr ' ' '\t')"
 }
 
 values() { # KEY TABLE: every value KEY takes, one per row

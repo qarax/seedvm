@@ -42,6 +42,8 @@ pub enum ExitKind {
     Stop = 7,
     MmioRead = 8,
     MmioWrite = 9,
+    /// The guest shut down (a triple fault): the run ends here.
+    Shutdown = 10,
 }
 
 impl ExitKind {
@@ -56,6 +58,7 @@ impl ExitKind {
             7 => ExitKind::Stop,
             8 => ExitKind::MmioRead,
             9 => ExitKind::MmioWrite,
+            10 => ExitKind::Shutdown,
             _ => bail!("unknown exit kind {code} in log"),
         })
     }

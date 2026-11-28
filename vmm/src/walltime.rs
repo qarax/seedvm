@@ -10,6 +10,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::report::Json;
+
 /// What a guest-caused exit was for, as the accounting groups them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitClass {
@@ -22,6 +24,8 @@ pub enum ExitClass {
     Console,
     Cmos,
     PowerOff,
+    /// Reading the run description, reporting the command's status.
+    Run,
     /// The disk's virtio-mmio registers.
     Virtio,
     Hlt,
@@ -30,13 +34,14 @@ pub enum ExitClass {
     Msr,
 }
 
-const CLASSES: [(ExitClass, &str); 10] = [
+const CLASSES: [(ExitClass, &str); 11] = [
     (ExitClass::Clock, "clock"),
     (ExitClass::Timer, "timer"),
     (ExitClass::Pic, "pic"),
     (ExitClass::Console, "console"),
     (ExitClass::Cmos, "cmos"),
     (ExitClass::PowerOff, "power_off"),
+    (ExitClass::Run, "run"),
     (ExitClass::Virtio, "virtio"),
     (ExitClass::Hlt, "hlt"),
     (ExitClass::Window, "window"),
@@ -141,31 +146,32 @@ impl WallTime {
         self.stops
     }
 
-    /// The summary's key=value pairs. Exits are "class:count:microseconds".
-    pub fn summary(&self) -> String {
-        let ms = |d: Duration| d.as_millis();
-        let exits_total: Duration = self.exits.iter().map(|e| e.time).sum();
-        let by_class: Vec<String> = CLASSES
+    /// Where the time went, for the run's result: milliseconds, and exits as
+    /// count and microseconds per class.
+    pub fn report(&self) -> Json {
+        let ms = |d: Duration| Json::Num(d.as_millis() as u64);
+        let spent = |count: u64, time: Duration| {
+            Json::Obj(vec![("count", Json::Num(count)), ("us", Json::Num(time.as_micros() as u64))])
+        };
+        let by_class = CLASSES
             .iter()
             .zip(&self.exits)
             .filter(|(_, e)| e.count > 0)
-            .map(|((_, name), e)| format!("{name}:{}:{}", e.count, e.time.as_micros()))
+            .map(|((_, name), e)| (*name, spent(e.count, e.time)))
             .collect();
-        format!(
-            "startup_ms={} image_index_ms={} snapshot_load_ms={} overlay_load_ms={} guest_ms={} stops_ms={} exits_ms={} \
-             host_returns={}:{} snapshots_ms={} end_ms={} exit_us={}",
-            ms(self.startup),
-            ms(self.image),
-            ms(self.snapshot_load),
-            ms(self.overlay_load),
-            ms(self.guest),
-            ms(self.stops),
-            ms(exits_total),
-            self.host.count,
-            self.host.time.as_micros(),
-            ms(self.snapshots),
-            ms(self.end),
-            by_class.join(",")
-        )
+        Json::Obj(vec![
+            ("total_ms", ms(self.started.elapsed())),
+            ("startup_ms", ms(self.startup)),
+            ("image_index_ms", ms(self.image)),
+            ("snapshot_load_ms", ms(self.snapshot_load)),
+            ("overlay_load_ms", ms(self.overlay_load)),
+            ("guest_ms", ms(self.guest)),
+            ("stops_ms", ms(self.stops)),
+            ("exits_ms", ms(self.exits.iter().map(|e| e.time).sum())),
+            ("host_returns", spent(self.host.count, self.host.time)),
+            ("snapshots_ms", ms(self.snapshots)),
+            ("end_ms", ms(self.end)),
+            ("exits", Json::Obj(by_class)),
+        ])
     }
 }
