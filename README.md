@@ -463,11 +463,18 @@ if an exception entry path could escape the VMM's single-stepping.
 
 ## Tests
 
+    scripts/check.sh             # the quick check: everything below but the soak, with a few runs each
     cargo test -p seedvm          # unit tests
     scripts/experiment.sh        # boots many times and checks every run is identical
     scripts/snapshots.sh         # checks snapshot, resume and branching
     scripts/workloads.sh         # runs the real-software workloads many times and checks they are identical
     scripts/soak.sh              # long runs, to catch rare counter errors
+
+Run `scripts/check.sh` after every change; it takes about six minutes on a
+six-core laptop. Run the three scripts at their defaults (about 25 minutes)
+and the soak before a release, and after a change to the VMM's run loop, the
+guest kernel or the snapshot format: a rare disagreement needs the full
+counts to show.
 
 The scripts need the kernel, initramfs and VMM built first (and
 `workloads.sh` builds the root filesystem), and jq, which reads each run's
