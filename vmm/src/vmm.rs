@@ -106,8 +106,12 @@ pub struct RunArgs {
     pub end_hashes: bool,
     /// End the run, with the verdict timeout, when virtual time reaches this.
     pub max_virtual_time: Option<u64>,
-    /// Where the console's output goes (stdout without).
+    /// Where the console goes (nowhere without).
     pub console: Option<PathBuf>,
+    /// Where the command's standard output and error go (seedvm's own
+    /// without).
+    pub stdout: Option<PathBuf>,
+    pub stderr: Option<PathBuf>,
 }
 
 /// How a run ended, as a verdict an agent or script can act on. The
@@ -446,12 +450,12 @@ impl World {
         e.0
     }
 
-    fn decode(bytes: &[u8], disk: Option<Disk>, console: Box<dyn Write>) -> Result<Self> {
+    fn decode(bytes: &[u8], disk: Option<Disk>, outputs: machine::Outputs) -> Result<Self> {
         let mut d = Dec::new(bytes);
         let seed = d.u64()?;
         let counts = Counts { branches: d.u64()?, instructions: d.u64()? };
         let clock = VirtualClock::with_skipped(d.u64()?);
-        let machine = Machine::decode(&mut d, disk, console)?;
+        let machine = Machine::decode(&mut d, disk, outputs)?;
         let (schedule, trace) = (Schedule::decode(&mut d)?, Trace::decode(&mut d)?);
         let entry_points = [d.u64()?, d.u64()?, d.u64()?, d.u64()?];
         d.finish()?;
@@ -508,11 +512,15 @@ fn open_disk(path: Option<&Path>, wall: &mut WallTime) -> Result<Option<(Disk, b
 pub fn run(args: &RunArgs) -> Result<Finished> {
     let mut wall = WallTime::new();
     let kernel = std::fs::read(&args.kernel).with_context(|| format!("reading {}", args.kernel.display()))?;
-    let console: Box<dyn Write> = match &args.console {
-        Some(path) => Box::new(std::io::BufWriter::new(
+    let file = |path: &PathBuf| -> Result<Box<dyn Write>> {
+        Ok(Box::new(std::io::BufWriter::new(
             File::create(path).with_context(|| format!("creating {}", path.display()))?,
-        )),
-        None => Box::new(std::io::stdout()),
+        )))
+    };
+    let outputs = machine::Outputs {
+        console: args.console.as_ref().map_or_else(|| Ok(Box::new(std::io::sink()) as Box<dyn Write>), file)?,
+        stdout: args.stdout.as_ref().map_or_else(|| Ok(Box::new(std::io::stdout()) as Box<dyn Write>), file)?,
+        stderr: args.stderr.as_ref().map_or_else(|| Ok(Box::new(std::io::stderr()) as Box<dyn Write>), file)?,
     };
     let (vm, mut world) = match &args.start {
         Start::Boot { initramfs, seed, append, probe_gap, memory, timer_slack, command } => {
@@ -527,7 +535,7 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
             boot::setup_vcpu(&vm.vcpu, entry)?;
             let mut world = World {
                 seed: *seed,
-                machine: Machine::new(disk.map(VirtioBlk::new), *timer_slack, command.clone(), console),
+                machine: Machine::new(disk.map(VirtioBlk::new), *timer_slack, command.clone(), outputs),
                 clock: VirtualClock::default(),
                 schedule: Schedule::new(rng, *probe_gap, args.stalls),
                 trace: Trace::new(),
@@ -546,7 +554,7 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
             let vm = create_vm(&kernel, loaded.memory, image)?;
             loaded.identity.check(&vm.identity)?;
             loaded.vcpu.restore(&vm.vcpu)?;
-            let mut world = World::decode(&loaded.vmm, disk, console)?;
+            let mut world = World::decode(&loaded.vmm, disk, outputs)?;
             if let Some(limit) = args.max_virtual_time
                 && limit <= world.clock.now(world.counts.branches)
             {
@@ -600,7 +608,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     let mut regs = vcpu.get_regs().context("KVM_GET_REGS")?;
     let mut sregs = vcpu.get_sregs().context("KVM_GET_SREGS")?;
 
-    let console_from = world.machine.console_bytes();
+    let outputs_from = world.machine.output_bytes();
     let mut stepper = Stepper::new(world.entry_points);
     let mut counters = GuestCounters::open(world.counts)?;
     let mut stats = StopStats::default();
@@ -909,7 +917,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     wall.charge(tail);
     world.counts.instructions = counters.instructions()?;
     let ending = Instant::now();
-    world.machine.flush_console()?;
+    world.machine.flush_outputs()?;
     let World { seed, trace, counts, clock, machine, .. } = world;
     let status = machine.status();
     let verdict = match end {
@@ -932,6 +940,16 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     let (initramfs, resumed_from) = match &args.start {
         Start::Boot { initramfs, .. } => (Some(initramfs), None),
         Start::Resume { snapshot } => (None, Some(snapshot)),
+    };
+    // Where an output went (`unset` without a file), how much of it the run
+    // had written before this process (a resume's start) and since.
+    let written = machine.output_bytes();
+    let output = |file: Option<&Path>, unset: Json, i: usize| {
+        Json::Obj(vec![
+            ("path", file.map_or(unset, path)),
+            ("from", Json::Num(outputs_from[i])),
+            ("bytes", Json::Num(written[i] - outputs_from[i])),
+        ])
     };
     let s = &stepper.stats;
     let per_stop = |n: u64| Json::Num(n.checked_div(stats.stops).unwrap_or(0));
@@ -972,14 +990,9 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                 ])
             }),
         ),
-        (
-            "console",
-            Json::Obj(vec![
-                ("path", args.console.as_deref().map_or(Json::str("stdout"), path)),
-                ("from", Json::Num(console_from)),
-                ("bytes", Json::Num(machine.console_bytes() - console_from)),
-            ]),
-        ),
+        ("console", output(args.console.as_deref(), Json::Null, 0)),
+        ("stdout", output(args.stdout.as_deref(), Json::str("stdout"), 1)),
+        ("stderr", output(args.stderr.as_deref(), Json::str("stderr"), 2)),
         ("snapshots", Json::Arr(saved.iter().map(|p| path(p)).collect())),
         (
             "stops",

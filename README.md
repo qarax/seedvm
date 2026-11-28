@@ -72,7 +72,8 @@ Boot the guest; with no command, its init runs a built-in experiment
 
     target/release/seedvm run --seed 1 --append seedvm.scale=1
 
-The guest's console goes to stdout (or to `--console FILE`). When the guest
+The guest's console (the kernel's messages, the init's and the command's
+output, in order) goes to `--console FILE` when asked for. When the guest
 powers off, seedvm prints a summary line to stderr:
 
     seedvm: verdict=success exit_code=0 status.exited=0 run.seed=1 ... trace=60be84c1... branches=218163652 ...
@@ -121,7 +122,9 @@ result holds `verdict` and `exit_code`; `status` (`exited` or
 `resumed_from` for a resume); `trace`, `trace_without_stops`, `exits`,
 `branches`, `instructions`, `vtime_ns` and `skipped_ns`; `memory` and
 `disk` (with `--end-hashes`); `console` (where its output went, and its
-size); `snapshots` (the directories this invocation saved); and the
+size), and `stdout` and `stderr` (where the command's went, and their sizes;
+`from` is how much of each the run had written before a resume began);
+`snapshots` (the directories this invocation saved); and the
 statistics above. When seedvm fails once it has read its options, `--result`
 gets `{"verdict":"error","exit_code":2,"error":"..."}`; a usage error is
 only reported on stderr.
@@ -161,6 +164,17 @@ any arguments work; it is part of the run, and a snapshot carries it. The
 summary line gains `disk.flushed` and `disk.unflushed`, the blocks the guest
 wrote and did or did not flush.
 
+The command's standard output and standard error are seedvm's own (or the
+files `--stdout` and `--stderr` name), byte for byte and kept apart, so a run
+composes like any other command:
+
+    target/release/seedvm run --seed 1 --disk out/rootfs.ext4 -- sh -c 'seq 1 5' | wc -l
+
+Its standard input is empty (/dev/null). The command's output also appears
+in the console, in order with everything else, and a program that cannot be
+started says so on the command's standard error (with status 127 or 126, as
+in a shell).
+
 ## Options
 
 | Option | Meaning |
@@ -171,7 +185,8 @@ wrote and did or did not flush.
 | `--seed N` | Boot seed. Feeds the guest's random number generator. |
 | `--max-virtual-time DURATION` | End the run when virtual time reaches this, with the verdict `timeout` (on run or resume). |
 | `--result FILE` | Write the run's result as JSON. |
-| `--console FILE` | Write the guest's console output to FILE instead of stdout. |
+| `--console FILE` | Write the guest's console (kernel, init and command output, in order) to FILE; without it the console is not kept. |
+| `--stdout FILE`, `--stderr FILE` | Write the command's standard output or error to FILE instead of seedvm's own. |
 | `--kernel VMLINUX`, `--initramfs CPIO` | The guest kernel and init (default: the installed ones, see Quick start). |
 | `--append ARGS` | Extra kernel command line. The built-in experiment reads `seedvm.scale=N`. |
 | `--memory MIB` | Guest RAM (default 256, at most 3072). |
@@ -261,7 +276,7 @@ Record both runs with `--log`, then:
 ## Guest kernel
 
 Linux 6.16.9 with a minimal single-CPU configuration (`kernel/seedvm.config`,
-which also says why each option is there) and nine patches:
+which also says why each option is there) and ten patches:
 
 | Patch | What it does |
 |---|---|
@@ -274,6 +289,7 @@ which also says why each option is there) and nine patches:
 | 0007 | The interrupt controller acknowledges interrupts by itself (auto-EOI), so an interrupt costs no exits for it. |
 | 0008 | Block devices keep no I/O statistics, which read the clock for every request. |
 | 0009 | The init reads the command to run from the VMM and hands back its exit status. |
+| 0010 | The command's standard output and error go to the VMM a buffer per exit, apart from the console. |
 
 The build fails if the kernel image still contains a timestamp-counter read, or
 if an exception entry path could escape the VMM's single-stepping.

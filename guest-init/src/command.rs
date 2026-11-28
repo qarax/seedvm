@@ -102,7 +102,7 @@ fn find_program(name: &CStr, env: &[CString]) -> Option<CString> {
     })
 }
 
-/// Runs `command`; returns its wait status (127 if its program is not found).
+/// Runs `command`; returns its wait status.
 pub fn run(command: &Command) -> libc::c_int {
     println!("seedvm-init: command {}", command.argv.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
     mount(c"devtmpfs", c"/dev", c"devtmpfs", 0);
@@ -120,13 +120,7 @@ pub fn run(command: &Command) -> libc::c_int {
     }
     loopback_up();
 
-    let status = match find_program(&command.argv[0], &command.env) {
-        Some(program) => spawn_and_reap(&program, command),
-        None => {
-            println!("seedvm-init: {}: not found", command.argv[0].to_string_lossy());
-            127 << 8
-        }
-    };
+    let status = spawn_and_reap(command);
     println!("seedvm-init: command exited with {}", describe(status));
     // SAFETY: plain syscalls; kill(-1) spares PID 1.
     unsafe {
@@ -147,8 +141,12 @@ pub fn run(command: &Command) -> libc::c_int {
 }
 
 /// Starts the command in a child and reaps every process until that child
-/// exits; returns its wait status.
-fn spawn_and_reap(program: &CStr, command: &Command) -> libc::c_int {
+/// exits; returns its wait status. The child's standard input is /dev/null,
+/// its output and error go to the VMM (/proc/seedvm-stdout and -stderr,
+/// kernel patch 0010). Failing to start, it says why on its standard error
+/// and exits with 127 (no working directory, no such program) or 126 (the
+/// program cannot be executed), as a shell does.
+fn spawn_and_reap(command: &Command) -> libc::c_int {
     let argv: Vec<*const libc::c_char> = command.argv.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
     let envp: Vec<*const libc::c_char> = command.env.iter().map(|e| e.as_ptr()).chain([std::ptr::null()]).collect();
     std::io::stdout().flush().unwrap();
@@ -160,18 +158,31 @@ fn spawn_and_reap(program: &CStr, command: &Command) -> libc::c_int {
             let message = [b"seedvm-init: ".as_slice(), what, b"\n"].concat();
             // SAFETY: writes the message and exits the child.
             unsafe {
-                libc::write(1, message.as_ptr().cast(), message.len());
+                libc::write(2, message.as_ptr().cast(), message.len());
                 libc::_exit(code)
             }
         }
-        // SAFETY: NUL-terminated strings and NULL-terminated arrays of them.
+        // SAFETY: NUL-terminated paths; the descriptors opened become 0, 1, 2.
         unsafe {
             libc::setsid();
+            for (fd, path, flags) in [
+                (0, c"/dev/null", libc::O_RDONLY),
+                (1, c"/proc/seedvm-stdout", libc::O_WRONLY),
+                (2, c"/proc/seedvm-stderr", libc::O_WRONLY),
+            ] {
+                let opened = libc::open(path.as_ptr(), flags);
+                assert!(opened >= 0 && libc::dup2(opened, fd) == fd, "opening {}", path.to_string_lossy());
+                libc::close(opened);
+            }
             if libc::chdir(command.workdir.as_ptr()) != 0 {
                 fail(&[b"cannot enter the working directory ", command.workdir.as_bytes()].concat(), 127);
             }
-            libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr());
         }
+        let Some(program) = find_program(&command.argv[0], &command.env) else {
+            fail(&[command.argv[0].as_bytes(), b": not found"].concat(), 127);
+        };
+        // SAFETY: NUL-terminated strings and NULL-terminated arrays of them.
+        unsafe { libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
         fail(&[b"cannot execute ", program.to_bytes()].concat(), 126);
     }
     // PID 1 reaps every orphan until the command itself exits.

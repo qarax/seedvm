@@ -35,11 +35,12 @@ const USAGE: &str = "usage:
   seedvm run [--kernel VMLINUX] [--initramfs CPIO] --seed N [--memory MIB] [--disk IMAGE] [--cpu N]
             [--timer-slack DURATION] [--max-virtual-time DURATION] [--probe-gap BRANCHES]
             [--snapshot-at BRANCH,...] [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
-            [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--append ARGS]
-            [--env KEY=VALUE]... [--workdir DIR] [-- COMMAND [ARGS...]]
+            [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
+            [--stderr FILE] [--append ARGS] [--env KEY=VALUE]... [--workdir DIR] [-- COMMAND [ARGS...]]
   seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE] [--cpu N] [--max-virtual-time DURATION]
             [--snapshot-at BRANCH,...] [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
-            [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE]
+            [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
+            [--stderr FILE]
   seedvm install-guest VMLINUX INITRAMFS
   seedvm index IMAGE
   seedvm diff LOG_A LOG_B
@@ -137,6 +138,8 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
         end_hashes: false,
         max_virtual_time: None,
         console: None,
+        stdout: None,
+        stderr: None,
     };
     while let Some(flag) = args.next() {
         if flag == "--" && !resume {
@@ -157,6 +160,8 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (_, "--max-virtual-time") => run.max_virtual_time = Some(parse_duration(&flag, &value()?)?),
             (_, "--result") => result = Some(PathBuf::from(value()?)),
             (_, "--console") => run.console = Some(PathBuf::from(value()?)),
+            (_, "--stdout") => run.stdout = Some(PathBuf::from(value()?)),
+            (_, "--stderr") => run.stderr = Some(PathBuf::from(value()?)),
             (false, "--initramfs") => initramfs = Some(PathBuf::from(value()?)),
             (false, "--seed") => seed = Some(value()?.parse().context("--seed")?),
             (false, "--append") => append = value()?,

@@ -22,6 +22,8 @@ pub enum ExitClass {
     Pic,
     /// Writes to the seedvm console.
     Console,
+    /// The command's standard output and error.
+    Output,
     Cmos,
     PowerOff,
     /// Reading the run description, reporting the command's status.
@@ -34,11 +36,12 @@ pub enum ExitClass {
     Msr,
 }
 
-const CLASSES: [(ExitClass, &str); 11] = [
+const CLASSES: [(ExitClass, &str); 12] = [
     (ExitClass::Clock, "clock"),
     (ExitClass::Timer, "timer"),
     (ExitClass::Pic, "pic"),
     (ExitClass::Console, "console"),
+    (ExitClass::Output, "output"),
     (ExitClass::Cmos, "cmos"),
     (ExitClass::PowerOff, "power_off"),
     (ExitClass::Run, "run"),

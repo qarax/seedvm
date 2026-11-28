@@ -1,0 +1,85 @@
+x86: seedvm command output
+
+The init makes /proc/seedvm-stdout and /proc/seedvm-stderr the command's
+standard output and error. Each write hands the VMM up to a page in one port
+exit, as the console does, so the command's output reaches the VMM exactly,
+apart from the kernel's messages and stdout apart from stderr. The files are
+writable by every user, since the command may not run as root.
+
+--- a/arch/x86/kernel/seedvm.c	2026-11-28 09:00:49.465628794 +0200
++++ b/arch/x86/kernel/seedvm.c	2026-11-28 09:00:49.494629681 +0200
+@@ -17,6 +17,8 @@
+  *   page-aligned buffer, the low 12 a page number: the VMM copies that page
+  *   of the run description into the buffer.
+  * Port 0xdfc, 32-bit write: the command's wait status.
++ * Ports 0xe00 and 0xe04, 32-bit write: the command's standard output and
++ *   standard error, a buffer at a time, as for the console.
+  */
+ #include <linux/clockchips.h>
+ #include <linux/clocksource.h>
+@@ -40,6 +42,8 @@
+ #define SEEDVM_PORT_RUN_SIZE	0xdf4
+ #define SEEDVM_PORT_RUN_PAGE	0xdf8
+ #define SEEDVM_PORT_STATUS	0xdfc
++#define SEEDVM_PORT_STDOUT	0xe00
++#define SEEDVM_PORT_STDERR	0xe04
+ 
+ static u64 seedvm_clock_read(struct clocksource *cs)
+ {
+@@ -264,10 +268,55 @@
+ 	.proc_write	= seedvm_status_write,
+ };
+ 
++/*
++ * The command's output: the init makes /proc/seedvm-stdout and
++ * /proc/seedvm-stderr its standard output and error, and every write hands
++ * the VMM a buffer at a time, apart from the console.
++ */
++static char seedvm_output_page[PAGE_SIZE] __page_aligned_bss;
++static DEFINE_MUTEX(seedvm_output_lock);
++
++static ssize_t seedvm_output_write(const char __user *buf, size_t count, u16 port)
++{
++	size_t done = 0;
++
++	mutex_lock(&seedvm_output_lock);
++	while (done < count) {
++		size_t n = min_t(size_t, count - done, PAGE_SIZE - 1);
++
++		if (copy_from_user(seedvm_output_page, buf + done, n))
++			break;
++		outl((u32)__pa_symbol(seedvm_output_page) | n, port);
++		done += n;
++	}
++	mutex_unlock(&seedvm_output_lock);
++	return done ? done : -EFAULT;
++}
++
++static ssize_t seedvm_stdout_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
++{
++	return count ? seedvm_output_write(buf, count, SEEDVM_PORT_STDOUT) : 0;
++}
++
++static ssize_t seedvm_stderr_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
++{
++	return count ? seedvm_output_write(buf, count, SEEDVM_PORT_STDERR) : 0;
++}
++
++static const struct proc_ops seedvm_stdout_ops = {
++	.proc_write	= seedvm_stdout_write,
++};
++
++static const struct proc_ops seedvm_stderr_ops = {
++	.proc_write	= seedvm_stderr_write,
++};
++
+ static int __init seedvm_run_init(void)
+ {
+ 	if (!proc_create("seedvm-run", 0400, NULL, &seedvm_run_ops) ||
+-	    !proc_create("seedvm-status", 0200, NULL, &seedvm_status_ops))
++	    !proc_create("seedvm-status", 0200, NULL, &seedvm_status_ops) ||
++	    !proc_create("seedvm-stdout", 0222, NULL, &seedvm_stdout_ops) ||
++	    !proc_create("seedvm-stderr", 0222, NULL, &seedvm_stderr_ops))
+ 		return -ENOMEM;
+ 	return 0;
+ }

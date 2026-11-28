@@ -382,15 +382,16 @@ pub fn exits(log: &Path) -> Result<()> {
 
 /// `seedvm console`: each line the guest wrote to its console, with the
 /// branch count and exit number of the console write its first byte came in
-/// (for choosing where to stop a run). `output` is what the run printed,
-/// its standard output: the log says how many of those bytes each console
-/// write carried.
+/// (for choosing where to stop a run). `output` is the run's console
+/// (`--console`): the log says how many of its bytes each console or command
+/// output write carried.
 pub fn console(log: &Path, output: &Path) -> Result<()> {
     let text = std::fs::read(output).with_context(|| format!("reading {}", output.display()))?;
     let mut reader = LogReader::open(log)?;
     let (mut at, mut line, mut start) = (0, Vec::new(), None);
     while let Some(r) = reader.next()? {
-        if r.kind == ExitKind::IoOut && r.addr == u64::from(machine::SEEDVM_CONSOLE) {
+        let console = [machine::SEEDVM_CONSOLE, machine::SEEDVM_STDOUT, machine::SEEDVM_STDERR];
+        if r.kind == ExitKind::IoOut && console.iter().any(|p| r.addr == u64::from(*p)) {
             let len = (r.data & 0xfff) as usize;
             let Some(bytes) = text.get(at..at + len) else {
                 bail!("{} ends before the console writes {} logs", output.display(), log.display());

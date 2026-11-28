@@ -33,25 +33,46 @@ const SEEDVM_RUN_PAGE: u16 = 0xdf8;
 /// 32-bit write: the command's wait status.
 const SEEDVM_STATUS: u16 = 0xdfc;
 
-/// The console: where its output goes (stdout or a file), counting what the
-/// guest has written.
-struct Console {
+/// Ports 0xe00 and 0xe04, 32-bit writes: the command's standard output and
+/// standard error (kernel patch 0010), a buffer at a time as for the console.
+pub const SEEDVM_STDOUT: u16 = 0xe00;
+pub const SEEDVM_STDERR: u16 = 0xe04;
+
+/// Where the guest's output goes: the console (kernel, init and command
+/// together, in order) and the command's own standard output and error.
+pub struct Outputs {
+    pub console: Box<dyn Write>,
+    pub stdout: Box<dyn Write>,
+    pub stderr: Box<dyn Write>,
+}
+
+/// One output, counting what the guest has written to it.
+struct Sink {
     out: Box<dyn Write>,
     written: u64,
 }
 
-impl Console {
-    /// Writes out the buffer a console port write describes.
-    fn write(&mut self, value: u32, memory: &GuestMemoryMmap) -> Result<()> {
-        let (addr, len) = (u64::from(value & !0xfff), (value & 0xfff) as usize);
-        let mut buf = [0u8; 4096];
-        memory
-            .read_slice(&mut buf[..len], GuestAddress(addr))
-            .with_context(|| format!("reading the {len}-byte console buffer at {addr:#x}"))?;
-        self.out.write_all(&buf[..len]).context("writing the console output")?;
-        self.written += len as u64;
+impl Sink {
+    fn new(out: Box<dyn Write>, written: u64) -> Self {
+        Sink { out, written }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.out.write_all(bytes).context("writing the guest's output")?;
+        self.written += bytes.len() as u64;
         Ok(())
     }
+}
+
+/// The buffer a console or output port write describes: the high 20 bits
+/// are the guest-physical address of a page-aligned buffer, the low 12 the
+/// number of bytes in it.
+fn read_buffer(value: u32, memory: &GuestMemoryMmap, buf: &mut [u8; 4096]) -> Result<usize> {
+    let (addr, len) = (u64::from(value & !0xfff), (value & 0xfff) as usize);
+    memory
+        .read_slice(&mut buf[..len], GuestAddress(addr))
+        .with_context(|| format!("reading the {len}-byte output buffer at {addr:#x}"))?;
+    Ok(len)
 }
 
 /// What a guest exit asks of the VMM.
@@ -68,7 +89,9 @@ pub struct Machine {
     pub pic: Pic,
     timer: EventTimer,
     cmos: Cmos,
-    console: Console,
+    console: Sink,
+    stdout: Sink,
+    stderr: Sink,
     /// What the guest init is to run (none: its built-in experiment), and
     /// its description as the guest reads it.
     command: Option<Command>,
@@ -93,6 +116,7 @@ pub fn port_class(port: u16) -> ExitClass {
         pic::MASTER_CMD | pic::MASTER_DATA | pic::SLAVE_CMD | pic::SLAVE_DATA => ExitClass::Pic,
         cmos::INDEX | cmos::DATA => ExitClass::Cmos,
         SEEDVM_CONSOLE => ExitClass::Console,
+        SEEDVM_STDOUT | SEEDVM_STDERR => ExitClass::Output,
         SEEDVM_CLOCK => ExitClass::Clock,
         timer::ARM | timer::STOP => ExitClass::Timer,
         SEEDVM_POWER_OFF => ExitClass::PowerOff,
@@ -102,15 +126,16 @@ pub fn port_class(port: u16) -> ExitClass {
 }
 
 impl Machine {
-    /// `timer_slack`: how late the event timer may fire (timer.rs);
-    /// `console`: where the console's output goes.
-    pub fn new(block: Option<VirtioBlk>, timer_slack: u64, command: Option<Command>, console: Box<dyn Write>) -> Self {
+    /// `timer_slack`: how late the event timer may fire (timer.rs).
+    pub fn new(block: Option<VirtioBlk>, timer_slack: u64, command: Option<Command>, outputs: Outputs) -> Self {
         let description = command.as_ref().map_or(Vec::new(), Command::description);
         Machine {
             pic: Pic::new(),
             timer: EventTimer::new(timer_slack),
             cmos: Cmos::default(),
-            console: Console { out: console, written: 0 },
+            console: Sink::new(outputs.console, 0),
+            stdout: Sink::new(outputs.stdout, 0),
+            stderr: Sink::new(outputs.stderr, 0),
             command,
             description,
             status: None,
@@ -127,13 +152,17 @@ impl Machine {
         self.status
     }
 
-    pub fn flush_console(&mut self) -> Result<()> {
-        self.console.out.flush().context("writing the console output")
+    pub fn flush_outputs(&mut self) -> Result<()> {
+        for sink in [&mut self.console, &mut self.stdout, &mut self.stderr] {
+            sink.out.flush().context("writing the guest's output")?;
+        }
+        Ok(())
     }
 
-    /// Bytes the guest has written to its console so far.
-    pub fn console_bytes(&self) -> u64 {
-        self.console.written
+    /// Bytes the guest has written so far: to its console, and the
+    /// command to its standard output and error.
+    pub fn output_bytes(&self) -> [u64; 3] {
+        [self.console.written, self.stdout.written, self.stderr.written]
     }
 
     /// Copies the page of the run description a run page port write asks
@@ -155,7 +184,9 @@ impl Machine {
         self.pic.encode(e);
         self.timer.encode(e);
         self.cmos.encode(e);
-        e.u64(self.console_bytes());
+        for n in self.output_bytes() {
+            e.u64(n);
+        }
         e.bool(self.command.is_some());
         if let Some(c) = &self.command {
             c.encode(e);
@@ -169,9 +200,11 @@ impl Machine {
 
     /// `disk` is the base image the run resumes with; the caller has checked
     /// that it is the snapshot's.
-    pub fn decode(d: &mut Dec, disk: Option<Disk>, console: Box<dyn Write>) -> Result<Self> {
+    pub fn decode(d: &mut Dec, disk: Option<Disk>, outputs: Outputs) -> Result<Self> {
         let (pic, timer, cmos) = (Pic::decode(d)?, EventTimer::decode(d)?, Cmos::decode(d)?);
-        let console = Console { out: console, written: d.u64()? };
+        let console = Sink::new(outputs.console, d.u64()?);
+        let stdout = Sink::new(outputs.stdout, d.u64()?);
+        let stderr = Sink::new(outputs.stderr, d.u64()?);
         let command = if d.bool()? { Some(Command::decode(d)?) } else { None };
         let description = command.as_ref().map_or(Vec::new(), Command::description);
         let status = d.opt_u64()?.map(u32::try_from).transpose()?;
@@ -181,7 +214,7 @@ impl Machine {
             (true, None) => bail!("the snapshot has a disk: resume it with --disk"),
             (false, Some(_)) => bail!("the snapshot has no disk: resume it without --disk"),
         };
-        Ok(Machine { pic, timer, cmos, console, command, description, status, block })
+        Ok(Machine { pic, timer, cmos, console, stdout, stderr, command, description, status, block })
     }
 
     /// Fires the timer if virtual time `now` has reached its deadline;
@@ -270,10 +303,17 @@ impl Machine {
                 self.timer.stop();
             }
             cmos::INDEX | cmos::DATA => self.cmos.write(port, byte(port, data)?)?,
-            SEEDVM_CONSOLE => match data {
-                [a, b, c, d] => self.console.write(u32::from_le_bytes([*a, *b, *c, *d]), memory)?,
-                _ => bail!("{}-byte write to the seedvm console port", data.len()),
-            },
+            SEEDVM_CONSOLE | SEEDVM_STDOUT | SEEDVM_STDERR => {
+                let [a, b, c, d] = data else { bail!("{}-byte write to the seedvm output port {port:#x}", data.len()) };
+                let mut buf = [0u8; 4096];
+                let len = read_buffer(u32::from_le_bytes([*a, *b, *c, *d]), memory, &mut buf)?;
+                match port {
+                    SEEDVM_STDOUT => self.stdout.write(&buf[..len])?,
+                    SEEDVM_STDERR => self.stderr.write(&buf[..len])?,
+                    _ => {}
+                }
+                self.console.write(&buf[..len])?;
+            }
             SEEDVM_RUN_PAGE => match data {
                 [a, b, c, d] => self.copy_description_page(u32::from_le_bytes([*a, *b, *c, *d]), memory)?,
                 _ => bail!("{}-byte write to the seedvm run page port", data.len()),
