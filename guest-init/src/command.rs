@@ -207,6 +207,10 @@ fn spawn_and_reap(command: &Command) -> libc::c_int {
         };
         // SAFETY: NUL-terminated strings and NULL-terminated arrays of them.
         unsafe { libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+        // As a shell says: no such program is 127, one that cannot run 126.
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            fail(&[program.to_bytes(), b": not found"].concat(), 127);
+        }
         fail(&[b"cannot execute ", program.to_bytes()].concat(), 126);
     }
     // PID 1 reaps every orphan until the command itself exits.

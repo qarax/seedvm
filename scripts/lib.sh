@@ -82,6 +82,49 @@ fail() {
 	failed=1
 }
 
+# explore_boots PREFIX SEEDS REPEAT [seedvm run options...]: quiet boots in
+# parallel through seedvm explore (each on a CPU of its own from this
+# process's affinity mask, SEEDVM_JOBS at a time if set), checked like boot's.
+# A boot is named PREFIX and its seed, or with REPEAT above 1 its repeat, and
+# gets the files a boot has: $out/NAME.json, .serial, .stdout and .stderr.
+explore_boots() {
+	local prefix=$1 seeds=$2 repeat=$3 status=0 doc jobs=()
+	shift 3
+	doc=$out/$prefix.explore.json
+	if [ -n "${SEEDVM_JOBS:-}" ]; then
+		jobs=(--jobs "$SEEDVM_JOBS")
+	fi
+	"$vmm" explore --kernel "$kernel" --initramfs "$initramfs" --seeds "$seeds" --repeat "$repeat" --end-hashes \
+		"${jobs[@]}" --out "$out/$prefix.runs" "$@" >"$doc" 2>"$out/$prefix.explore.err" || status=$?
+	if [ "$status" -ne 0 ]; then
+		echo "$(basename "$0"): boots $prefix* failed (explore exit $status):" >&2
+		cat "$out/$prefix.explore.err" >&2
+		jq -c '.groups' "$doc" >&2 || true
+		exit 1
+	fi
+	local name result console stdout stderr
+	while IFS=$'\t' read -r name result console stdout stderr; do
+		ln -s "$result" "$out/$name.json"
+		ln -s "$console" "$out/$name.serial"
+		ln -s "$stdout" "$out/$name.stdout"
+		ln -s "$stderr" "$out/$name.stderr"
+	done < <(jq -r --arg p "$prefix" --argjson r "$repeat" \
+		'.runs[] | [$p + (if $r > 1 then .repeat else .seed end | tostring), .result, .console, .stdout, .stderr] | @tsv' "$doc")
+}
+
+# explore_cpus PREFIX: the CPUs explore_boots PREFIX ran on.
+explore_cpus() {
+	jq -r '.explore.cpus | map(tostring) | join(",")' "$out/$1.explore.json"
+}
+
+# allowed_cpus: the CPUs this process may run on, one a line.
+allowed_cpus() {
+	local part
+	for part in $(grep Cpus_allowed_list /proc/self/status | cut -f2 | tr ',' ' '); do
+		seq "${part%-*}" "${part#*-}"
+	done
+}
+
 resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume, checked like a boot
 	local name=$1 snap=$2 status=0
 	shift 2

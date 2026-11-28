@@ -10,7 +10,8 @@
 #
 #   0. The root image is built twice (rootfs/build.sh); the builds must be
 #      byte-identical.
-#   1. For each workload, RUNS boots with seed 1, and PERTURBED more while a
+#   1. For each workload, RUNS boots with seed 1 (in parallel through seedvm
+#      explore, as experiment.sh's quiet boots), and PERTURBED more while a
 #      busy loop shares the core and the VMM is stopped and continued: the
 #      trace, console output, guest memory and disk overlay at power-off must
 #      be identical, and the workload must exit with status 0. Boots with
@@ -24,6 +25,8 @@
 #   3. A stall of more than 5 s between two reads of the guest's clock: after
 #      it, the guest's uptime agrees with virtual time (the clock is 64 bits,
 #      and does not wrap at 4.29 s).
+#   4. One seed of the sqlite workload on every CPU this process may use: the
+#      trace, console output, memory and disk overlay must be the same on all.
 set -euo pipefail
 
 runs=${1:-20}
@@ -66,8 +69,8 @@ for w in "${workloads[@]}"; do
 	opts=(--memory "${w##*:}" --disk "$rootfs")
 	cmd=(-- sh "/seedvm/workloads/$name.sh")
 	table=$out/$name.tsv
+	explore_boots "$name-" 1 "$runs" "${opts[@]}" "${cmd[@]}"
 	for i in $(seq 1 "$runs"); do
-		boot "$name-$i" 1 "${opts[@]}" "${cmd[@]}"
 		row "$name-$i" >>"$table"
 	done
 	start_hog
@@ -76,11 +79,9 @@ for w in "${workloads[@]}"; do
 		row "$name-p$i" >>"$table"
 	done
 	stop_hog
-	for seed in 2 3; do
-		boot "$name-seed$seed" "$seed" "${opts[@]}" "${cmd[@]}"
-	done
+	explore_boots "$name-seed" 2..3 1 "${opts[@]}" "${cmd[@]}"
 	say ""
-	say "1. $name ($runs runs and $perturbed perturbed, seed 1, ${w##*:} MiB)"
+	say "1. $name ($runs runs on CPUs $(explore_cpus "$name-") and $perturbed perturbed, seed 1, ${w##*:} MiB)"
 	if [ "$(field verdict "$name-1")" != success ]; then
 		fail "$name did not succeed: verdict $(field verdict "$name-1"), $(grep 'command exited' "$out/$name-1.serial")"
 	fi
@@ -166,6 +167,20 @@ elif awk -v b="$after" -v v="$vtime" 'BEGIN { d = v - b; exit !(d >= 0 && d < 0.
 else
 	fail "after the stall the guest's uptime is $after s, virtual time $vtime s"
 fi
+
+# 4.
+say ""
+say "4. sqlite, seed 1, on every CPU this process may use"
+cores=$(allowed_cpus | paste -sd' ')
+for c in $cores; do
+	boot "core$c" 1 --memory 512 --disk "$rootfs" --cpu "$c" -- sh /seedvm/workloads/sqlite.sh
+	row "core$c" >>"$out/cores.tsv"
+done
+say "  CPUs: $cores"
+same "trace" trace "$out/cores.tsv"
+same "console output" serial "$out/cores.tsv"
+same "memory at power-off" memory "$out/cores.tsv"
+same "disk overlay at power-off" disk.hash "$out/cores.tsv"
 
 say ""
 if [ "$failed" -eq 0 ]; then

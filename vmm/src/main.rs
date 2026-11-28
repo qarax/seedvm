@@ -8,6 +8,7 @@ mod counters;
 mod cpuid;
 mod doctor;
 mod exact;
+mod explore;
 mod image;
 mod machine;
 mod memdiff;
@@ -43,6 +44,8 @@ const USAGE: &str = "usage:
             [--snapshot-at BRANCH,...] [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
             [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
             [--stderr FILE]
+  seedvm explore (--seeds SEEDS | --stall-seeds SEEDS --stall-gap BRANCHES --stall-max DURATION)
+            [--snapshot DIR] [--repeat N] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
   seedvm image import SOURCE IMAGE [--size MIB]
   seedvm install-guest VMLINUX INITRAMFS
   seedvm doctor [--kernel VMLINUX] [--initramfs CPIO] [--memory MIB] [--result FILE]
@@ -52,7 +55,8 @@ const USAGE: &str = "usage:
   seedvm console LOG OUTPUT
   seedvm exits LOG
 
-A DURATION is a number of nanoseconds, or a number with ns, us, ms or s.";
+A DURATION is a number of nanoseconds, or a number with ns, us, ms or s. SEEDS is a
+list of numbers and ranges, such as 1..32,40.";
 
 /// The process's exit code for a seedvm error (usage, environment, a
 /// determinism violation); run and resume otherwise exit with their
@@ -248,8 +252,8 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
     Ok((run, result))
 }
 
-/// `seedvm run` and `seedvm resume`: the summary line on stderr, the JSON
-/// result to `--result` (on an error too), and the verdict's exit code.
+/// `seedvm run` and `seedvm resume`: the JSON result to `--result` (on an
+/// error too), and the verdict's exit code.
 fn run_or_resume(resume: bool, args: impl Iterator<Item = String>) -> Result<ExitCode> {
     let (run, result) = parse_run(resume, args)?;
     let write_result = |doc: &Json| -> Result<()> {
@@ -285,6 +289,11 @@ fn real_main() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some(command @ ("run" | "resume")) => run_or_resume(command == "resume", args),
+        Some("explore") => {
+            // How seedvm was invoked, for the command lines explore writes.
+            let program = std::env::args().next().unwrap_or_else(|| "seedvm".to_string());
+            explore::explore(program, args.collect())
+        }
         Some("image") => {
             let (Some(verb), Some(source), Some(target)) = (args.next(), args.next(), args.next()) else {
                 bail!("{USAGE}")

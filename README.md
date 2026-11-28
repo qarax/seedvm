@@ -300,6 +300,60 @@ only as the guest touches it. With the snapshot's files in the host's page
 cache, a snapshot of 1 GiB of RAM and a disk starts in under 100 ms; read from
 disk, it takes as long as reading the pages it stores.
 
+## Searching seeds
+
+`seedvm explore` runs one command under many seeds at once and says what each
+run did:
+
+    target/release/seedvm explore --seeds 1..32 --memory 512 --disk out/rootfs.ext4 \
+        --out out/explore -- sh -c 'r=$(od -An -N1 -tu1 /dev/urandom); exit $((r % 2))' >out/explore.json
+
+Each run is a `seedvm run` process of its own, pinned to a CPU of its own. The
+options are `run`'s, but for `--seed`, `--cpu` and where the output goes,
+which explore sets for each run. SEEDS is a list of numbers and ranges
+(`1..32,40`), and `--repeat N` runs each seed N times. From a snapshot,
+explore branches on stall seeds instead, each run a resume:
+
+    target/release/seedvm explore --snapshot out/snaps/120000000 --kernel out/vmlinux \
+        --stall-seeds 1..64 --stall-gap 5000000 --stall-max 3ms --out out/branches >out/branches.json
+
+(`--stall-seeds` with a `--seed` does the same from a boot.) A snapshot is
+only read: explore saves no snapshots and no memory dumps (`--snapshot-at`,
+`--snapshots` and `--memory-dump` are refused), so no run reads a snapshot
+that another is writing; reproduce a run with `seedvm run` to get those.
+
+What explore prints on stdout is one JSON document:
+
+- `explore`: what ran: the mode, what varies, the seeds, `repeat`, the `jobs`
+  and the `cpus` they ran on, `out`, `cwd` and the command line.
+- `counts`: runs per verdict.
+- `groups`: the runs by outcome (verdict and status), failures first, each with
+  its seeds and `reproduce`, the `seedvm run` (or `resume`) command line that
+  reproduces the run of its first seed.
+- `runs`: for each run its `name`, `seed` (or `stall_seed`) and `repeat`; the
+  `cpu`, `verdict`, `exit_code`, `status`, `trace`, `vtime_ns` and `wall_ms`;
+  the `error` of a run that failed to run; `reproduce`; and the files under
+  `out` with its `result` (the JSON `run --result` writes), the command's
+  `stdout` and `stderr`, the `console`, and seedvm's own stderr
+  (`seedvm_stderr`).
+- `nondeterministic`: the seeds whose repeats left different traces. It is
+  empty unless seedvm is broken.
+
+Command lines are relative to `cwd`. The exit code is 0 when every run
+succeeded, 1 when some did not, and 2 for an error: explore's own, a run's
+`error` verdict, or nondeterminism.
+
+Runs go on the CPUs explore may use (its affinity mask, which `taskset` sets):
+one per physical core first, then the cores' second hyperthreads. Without
+`--jobs` there are as many at once as physical cores. Hyperthreads change only
+how fast a run goes, not what it counts: seeds run twice each on two siblings
+at once, and once on another core alone, left one trace, one memory hash and
+one disk hash per seed. Each run at once needs its guest's memory and about
+256 MiB more. Each run's own check sees only itself, so explore checks once
+that all of them fit in free memory together: without `--jobs` it runs fewer
+at once if they do not, and an explicit `--jobs` that does not fit is refused,
+saying how many would.
+
 ## When two runs differ
 
 Record both runs with `--log`, then:
@@ -368,8 +422,12 @@ if an exception entry path could escape the VMM's single-stepping.
 
 The scripts need the kernel, initramfs and VMM built first (and
 `workloads.sh` builds the root filesystem), and jq, which reads each run's
-result. They write a report under `out/`.
-The soak takes hours.
+result. They write a report under `out/`. Their quiet boots run in parallel
+through `seedvm explore`, one per physical core of the affinity mask, or
+`SEEDVM_JOBS` at a time; the boots that are stopped and continued run one at
+a time on `SEEDVM_CPU` (default 2). `workloads.sh` also runs one seed on every
+CPU the script may use and checks that the results agree. The soak takes
+hours.
 
 ## Limitations
 

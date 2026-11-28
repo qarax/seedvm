@@ -5,7 +5,9 @@
 #
 # Needs out/vmlinux (kernel/build.sh), out/initramfs.cpio
 # (scripts/mkinitramfs.sh), target/release/seedvm (cargo build --release -p
-# seedvm) and perf_event_paranoid <= 1. Boots run one at a time, pinned to
+# seedvm) and jq. The quiet boots of A and B run in parallel through seedvm
+# explore, each on a CPU of its own (SEEDVM_JOBS at a time; by default one per
+# physical core of the affinity mask); the others run one at a time, pinned to
 # SEEDVM_CPU (default 2). Everything lands in out/experiment/, the verdicts in
 # out/experiment/report.txt.
 #
@@ -56,12 +58,12 @@ say "perf_event_paranoid $(cat /proc/sys/kernel/perf_event_paranoid)"
 
 # A.
 table_a=$out/a.tsv
+explore_boots a 1 "$runs" "${workload[@]}"
 for i in $(seq 1 "$runs"); do
-	boot "a$i" 1 "${workload[@]}"
 	row "a$i" >>"$table_a"
 done
 say ""
-say "A. $runs boots, seed 1"
+say "A. $runs boots, seed 1, on CPUs $(explore_cpus a)"
 same "serial output (sha256)" serial "$table_a"
 same "trace hash" trace "$table_a"
 same "exit count" exits "$table_a"
@@ -81,8 +83,8 @@ say "  entry breakpoints hit: $(total stops.entry_stops "$table_a"), TF scrubbed
 # B.
 table_b=$out/b.tsv
 row a1 >"$table_b"
+explore_boots b 2..4 1 "${workload[@]}"
 for seed in 2 3 4; do
-	boot "b$seed" "$seed" "${workload[@]}"
 	row "b$seed" >>"$table_b"
 done
 say ""

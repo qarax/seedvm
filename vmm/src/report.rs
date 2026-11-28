@@ -1,6 +1,7 @@
 //! A run's result as one structure, written as a JSON document (`--result`).
 
 /// A JSON value; objects keep their keys in order.
+#[derive(Clone)]
 pub enum Json {
     Null,
     Bool(bool),

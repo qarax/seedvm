@@ -26,7 +26,7 @@ const KERNEL_SYMBOL: &str = "seedvm_clock_read";
 const NEWEST_PATCH_SYMBOL: (&str, &str) = ("seedvm_stdout_write", "0010");
 
 /// Memory a run needs besides guest RAM (the VMM, the disk overlay, buffers).
-const OVERHEAD: u64 = 256 << 20;
+pub const OVERHEAD: u64 = 256 << 20;
 
 /// The largest XSAVE area seedvm's snapshots hold (KVM_GET_XSAVE's).
 const XSAVE_MAX: i32 = 4096;
@@ -107,17 +107,6 @@ fn family_model(eax: u32) -> (u32, u32) {
     (family, model)
 }
 
-/// Whether this process may run on `cpu` (its affinity mask).
-fn allowed(cpu: usize) -> bool {
-    // SAFETY: a zeroed cpu_set_t is an empty set, filled in by the call.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0
-            && cpu < libc::CPU_SETSIZE as usize
-            && libc::CPU_ISSET(cpu, &set)
-    }
-}
-
 /// The CPU model, and that the run may go on `run_on` (--cpu, or the CPU
 /// this process is on).
 fn cpu(run_on: usize) -> Outcome {
@@ -133,7 +122,9 @@ fn cpu(run_on: usize) -> Outcome {
              other CPUs are not supported yet",
         ));
     }
-    if !allowed(run_on) {
+    let allowed = crate::vmm::allowed_cpus()
+        .map_err(|e| problem(format!("{e:#}"), "check this process's CPU affinity (taskset -pc $$)"))?;
+    if !allowed.contains(&run_on) {
         return Err(problem(
             format!("this process may not run on CPU {run_on}"),
             "give --cpu a CPU it may use (taskset -pc $$ lists them), or leave --cpu out",
@@ -257,7 +248,7 @@ fn cgroup_headroom(root: &Path, group: &str) -> Option<u64> {
 }
 
 /// Bytes free for this process: MemAvailable, or less under cgroup limits.
-fn free_memory() -> Result<u64, Problem> {
+pub fn free_memory() -> Result<u64, Problem> {
     let meminfo = fs::read_to_string("/proc/meminfo")
         .map_err(|e| problem(format!("cannot read /proc/meminfo: {e}"), "mount /proc"))?;
     let available = meminfo
