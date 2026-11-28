@@ -528,11 +528,12 @@ impl VirtioBlk {
             bail!("virtio-blk: malformed request header or status descriptor");
         }
         let kind: u32 = memory.read_obj(header.addr()).context("virtio-blk request header")?;
-        let sector: u64 = memory.read_obj(header.addr().unchecked_add(8)).context("virtio-blk request header")?;
+        let sector_at = header.addr().checked_add(8).context("virtio-blk: a request header past the address space")?;
+        let sector: u64 = memory.read_obj(sector_at).context("virtio-blk request header")?;
         let mut written = 0u32;
         match kind {
             VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT => {
-                let mut offset = sector * SECTOR;
+                let mut offset = sector.checked_mul(SECTOR).context("virtio-blk: a sector past any disk")?;
                 for d in data {
                     if d.is_write_only() != (kind == VIRTIO_BLK_T_IN) {
                         bail!("virtio-blk: data descriptor with the wrong direction for request type {kind}");
@@ -544,12 +545,15 @@ impl VirtioBlk {
                     } else {
                         self.disk.write(offset, &buffer)?;
                     }
-                    offset += u64::from(d.len());
+                    offset = offset.checked_add(u64::from(d.len())).context("virtio-blk: a request past any disk")?;
                 }
             }
             VIRTIO_BLK_T_FLUSH => self.disk.flush(),
             VIRTIO_BLK_T_GET_ID => {
                 let [d] = data else { bail!("virtio-blk: GET_ID with {} data descriptors", data.len()) };
+                if !d.is_write_only() {
+                    bail!("virtio-blk: GET_ID with a buffer the device may not write");
+                }
                 let mut id = vec![0u8; d.len() as usize];
                 let n = DISK_ID.len().min(id.len());
                 id[..n].copy_from_slice(&DISK_ID[..n]);
@@ -648,6 +652,29 @@ mod tests {
     fn write(d: &mut Disk, offset: u64, data: &[u8]) -> Result<()> {
         let mut copy = data.to_vec();
         d.write(offset, &VolatileSlice::from(&mut copy[..]))
+    }
+
+    #[test]
+    fn a_request_past_any_disk_or_into_a_read_only_buffer_is_an_error() {
+        use virtio_queue::desc::split::Descriptor;
+        use vm_memory::GuestAddress;
+        const DEVICE_WRITES: u16 = 2; // VRING_DESC_F_WRITE
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
+        let mut blk = VirtioBlk::new(disk(4));
+        let header = |kind: u32, sector: u64| {
+            memory.write_obj(kind, GuestAddress(0x1000)).unwrap();
+            memory.write_obj(sector, GuestAddress(0x1008)).unwrap();
+            Descriptor::new(0x1000, 16, 0, 0)
+        };
+        let data = Descriptor::new(0x2000, 512, DEVICE_WRITES, 0);
+        let status = Descriptor::new(0x3000, 1, DEVICE_WRITES, 0);
+        // A sector whose byte offset does not fit in 64 bits (it used to wrap
+        // to a small one).
+        assert!(blk.request(&[header(VIRTIO_BLK_T_IN, u64::MAX / 256), data, status], &memory).is_err());
+        // The ID into a buffer the device may not write.
+        let read_only = Descriptor::new(0x2000, 20, 0, 0);
+        assert!(blk.request(&[header(VIRTIO_BLK_T_GET_ID, 0), read_only, status], &memory).is_err());
+        assert!(blk.request(&[header(VIRTIO_BLK_T_IN, 0), data, status], &memory).is_ok());
     }
 
     #[test]

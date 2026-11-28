@@ -29,7 +29,8 @@ mkdir -p "$cache"
 
 files=()
 while read -r url sha; do
-	[ "$url" = "#" ] && continue
+	# Comments and blank lines.
+	case $url in "" | "#"*) continue ;; esac
 	f=$cache/${url##*/}
 	if [ ! -e "$f" ]; then
 		curl -fsSL -o "$f.part" "$url"

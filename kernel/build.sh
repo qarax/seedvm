@@ -13,7 +13,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(dirname "$here")
 version=6.16.9
-# sha256 of linux-$version.tar.xz; the script also checks it against
+# sha256 of linux-$version.tar.xz; a download is also checked against
 # kernel.org's published sha256sums.asc.
 sha256=7ac8c8a3cf05476375deaaa85dfcee095a826ffe557b437f43774fc3b64ce58d
 cdn=https://cdn.kernel.org/pub/linux/kernel/v6.x
@@ -25,15 +25,18 @@ build=$work/build
 applied=$work/applied-patches
 
 mkdir -p "$work"
+# Only a download needs the network: the tarball kept is checked against the
+# pinned hash on every run.
 if [ ! -f "$tarball" ]; then
+	curl -fsSL -o "$work/sha256sums.asc" "$cdn/sha256sums.asc"
+	published=$(awk -v f="linux-$version.tar.xz" '$2 == f { print $1 }' "$work/sha256sums.asc")
+	if [ "$published" != "$sha256" ]; then
+		echo "build.sh: kernel.org publishes sha256 '$published' for linux-$version.tar.xz, expected $sha256" >&2
+		exit 1
+	fi
 	curl -fsSL -o "$tarball.part" "$cdn/linux-$version.tar.xz"
+	echo "$sha256  $tarball.part" | sha256sum --quiet -c -
 	mv "$tarball.part" "$tarball"
-fi
-curl -fsSL -o "$work/sha256sums.asc" "$cdn/sha256sums.asc"
-published=$(awk -v f="linux-$version.tar.xz" '$2 == f { print $1 }' "$work/sha256sums.asc")
-if [ "$published" != "$sha256" ]; then
-	echo "build.sh: kernel.org publishes sha256 '$published' for linux-$version.tar.xz, expected $sha256" >&2
-	exit 1
 fi
 echo "$sha256  $tarball" | sha256sum --quiet -c -
 
@@ -46,16 +49,22 @@ fi
 # Bring the tree from the patch set applied last time to the current one:
 # reverse the old patches, apply the new ones. Reversing (rather than
 # re-extracting) gives every file a patch touched a fresh mtime, so the
-# incremental build recompiles exactly what changed.
+# incremental build recompiles exactly what changed. $applied holds exactly
+# the patches the tree has, at every point the script can stop: each patch
+# is tried first (--dry-run), so a failing one changes nothing, and the
+# record follows each patch as it goes on or comes off.
 if ! diff -r "$applied" "$here/patches" >/dev/null; then
+	mkdir -p "$applied"
 	for p in $(ls -r "$applied"/*.patch 2>/dev/null); do
+		patch -d "$src" -p1 -R --batch --quiet --dry-run <"$p" >/dev/null
 		patch -d "$src" -p1 -R --batch --quiet <"$p"
+		rm "$p"
 	done
 	for p in "$here"/patches/*.patch; do
+		patch -d "$src" -p1 --forward --batch --quiet --dry-run <"$p" >/dev/null
 		patch -d "$src" -p1 --forward --batch --quiet <"$p"
+		cp "$p" "$applied/"
 	done
-	rm -rf "$applied"
-	cp -r "$here/patches" "$applied"
 fi
 
 # Reproducible: the guest prints these in its banner.

@@ -85,10 +85,10 @@ pub fn load(
     let size = memory_size(memory);
     let initrd = std::fs::read(initramfs).with_context(|| format!("reading {}", initramfs.display()))?;
     // At the top of the first GiB, which the early kernel maps.
-    let initrd_addr = (size.min(1 << 30) - initrd.len() as u64) & !0xfff;
-    if initrd_addr < loaded.kernel_end {
-        bail!("the initramfs ({} bytes) does not fit above the kernel", initrd.len());
-    }
+    let initrd_addr = match size.min(1 << 30).checked_sub(initrd.len() as u64) {
+        Some(top) if top & !0xfff >= loaded.kernel_end => top & !0xfff,
+        _ => bail!("the initramfs ({} bytes) does not fit above the kernel", initrd.len()),
+    };
     memory.write_slice(&initrd, GuestAddress(initrd_addr)).context("writing the initramfs")?;
 
     let mut line = Cmdline::new(CMDLINE_MAX).context("command line")?;

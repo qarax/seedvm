@@ -180,6 +180,15 @@ fn status_json(status: u32) -> Json {
     }
 }
 
+/// The CPU this process is on: where a run goes without --cpu. It is one the
+/// process's affinity mask allows (taskset, a cpuset), and a run's results
+/// are the same on every core.
+pub fn current_cpu() -> Result<usize> {
+    // SAFETY: no arguments; -1 on failure, with errno set.
+    let cpu = unsafe { libc::sched_getcpu() };
+    usize::try_from(cpu).map_err(|_| std::io::Error::last_os_error()).context("sched_getcpu")
+}
+
 fn pin_to_cpu(cpu: usize) -> Result<()> {
     // SAFETY: cpu_set_t is plain data; CPU_SET writes inside it, and
     // sched_setaffinity reads it.

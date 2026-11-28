@@ -141,7 +141,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
         start: vmm::Start::Resume { snapshot: PathBuf::new() },
         kernel: PathBuf::new(),
         disk: None,
-        cpu: 2,
+        cpu: vmm::current_cpu()?,
         log: None,
         memory_dump: None,
         snapshot_at: Vec::new(),
@@ -265,7 +265,7 @@ fn run_or_resume(resume: bool, args: impl Iterator<Item = String>) -> Result<Exi
         vmm::Start::Boot { initramfs, memory, .. } => Some((initramfs.as_path(), *memory)),
         vmm::Start::Resume { .. } => None,
     };
-    match doctor::require(doctor::checks(&run.kernel, boot)).and_then(|()| vmm::run(&run)) {
+    match doctor::require(doctor::checks(&run.kernel, run.cpu, boot)).and_then(|()| vmm::run(&run)) {
         Ok(finished) => {
             write_result(&finished.report)?;
             Ok(ExitCode::from(finished.verdict.exit_code()))
@@ -315,7 +315,7 @@ fn real_main() -> Result<ExitCode> {
             }
             let kernel = kernel.map_or_else(|| installed(GUEST_FILES[0]), Ok)?;
             let initramfs = initramfs.map_or_else(|| installed(GUEST_FILES[1]), Ok)?;
-            let checks = doctor::checks(&kernel, Some((&initramfs, memory)));
+            let checks = doctor::checks(&kernel, vmm::current_cpu()?, Some((&initramfs, memory)));
             for (name, outcome) in &checks {
                 match outcome {
                     Ok(found) => println!("ok    {name}: {found}"),
@@ -353,7 +353,7 @@ fn real_main() -> Result<ExitCode> {
         }
         Some("console") => {
             let (Some(log), Some(output), None) = (args.next(), args.next(), args.next()) else { bail!("{USAGE}") };
-            trace::console(log.as_ref(), output.as_ref())?;
+            trace::console(log.as_ref(), output.as_ref(), &mut std::io::stdout().lock())?;
             Ok(ExitCode::SUCCESS)
         }
         Some("exits") => {

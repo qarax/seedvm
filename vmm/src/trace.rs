@@ -312,12 +312,23 @@ impl LogReader {
         Ok(LogReader { reader, path: path.display().to_string() })
     }
 
+    /// The next record; none at the end of the log, and an error for a
+    /// record cut short.
     fn next(&mut self) -> Result<Option<Record>> {
         let mut buf = [0u8; WORDS * 8];
-        match self.reader.read_exact(&mut buf) {
-            Ok(()) => Ok(Some(Record::from_bytes(&buf)?)),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {}", self.path)),
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e).with_context(|| format!("reading {}", self.path)),
+            }
+        }
+        match filled {
+            0 => Ok(None),
+            n if n == buf.len() => Ok(Some(Record::from_bytes(&buf)?)),
+            n => bail!("{} ends in the middle of a record ({n} of its {} bytes)", self.path, buf.len()),
         }
     }
 }
@@ -385,7 +396,7 @@ pub fn exits(log: &Path) -> Result<()> {
 /// (for choosing where to stop a run). `output` is the run's console
 /// (`--console`): the log says how many of its bytes each console or command
 /// output write carried.
-pub fn console(log: &Path, output: &Path) -> Result<()> {
+pub fn console(log: &Path, output: &Path, out: &mut impl Write) -> Result<()> {
     let text = std::fs::read(output).with_context(|| format!("reading {}", output.display()))?;
     let mut reader = LogReader::open(log)?;
     let (mut at, mut line, mut start) = (0, Vec::new(), None);
@@ -401,13 +412,18 @@ pub fn console(log: &Path, output: &Path) -> Result<()> {
                 start.get_or_insert((r.branches, r.seq));
                 if byte == b'\n' {
                     let (branches, seq) = start.take().unwrap();
-                    println!("{branches}\t{seq}\t{}", String::from_utf8_lossy(&line));
+                    writeln!(out, "{branches}\t{seq}\t{}", String::from_utf8_lossy(&line))?;
                     line.clear();
                 } else {
                     line.push(byte);
                 }
             }
         }
+    }
+    // The last line, which a run that timed out or panicked often leaves
+    // without its newline.
+    if let Some((branches, seq)) = start {
+        writeln!(out, "{branches}\t{seq}\t{}", String::from_utf8_lossy(&line))?;
     }
     if at != text.len() {
         bail!("{} holds {} bytes, the console writes {} logs {at}", output.display(), text.len(), log.display());
@@ -452,6 +468,52 @@ mod tests {
         }
         assert_eq!(resumed.exits(), 300);
         assert_eq!(resumed.finish().unwrap(), straight.finish().unwrap());
+    }
+
+    /// A log of `records`, cut to `len` bytes when given.
+    fn log(records: &[Record], len: Option<usize>) -> std::path::PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/test-scratch");
+        std::fs::create_dir_all(&dir).unwrap();
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("trace-{}-{n}", std::process::id()));
+        let mut bytes = MAGIC.to_vec();
+        records.iter().for_each(|r| bytes.extend_from_slice(&r.to_bytes()));
+        bytes.truncate(len.unwrap_or(bytes.len()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_record_cut_short_is_an_error() {
+        let whole = log(&[record(1), record(2)], None);
+        let mut reader = LogReader::open(&whole).unwrap();
+        assert!(reader.next().unwrap().is_some() && reader.next().unwrap().is_some());
+        assert!(reader.next().unwrap().is_none());
+        let cut = log(&[record(1), record(2)], Some(8 + WORDS * 8 + 5));
+        let mut reader = LogReader::open(&cut).unwrap();
+        assert!(reader.next().unwrap().is_some());
+        assert!(reader.next().is_err());
+        std::fs::remove_file(whole).unwrap();
+        std::fs::remove_file(cut).unwrap();
+    }
+
+    #[test]
+    fn the_console_keeps_a_last_line_without_a_newline() {
+        let write = |seq: u64, len: u64| Record {
+            kind: ExitKind::IoOut,
+            addr: u64::from(machine::SEEDVM_CONSOLE),
+            data: 0x1000 | len,
+            ..record(seq)
+        };
+        let path = log(&[write(1, 2), write(2, 3)], None);
+        let output = path.with_extension("out");
+        std::fs::write(&output, b"a\nbcd").unwrap();
+        let mut lines = Vec::new();
+        console(&path, &output, &mut lines).unwrap();
+        assert_eq!(String::from_utf8(lines).unwrap(), "1000\t1\ta\n2000\t2\tbcd\n");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(output).unwrap();
     }
 
     #[test]

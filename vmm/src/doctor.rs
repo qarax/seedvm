@@ -107,7 +107,20 @@ fn family_model(eax: u32) -> (u32, u32) {
     (family, model)
 }
 
-fn cpu() -> Outcome {
+/// Whether this process may run on `cpu` (its affinity mask).
+fn allowed(cpu: usize) -> bool {
+    // SAFETY: a zeroed cpu_set_t is an empty set, filled in by the call.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0
+            && cpu < libc::CPU_SETSIZE as usize
+            && libc::CPU_ISSET(cpu, &set)
+    }
+}
+
+/// The CPU model, and that the run may go on `run_on` (--cpu, or the CPU
+/// this process is on).
+fn cpu(run_on: usize) -> Outcome {
     let (vendor, eax) = (std::arch::x86_64::__cpuid(0), std::arch::x86_64::__cpuid(1).eax);
     let vendor: Vec<u8> = [vendor.ebx, vendor.edx, vendor.ecx].iter().flat_map(|r| r.to_le_bytes()).collect();
     let vendor = String::from_utf8_lossy(&vendor).into_owned();
@@ -120,7 +133,13 @@ fn cpu() -> Outcome {
              other CPUs are not supported yet",
         ));
     }
-    Ok(found)
+    if !allowed(run_on) {
+        return Err(problem(
+            format!("this process may not run on CPU {run_on}"),
+            "give --cpu a CPU it may use (taskset -pc $$ lists them), or leave --cpu out",
+        ));
+    }
+    Ok(format!("{found}; the run goes on CPU {run_on}"))
 }
 
 /// Counting the guest's branches and reading the count from user space: the
@@ -266,11 +285,11 @@ fn memory(guest: u64) -> Outcome {
     Ok(found)
 }
 
-/// Every check, in order: the host's, the guest kernel and (for a boot) the
-/// initramfs a run would use, and (for a boot) free memory for a guest of
-/// `guest_memory` bytes.
-pub fn checks(kernel_path: &Path, boot: Option<(&Path, u64)>) -> Vec<(&'static str, Outcome)> {
-    let mut all = vec![("kvm", kvm()), ("cpu", cpu()), ("counter", counter()), ("kernel", kernel(kernel_path))];
+/// Every check, in order: the host's, with the CPU the run goes on, the
+/// guest kernel and (for a boot) the initramfs a run would use, and (for a
+/// boot) free memory for a guest of `guest_memory` bytes.
+pub fn checks(kernel_path: &Path, run_on: usize, boot: Option<(&Path, u64)>) -> Vec<(&'static str, Outcome)> {
+    let mut all = vec![("kvm", kvm()), ("cpu", cpu(run_on)), ("counter", counter()), ("kernel", kernel(kernel_path))];
     if let Some((initramfs_path, guest_memory)) = boot {
         all.push(("initramfs", initramfs(initramfs_path)));
         all.push(("memory", memory(guest_memory)));
