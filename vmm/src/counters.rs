@@ -84,14 +84,20 @@ fn open_guest_event(name: &str, type_: u32, config: u64, sample_period: u64, ext
     };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
-        let paranoid = std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").unwrap_or_default();
-        return Err(err).with_context(|| {
-            format!(
-                "perf_event_open({name}, guest only); kernel.perf_event_paranoid is {}, and counting the guest \
-                 kernel's events needs 1 or less, or CAP_PERFMON",
-                paranoid.trim()
-            )
-        });
+        let why = match err.raw_os_error() {
+            Some(libc::EACCES | libc::EPERM) => {
+                let paranoid = std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").unwrap_or_default();
+                format!(
+                    "; kernel.perf_event_paranoid is {}, and counting the guest kernel's events needs 1 or less, \
+                     or CAP_PERFMON",
+                    paranoid.trim()
+                )
+            }
+            // No PMU driver has the event: the kernel found no counters.
+            Some(libc::ENOENT) => "; this machine has no CPU performance counters the kernel can use".to_string(),
+            _ => String::new(),
+        };
+        return Err(err).with_context(|| format!("perf_event_open({name}, guest only){why}"));
     }
     // SAFETY: fd is a file descriptor we just opened and nothing else owns.
     Ok(unsafe { File::from_raw_fd(fd as i32) })

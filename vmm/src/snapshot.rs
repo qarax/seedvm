@@ -38,7 +38,7 @@ use kvm_bindings::{
     CpuId, Msrs, kvm_cpuid_entry2, kvm_debugregs, kvm_mp_state, kvm_msr_entry, kvm_regs, kvm_sregs, kvm_vcpu_events,
     kvm_xcrs, kvm_xsave,
 };
-use kvm_ioctls::{Kvm, VcpuFd};
+use kvm_ioctls::VcpuFd;
 use vm_memory::mmap::MmapRegionBuilder;
 use vm_memory::{Bytes, FileOffset, GuestAddress, GuestMemoryMmap, GuestRegionMmap};
 
@@ -154,58 +154,24 @@ pub struct VcpuState {
     mp_state: kvm_mp_state,
 }
 
-/// The MSRs KVM saves and restores, and how many of them this vCPU has.
-pub struct MsrSet {
-    indices: Vec<u32>,
-}
-
-/// MSRs on KVM's list that a snapshot leaves out. The guest can neither read
-/// nor write any of them (the MSR filter denies them, and CPUID hides the
-/// features they belong to), and some hold host time, which would make two
-/// snapshots of the same guest state differ:
-/// - IA32_TIME_STAMP_COUNTER: host time; the guest never reads the TSC.
-/// - KVM's paravirtual MSRs (kvmclock, steal time, async PF, PV EOI, poll
-///   control): KVM also refuses to set them without KVM's CPUID leaves.
-/// - Hyper-V's synthetic MSRs, some of which count host time.
-fn left_out(index: u32) -> bool {
-    matches!(index, 0x10 | 0x11 | 0x12 | 0x4b56_4d00..=0x4b56_4dff | 0x4000_0000..=0x4000_01ff)
-}
-
-impl MsrSet {
-    /// KVM's list but what `left_out` names, plus every MSR the guest may
-    /// write that KVM leaves off it (IA32_XSS, when the host supports no
-    /// supervisor XSAVE components).
-    pub fn new(kvm: &Kvm) -> Result<Self> {
-        let list = kvm.get_msr_index_list().context("KVM_GET_MSR_INDEX_LIST")?;
-        let mut indices: Vec<u32> = list.as_slice().iter().copied().filter(|i| !left_out(*i)).collect();
-        for index in msr::guest_writable() {
-            if !indices.contains(&index) {
-                indices.push(index);
-            }
-        }
-        Ok(MsrSet { indices })
-    }
-}
-
 impl VcpuState {
-    pub fn capture(vcpu: &VcpuFd, msr_set: &MsrSet) -> Result<Self> {
+    /// The MSRs are the guest's (msr::guest_state), not all KVM lists: the
+    /// rest the guest can neither read nor change, so they are as a new vCPU
+    /// has them, and what a host's KVM lists is the host's (a KVM inside a
+    /// VM lacks PMU MSRs the machine's has, and would refuse them).
+    pub fn capture(vcpu: &VcpuFd) -> Result<Self> {
         let events = vcpu.get_vcpu_events().context("KVM_GET_VCPU_EVENTS")?;
         if events.exception.injected != 0 || events.exception.pending != 0 {
             bail!("an exception (vector {}) is in flight; snapshots are taken only where none is", events.exception.nr);
         }
-        // An MSR this vCPU does not have reads as nothing; keep the rest.
-        let mut msrs = Vec::new();
-        for &index in &msr_set.indices {
-            let mut one = Msrs::from_entries(&[kvm_msr_entry { index, ..Default::default() }]).unwrap();
-            if vcpu.get_msrs(&mut one).context("KVM_GET_MSRS")? == 1 {
-                msrs.push(one.as_slice()[0]);
-            }
+        let entries: Vec<kvm_msr_entry> =
+            msr::guest_state().map(|index| kvm_msr_entry { index, ..Default::default() }).collect();
+        let mut msrs = Msrs::from_entries(&entries).map_err(|e| anyhow::anyhow!("MSR list: {e:?}"))?;
+        let read = vcpu.get_msrs(&mut msrs).context("KVM_GET_MSRS")?;
+        if read != entries.len() {
+            bail!("KVM cannot read MSR {:#x}, which the guest may use", entries[read].index);
         }
-        for index in msr::guest_writable() {
-            if !msrs.iter().any(|m| m.index == index) {
-                bail!("KVM cannot read MSR {index:#x}, which the guest may write");
-            }
-        }
+        let msrs = msrs.as_slice().to_vec();
         Ok(VcpuState {
             regs: vcpu.get_regs().context("KVM_GET_REGS")?,
             sregs: vcpu.get_sregs().context("KVM_GET_SREGS")?,
@@ -561,13 +527,6 @@ pub fn load_overlay(dir: &Path, expected: [u8; 32], decode: impl FnOnce(&mut dyn
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn no_msr_the_guest_can_write_is_left_out() {
-        for index in msr::guest_writable() {
-            assert!(!left_out(index), "MSR {index:#x}");
-        }
-    }
 
     const PAGES: u64 = 600;
 

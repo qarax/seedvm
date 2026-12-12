@@ -83,12 +83,16 @@ const FORBIDDEN_NAMES: &[(u32, &str)] = &[
     (0xe8, "IA32_APERF (host counter)"),
 ];
 
-/// The MSRs the guest can change that are not part of KVM_GET_SREGS: what a
-/// snapshot must find on KVM's list. (EFER, FS_BASE and GS_BASE travel in
-/// the special registers.)
-pub fn guest_writable() -> impl Iterator<Item = u32> {
+/// The MSRs a snapshot holds: every one KVM handles for the guest, which are
+/// all the guest can reach (the filter sends any other access to the VMM,
+/// which keeps no MSR). EFER, FS_BASE and GS_BASE are not among them: they
+/// travel in the special registers (KVM_GET_SREGS).
+pub fn guest_state() -> impl Iterator<Item = u32> {
     const IN_SREGS: [u32; 3] = [0xc000_0080, 0xc000_0100, 0xc000_0101];
-    DECISIONS.iter().filter(|d| d.write == Rule::Kvm && !IN_SREGS.contains(&d.index)).map(|d| d.index)
+    DECISIONS
+        .iter()
+        .filter(|d| (d.read == Rule::Kvm || d.write == Rule::Kvm) && !IN_SREGS.contains(&d.index))
+        .map(|d| d.index)
 }
 
 fn decision(index: u32) -> Option<&'static Decision> {

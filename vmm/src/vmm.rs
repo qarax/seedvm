@@ -38,7 +38,7 @@ use crate::report::Json;
 use crate::rng::Rng;
 use crate::run::Command;
 use crate::schedule::{Due, Schedule, StallPlan};
-use crate::snapshot::{self, Identity, MsrSet, VcpuState};
+use crate::snapshot::{self, Identity, VcpuState};
 use crate::trace::{ExitKind, Record, STOP_PROBE, STOP_STALL, STOP_TIMER, Trace, VISIBLE, regs_array};
 use crate::vtime::{NS_PER_BRANCH, VirtualClock};
 use crate::walltime::{ExitClass, Phase, WallTime};
@@ -502,7 +502,6 @@ struct Vm {
     vcpu: VcpuFd,
     memory: GuestMemoryMmap,
     identity: Identity,
-    msrs: MsrSet,
 }
 
 /// `kernel` is the vmlinux image.
@@ -526,8 +525,7 @@ fn create_vm(kernel: &[u8], memory: GuestMemoryMmap, disk: Option<block::BaseIma
     let cpuid = cpuid::guest_cpuid(&kvm)?;
     vcpu.set_cpuid2(&cpuid).context("KVM_SET_CPUID2")?;
     let identity = Identity::new(kernel, &cpuid, boot::memory_size(&memory), disk);
-    let msrs = MsrSet::new(&kvm)?;
-    Ok(Vm { _kvm: kvm, _vm: vm, vcpu, memory, identity, msrs })
+    Ok(Vm { _kvm: kvm, _vm: vm, vcpu, memory, identity })
 }
 
 fn open_disk(path: Option<&Path>, wall: &mut WallTime) -> Result<Option<(Disk, block::BaseImage)>> {
@@ -621,14 +619,13 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
 fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Result<Finished> {
     // Pinned only now: loading a snapshot hashes its memory on several cores.
     pin_to_cpu(args.cpu)?;
-    let Vm { vcpu, memory, identity, msrs, .. } = vm;
+    let Vm { vcpu, memory, identity, .. } = vm;
     let mut vcpu = vcpu;
-    // The special registers are synced only while stepping, which is the
-    // only time they are needed (exact.rs decodes and scrubs through them).
+    // The general registers come back with every return from KVM_RUN; the
+    // special ones the stepper reads when it needs them (exact.rs).
     vcpu.set_sync_valid_reg(SyncReg::Register);
     exact::route_kicks(&vcpu)?;
     let mut regs = vcpu.get_regs().context("KVM_GET_REGS")?;
-    let mut sregs = vcpu.get_sregs().context("KVM_GET_SREGS")?;
 
     let outputs_from = world.machine.output_bytes();
     let mut stepper = Stepper::new(world.entry_points);
@@ -665,14 +662,11 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
             counters.disarm()?;
             if !stepper.active() {
                 stepper.start(&vcpu, &regs)?;
-                sregs = vcpu.get_sregs().context("KVM_GET_SREGS")?;
-                vcpu.set_sync_valid_reg(SyncReg::SystemRegister);
             }
-            stepper.before_step(&vcpu, &memory, &regs, &sregs)?;
+            stepper.before_step(&vcpu, &memory, &regs)?;
         } else {
             if stepper.active() {
                 stepper.stop(&vcpu)?;
-                vcpu.clear_sync_valid_reg(SyncReg::SystemRegister);
             }
             match target {
                 Some(t) => counters.arm(t - MARGIN, counts.branches)?,
@@ -710,11 +704,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                 Exit::Guest(handled)
             }
         };
-        let synced = vcpu.sync_regs();
-        regs = synced.regs;
-        if stepping {
-            sregs = synced.sregs;
-        }
+        regs = vcpu.sync_regs().regs;
         let seq = trace.exits();
 
         if let Some(t) = target {
@@ -750,7 +740,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                 if !stepping {
                     bail!("debug exit (dr6 {dr6:#x}) while not stepping, at rip {:#x}", regs.rip);
                 }
-                regs = stepper.after_debug_exit(&vcpu, &memory, dr6, &regs, &sregs)?;
+                regs = stepper.after_debug_exit(&vcpu, &memory, dr6, &regs)?;
                 if target == Some(counts.branches) {
                     Event::Stop
                 } else if machine.pic.has_request() && ready {
@@ -919,7 +909,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
             let snapshot = snapshot::save(
                 &dir.join(at.to_string()),
                 &identity,
-                &VcpuState::capture(&vcpu, &msrs)?,
+                &VcpuState::capture(&vcpu)?,
                 &world.encode(),
                 &memory,
                 overlay.as_deref(),

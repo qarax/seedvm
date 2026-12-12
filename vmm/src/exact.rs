@@ -37,10 +37,18 @@
 //!   again after. If the VMM ever missed a case, the guest would run
 //!   unstepped until its next exit, and passing the target there stops the
 //!   VMM.
+//!
+//! Decoding the next instruction needs the guest's page tables (CR3) and its
+//! code segment, which are special registers. Reading those costs KVM some
+//! forty VMCS fields, and where each of them is a trap to a hypervisor
+//! below (seedvm in a VM on a CPU without VMCS shadowing) that was 40% of
+//! a stop's time. So the stepper reads them once (`Paging`) and again only
+//! after something that may have loaded them: an instruction that can
+//! (`classify_one`), a kernel entry, or an exit the VMM handled.
 
 use anyhow::{Context, Result, bail};
 use kvm_bindings::{
-    KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_SINGLESTEP, KVM_GUESTDBG_USE_HW_BP, KVMIO, kvm_guest_debug, kvm_regs, kvm_sregs,
+    KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_SINGLESTEP, KVM_GUESTDBG_USE_HW_BP, KVMIO, kvm_guest_debug, kvm_regs,
 };
 use kvm_ioctls::VcpuFd;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -194,10 +202,18 @@ enum FlagsUse {
     Other,
 }
 
-/// Decodes the instruction at `rip` far enough to tell how it uses RFLAGS.
-/// Bytes past an unmapped page are not read: fetching them will fault, and
-/// the exception's entry breakpoint catches that.
-fn flags_use(memory: &GuestMemoryMmap, cr3: u64, rip: u64) -> Result<FlagsUse> {
+/// What a step is about to run, as far as stepping cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Next {
+    flags: FlagsUse,
+    /// It may load CR3 or CS, so `Paging` must be read again after it.
+    loads_paging: bool,
+}
+
+/// Decodes the instruction at `rip` far enough to tell what stepping must
+/// know of it. Bytes past an unmapped page are not read: fetching them will
+/// fault, and the exception's entry breakpoint catches that.
+fn next(memory: &GuestMemoryMmap, cr3: u64, rip: u64) -> Result<Next> {
     let mut bytes = [0u8; 32];
     let n = read_virt(memory, cr3, rip, &mut bytes);
     classify(&bytes[..n])
@@ -206,7 +222,7 @@ fn flags_use(memory: &GuestMemoryMmap, cr3: u64, rip: u64) -> Result<FlagsUse> {
 /// One instruction, as far as stepping cares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum One {
-    Flags(FlagsUse),
+    Plain(Next),
     /// MOV to SS, of this length.
     MovSs(usize),
 }
@@ -218,10 +234,18 @@ fn classify_one(bytes: &[u8]) -> One {
             matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 | 0x40..=0x4f)
         })
         .count();
+    let plain = |flags, loads_paging| One::Plain(Next { flags, loads_paging });
     match &bytes[prefixes..] {
-        [0x9c, ..] => One::Flags(FlagsUse::Push(prefixes as u64 + 1)),
-        [0x9d, ..] | [0xcf, ..] => One::Flags(FlagsUse::Load),
-        [0x0f, 0x07, ..] => One::Flags(FlagsUse::Sysret),
+        [0x9c, ..] => plain(FlagsUse::Push(prefixes as u64 + 1), false),
+        [0x9d, ..] => plain(FlagsUse::Load, false),
+        // What loads CS without entering the kernel at an entry point (those
+        // the stepper sees as entry breakpoints): IRET, SYSRET, SYSENTER and
+        // SYSEXIT, far RET, far CALL and JMP (FF /3 and /5). What loads CR3:
+        // a move to a control register (taken to be CR3 whichever it names).
+        [0xcf, ..] => plain(FlagsUse::Load, true),
+        [0x0f, 0x07, ..] => plain(FlagsUse::Sysret, true),
+        [0x0f, 0x22 | 0x34 | 0x35, ..] | [0xca | 0xcb, ..] => plain(FlagsUse::Other, true),
+        [0xff, modrm, ..] if matches!((modrm >> 3) & 7, 3 | 5) => plain(FlagsUse::Other, true),
         // MOV Sreg, r/m with ModRM.reg = 2 (SS). POP SS does not exist in
         // 64-bit mode.
         [0x8e, modrm, rest @ ..] if (modrm >> 3) & 7 == 2 => {
@@ -236,22 +260,40 @@ fn classify_one(bytes: &[u8]) -> One {
             };
             One::MovSs(prefixes + 2 + usize::from(sib) + disp)
         }
-        _ => One::Flags(FlagsUse::Other),
+        _ => plain(FlagsUse::Other, false),
     }
 }
 
 /// MOV SS holds the single-step trap until after the next instruction, so a
 /// step over it runs both: what matters is then the second one, placed after
 /// the first.
-fn classify(bytes: &[u8]) -> Result<FlagsUse> {
+fn classify(bytes: &[u8]) -> Result<Next> {
     Ok(match classify_one(bytes) {
-        One::Flags(flags) => flags,
+        One::Plain(next) => next,
         One::MovSs(len) => match classify_one(&bytes[len.min(bytes.len())..]) {
-            One::Flags(FlagsUse::Push(n)) => FlagsUse::Push(len as u64 + n),
-            One::Flags(flags) => flags,
+            One::Plain(Next { flags: FlagsUse::Push(n), loads_paging }) => {
+                Next { flags: FlagsUse::Push(len as u64 + n), loads_paging }
+            }
+            One::Plain(next) => next,
             One::MovSs(_) => bail!("two MOV SS in a row while single-stepping are not supported"),
         },
     })
+}
+
+/// What stepping needs of the guest's special registers: where its page
+/// tables are, and whether its code is 64-bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Paging {
+    cr3: u64,
+    cs: u16,
+    long_mode: bool,
+}
+
+impl Paging {
+    fn read(vcpu: &VcpuFd) -> Result<Self> {
+        let sregs = vcpu.get_sregs().context("KVM_GET_SREGS")?;
+        Ok(Paging { cr3: sregs.cr3, cs: sregs.cs.selector, long_mode: sregs.cs.l == 1 })
+    }
 }
 
 #[derive(Default, Debug)]
@@ -277,6 +319,9 @@ pub struct Stepper {
     pushf_next: Option<u64>,
     /// TF was put in R11 for a SYSRET being stepped; take it out again.
     sysret_r11: bool,
+    /// The guest's CR3 and CS as last read, while nothing since can have
+    /// loaded either.
+    paging: Option<Paging>,
     pub stats: Stats,
 }
 
@@ -295,6 +340,7 @@ impl Stepper {
             rearm: true,
             pushf_next: None,
             sysret_r11: false,
+            paging: None,
             stats: Stats::default(),
         }
     }
@@ -342,13 +388,24 @@ impl Stepper {
         Self::check_guest_debug_state(vcpu, regs)?;
         self.active = true;
         self.rearm = true;
+        self.paging = None;
         Ok(())
     }
 
     /// Something other than a step happened (an exit the VMM handled, an
-    /// interrupt it injected): TF may be gone, arm it again.
+    /// interrupt it injected): TF may be gone, arm it again, and the
+    /// interrupt's delivery loads CS.
     pub fn disturbed(&mut self) {
         self.rearm = true;
+        self.paging = None;
+    }
+
+    /// The guest's CR3 and CS, read again if something may have loaded them.
+    fn paging(&mut self, vcpu: &VcpuFd) -> Result<Paging> {
+        Ok(match self.paging {
+            Some(paging) => paging,
+            None => *self.paging.insert(Paging::read(vcpu)?),
+        })
     }
 
     pub fn stop(&mut self, vcpu: &VcpuFd) -> Result<()> {
@@ -358,6 +415,15 @@ impl Stepper {
         if self.sysret_r11 {
             bail!("stepping ended with TF still in R11 for a SYSRET");
         }
+        // What tells the stepper that CR3 or CS was loaded is its own reading
+        // of the guest's instructions: had it missed one, it decoded what
+        // followed through the wrong page tables.
+        if let Some(kept) = self.paging.take() {
+            let now = Paging::read(vcpu)?;
+            if kept != now {
+                bail!("the guest's CR3 or CS changed at a step that could not change them: {kept:x?} became {now:x?}");
+            }
+        }
         let regs = vcpu.get_regs().context("KVM_GET_REGS")?;
         Self::check_guest_debug_state(vcpu, &regs)
     }
@@ -366,17 +432,15 @@ impl Stepper {
     /// trap flag at the current RIP when it may be gone. (KVM sets TF only
     /// when told to, at the RIP it is told about; IRET, POPF and SYSRET load
     /// RFLAGS without it, and event delivery clears it.)
-    pub fn before_step(
-        &mut self,
-        vcpu: &VcpuFd,
-        memory: &GuestMemoryMmap,
-        regs: &kvm_regs,
-        sregs: &kvm_sregs,
-    ) -> Result<()> {
-        if sregs.cs.l != 1 {
-            bail!("stepping outside 64-bit mode (CS {:#x}) is not supported", sregs.cs.selector);
+    pub fn before_step(&mut self, vcpu: &VcpuFd, memory: &GuestMemoryMmap, regs: &kvm_regs) -> Result<()> {
+        let paging = self.paging(vcpu)?;
+        if !paging.long_mode {
+            bail!("stepping outside 64-bit mode (CS {:#x}) is not supported", paging.cs);
         }
-        let flags = flags_use(memory, sregs.cr3, regs.rip)?;
+        let Next { flags, loads_paging } = next(memory, paging.cr3, regs.rip)?;
+        if loads_paging {
+            self.paging = None;
+        }
         self.pushf_next = match flags {
             FlagsUse::Push(len) => Some(regs.rip + len),
             FlagsUse::Load | FlagsUse::Sysret | FlagsUse::Other => None,
@@ -409,7 +473,6 @@ impl Stepper {
         memory: &GuestMemoryMmap,
         dr6: u64,
         regs: &kvm_regs,
-        sregs: &kvm_sregs,
     ) -> Result<kvm_regs> {
         if self.recent.len() == 24 {
             self.recent.pop_front();
@@ -424,7 +487,7 @@ impl Stepper {
             self.stats.steps += 1;
             if self.pushf_next.take() == Some(regs.rip) {
                 // The PUSHF ran: its image (2 or 8 bytes) is at the new RSP.
-                if clear_tf_at(memory, sregs.cr3, regs.rsp)? {
+                if clear_tf_at(memory, self.paging(vcpu)?.cr3, regs.rsp)? {
                     self.stats.pushf += 1;
                 }
             }
@@ -439,6 +502,8 @@ impl Stepper {
         }
         if let Some(i) = entry {
             self.stats.entries += 1;
+            // Entering the kernel loaded CS.
+            self.paging = None;
             match IMAGES[i] {
                 FlagsImage::R11 => {
                     if regs.r11 & TF != 0 {
@@ -447,7 +512,7 @@ impl Stepper {
                     }
                 }
                 FlagsImage::Stack(offset) => {
-                    if clear_tf_at(memory, sregs.cr3, regs.rsp + offset)? {
+                    if clear_tf_at(memory, self.paging(vcpu)?.cr3, regs.rsp + offset)? {
                         self.stats.scrubbed += 1;
                     }
                 }
@@ -469,7 +534,7 @@ mod tests {
 
     #[test]
     fn classifies_the_instructions_that_save_or_load_rflags() {
-        let c = |b: &[u8]| classify(b).unwrap();
+        let c = |b: &[u8]| classify(b).unwrap().flags;
         assert_eq!(c(&[0x9c, 0x58]), FlagsUse::Push(1)); // pushf; pop %rax
         assert_eq!(c(&[0x66, 0x9c]), FlagsUse::Push(2)); // pushfw
         assert_eq!(c(&[0x9d]), FlagsUse::Load); // popf
@@ -484,7 +549,7 @@ mod tests {
 
     #[test]
     fn a_step_over_mov_ss_is_judged_by_the_next_instruction() {
-        let c = |b: &[u8]| classify(b).unwrap();
+        let c = |b: &[u8]| classify(b).unwrap().flags;
         assert_eq!(c(&[0x8e, 0xd0, 0x9c]), FlagsUse::Push(3)); // mov %eax,%ss; pushf
         assert_eq!(c(&[0x8e, 0x54, 0x24, 0x10, 0x9c]), FlagsUse::Push(5)); // mov 0x10(%rsp),%ss; pushf
         assert_eq!(c(&[0x8e, 0x15, 1, 2, 3, 4, 0x9d]), FlagsUse::Load); // mov disp(%rip),%ss; popf
@@ -493,5 +558,32 @@ mod tests {
         assert_eq!(c(&[0x8e, 0xd8, 0x9c]), FlagsUse::Other); // mov %eax,%ds is not MOV SS
         assert_eq!(c(&[0x8e, 0xd0]), FlagsUse::Other); // the next instruction is unmapped
         assert!(classify(&[0x8e, 0xd0, 0x8e, 0xd0]).is_err());
+    }
+
+    #[test]
+    fn knows_the_instructions_that_load_cr3_or_cs() {
+        let loads = |b: &[u8]| classify(b).unwrap().loads_paging;
+        assert!(loads(&[0x0f, 0x22, 0xd8])); // mov %rax,%cr3
+        assert!(loads(&[0x41, 0x0f, 0x22, 0xdc])); // mov %r12,%cr3
+        assert!(loads(&[0x0f, 0x22, 0xe0])); // mov %rax,%cr4: taken for one too
+        assert!(loads(&[0x48, 0xcf])); // iretq
+        assert!(loads(&[0x48, 0x0f, 0x07])); // sysretq
+        assert!(loads(&[0x0f, 0x07])); // sysretl, to 32-bit code
+        assert!(loads(&[0x0f, 0x34])); // sysenter
+        assert!(loads(&[0x48, 0x0f, 0x35])); // sysexitq
+        assert!(loads(&[0xcb])); // lret
+        assert!(loads(&[0x48, 0xca, 0x08, 0x00])); // lretq $8
+        assert!(loads(&[0xff, 0x2c, 0x24])); // ljmp *(%rsp)
+        assert!(loads(&[0x48, 0xff, 0x18])); // lcall *(%rax)
+        assert!(loads(&[0x8e, 0xd0, 0x48, 0xcf])); // mov %eax,%ss; iretq
+        assert!(!loads(&[0xff, 0xe0])); // jmp *%rax
+        assert!(!loads(&[0xff, 0x10])); // call *(%rax)
+        assert!(!loads(&[0xff, 0x30])); // push (%rax)
+        assert!(!loads(&[0xc3])); // ret
+        assert!(!loads(&[0x9d])); // popf
+        assert!(!loads(&[0x0f, 0x20, 0xd8])); // mov %cr3,%rax
+        assert!(!loads(&[0x0f, 0x05])); // syscall: seen at its entry breakpoint
+        assert!(!loads(&[0x0f, 0x01, 0xf8])); // swapgs
+        assert!(!loads(&[0xc5, 0xf8, 0x77])); // vzeroupper
     }
 }

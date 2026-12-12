@@ -36,7 +36,9 @@ loopback).
 
 - A Linux host with `/dev/kvm` and an Intel CPU of the Skylake family (Skylake,
   Kaby Lake, Coffee Lake, Comet Lake). Only an i7-8750H has been tested. Newer
-  Intel CPUs and AMD are not supported yet.
+  Intel CPUs and AMD are not supported yet. The host may be a virtual machine
+  on such a CPU, a KubeVirt VM for one (see
+  [In a virtual machine](#in-a-virtual-machine)).
 - Permission to count guest kernel events (or CAP_PERFMON):
 
       sudo sysctl -w kernel.perf_event_paranoid=1
@@ -236,7 +238,82 @@ command or setting that fixes it. `--result FILE` writes the same as JSON:
 The exit code is 0 when every check passes and 2 otherwise. `run` and
 `resume` make the same checks before they start (a resume all but the
 initramfs and memory ones, which its snapshot settles) and stop at the first
-failure with the same words, as an error.
+failure with the same words, as an error. In a virtual machine, the `cpu`
+check says so, and what fixes a failure there is the VM's definition.
+
+## In a virtual machine
+
+seedvm runs in a KVM guest as it does on the machine under it. Nested
+virtualization gives the guest `/dev/kvm`, and the guest's virtual PMU counts
+the inner guest's branches exactly as the machine's does. A seed gives the
+same run in both (the same trace, console, memory and disk), and a snapshot
+taken in one resumes in the other. `scripts/nested.sh` checks that on a
+machine: it boots the machine's own kernel as a VM and compares.
+
+The VM must have its host's CPU, not a named model:
+
+| Where | Setting |
+|---|---|
+| QEMU | `-cpu host` |
+| libvirt | `<cpu mode='host-passthrough'/>` |
+| KubeVirt | `spec.domain.cpu.model: host-passthrough` |
+
+A named model comes without a PMU. KubeVirt's default (`host-model`) is one,
+KubeVirt has no setting that adds a PMU, and it takes the PMU from a realtime
+VM (`spec.domain.cpu.realtime`). The host needs a CPU seedvm supports and a
+KVM that runs nested guests (`/sys/module/kvm_intel/parameters/nested` reads
+`Y`) with its PMU support on (`kvm.enable_pmu`, the default). In the VM
+seedvm needs what it needs on a machine, and `seedvm doctor` names what is
+missing, the VM's setting included.
+
+What was tested is a QEMU guest on the i7-8750H with Linux 7.3 at both
+levels, which is what a KubeVirt VM is; KubeVirt itself was not. Two things
+follow from how the guest gets its CPU:
+
+- The guest's CPU features are what the KVM under seedvm offers, less what
+  seedvm hides. Another CPU model, or another kernel in the VM or on its
+  host, can offer other features, and then a seed's run in the VM is not its
+  run on the machine (each still repeats exactly where it is). The same CPU
+  and kernels give the same run.
+- seedvm cannot see a counter the host took away from the VM (on a machine
+  it can, and stops). Runs that disagree show it: `explore --repeat 2`
+  lists them as `nondeterministic`.
+
+A run costs more in a VM. Every return from the guest to seedvm passes
+through the hypervisor below, and on a CPU without VMCS shadowing (the
+tested one) so does every field of guest state KVM reads. Measured on the
+i7-8750H, the built-in experiment (`seedvm.scale=1`: 44,485 exits and 59
+exact stops in 0.6 virtual seconds):
+
+| | On the machine | In a VM on it |
+|---|---|---|
+| A guest exit | about 6 µs | about 45 µs |
+| An exact stop (1,100 single-steps) | 7 ms | 53 ms |
+| The whole run | 1.3 s | 6.8 s |
+
+So what costs time in a VM is exits and, above all, stops: a guest that
+computes for long stretches without exits stops at most of its timer
+deadlines (see [Limitations](#limitations)), and `--timer-slack` trades how
+late a timer may fire for how many of them stop it.
+
+Runs do not slow each other: `explore` gives each a CPU of its own, and four
+at once on a 4-CPU VM took the time of one. The Python example under
+[For scripts and agents](#for-scripts-and-agents), in a 512 MiB guest:
+
+| | On the machine | In a 4-CPU VM on it |
+|---|---|---|
+| One run | 0.31 s | 1.3 s |
+| Four seeds, one at a time | 1.25 s | 5.1 s |
+| Four seeds, four at once | 0.35 s | 1.4 s |
+| Memory a run held at its peak | 62 MiB | 62 MiB |
+
+So a VM for seedvm wants one CPU for each run at once, and dedicated ones
+(`spec.domain.cpu.dedicatedCpuPlacement` on KubeVirt) if runs should take the
+same time each time; their results do not depend on it. A run holds only the
+memory its guest touches, but `explore` counts on the whole of `--memory`
+and 256 MiB more for each run at once, within the memory limit of the
+container it is in, and starts fewer runs at once if that does not fit. A
+guest given no more memory than it needs lets more run at once.
 
 ## Options
 
@@ -291,8 +368,10 @@ continuation; another seed gives another one:
 A snapshot is a directory holding guest memory (a sparse file), the disk
 overlay if the run has a disk, and a small state file. Resuming never modifies
 it, and a run with a disk is resumed with `--disk` and the same base image. A
-snapshot only resumes with the kernel image, disk image and CPU features it was
-taken with; anything else is refused with a message saying what differs. It
+snapshot only resumes with the kernel image, disk image and guest CPU features
+it was taken with; anything else is refused with a message saying what
+differs. A machine and a VM on it give the guest the same features, so each
+resumes the other's snapshots. It
 carries the run's timer slack, so a resume cannot change it. A resume checks
 the memory file against its hash before the guest runs, reading only the pages
 the file stores, on several cores, and then maps it, so guest RAM is read in
@@ -439,6 +518,10 @@ Record both runs with `--log`, then:
   snapshots. A disk request completes inside the exit that submits it.
 - **Unknown means stop.** An I/O port, MSR or exit the VMM has not been taught
   about ends the run with an error naming it.
+- **The guest's caches are seedvm's.** The caches and TLBs the guest's CPUID
+  describes are fixed (the i7-8750H's), not the host's: a hypervisor above
+  seedvm makes up its own, and programs act on them (glibc sizes its memory
+  copies by them).
 
 ## Guest kernel
 
@@ -469,6 +552,7 @@ if an exception entry path could escape the VMM's single-stepping.
     scripts/snapshots.sh         # checks snapshot, resume and branching
     scripts/workloads.sh         # runs the real-software workloads many times and checks they are identical
     scripts/soak.sh              # long runs, to catch rare counter errors
+    scripts/nested.sh            # the same run on this machine and in a VM on it
 
 Run `scripts/check.sh` after every change; it takes about six minutes on a
 six-core laptop. Run the three scripts at their defaults (about 25 minutes)
@@ -492,16 +576,19 @@ hours.
 - No network device: programs in the guest talk over loopback only.
 - Debugging inside the guest (ptrace single-step, hardware watchpoints) is not
   supported and stops the VMM with an error. So does 32-bit guest code.
-- Each exact stop costs 5 to 8 ms of host time. A guest that computes for long
-  stretches without exits (CPU-bound code) turns most timer deadlines into
-  stops, which makes it markedly slower than one that makes exits often.
+- Each exact stop costs 5 to 8 ms of host time, and about 50 ms in a VM. A
+  guest that computes for long stretches without exits (CPU-bound code) turns
+  most timer deadlines into stops, which makes it markedly slower than one
+  that makes exits often.
 - Every exit and single-step is a return from the guest to the VMM, and much
   of its cost is the host kernel's. On the tested host (Linux 7.3, i7-8750H),
   a return costs about 6 µs, of which the speculative-execution mitigations
   take about 1.8 µs: an IBPB before every return to user space (VMSCAPE), the
   L1 data cache flush on entering the guest (L1TF), and page-table isolation.
   A host without them runs stops and exits about 30% faster.
-- Snapshots are tied to the kernel image, the disk image and the host CPU model.
+- Snapshots are tied to the kernel image, the disk image and the CPU features
+  the host's KVM offers the guest, so in practice to the host's CPU model and
+  kernel.
 - Virtual time comes from one hardware counter. On the tested CPU, two
   counters on the same event were seen to disagree by a branch at certain
   points of guest code, so a run could count differently on a host where

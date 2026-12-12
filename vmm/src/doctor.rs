@@ -68,7 +68,15 @@ pub fn kvm_capabilities(kvm: &Kvm) -> Result<(), Problem> {
     if kvm.check_extension_raw(KVM_CAP_PMU_CAPABILITY.into()) & KVM_PMU_CAP_DISABLE as i32 == 0 {
         return Err(problem(
             "KVM cannot hide the PMU from the guest (KVM_CAP_PMU_CAPABILITY)",
-            "run a Linux kernel whose KVM has KVM_CAP_PMU_CAPABILITY, with its PMU support on (kvm.enable_pmu=1)",
+            match hypervisor() {
+                // KVM's PMU support is off where the machine has no counters.
+                Some(_) => format!(
+                    "{HOST_CPU}, which has the host's counters, and keep KVM's PMU support on here (kvm.enable_pmu=1)"
+                ),
+                None => "run a Linux kernel whose KVM has KVM_CAP_PMU_CAPABILITY, with its PMU support on \
+                         (kvm.enable_pmu=1)"
+                    .to_string(),
+            },
         ));
     }
     let xsave = kvm.check_extension_int(Cap::Xsave2);
@@ -81,13 +89,38 @@ pub fn kvm_capabilities(kvm: &Kvm) -> Result<(), Problem> {
     Ok(())
 }
 
+/// The hypervisor this machine is a guest of, by the signature it leaves in
+/// CPUID ("KVMKVMKVM", "Microsoft Hv"): what a failed check's fix depends
+/// on, since in a VM it is the VM's definition that must change.
+fn hypervisor() -> Option<String> {
+    const HYPERVISOR: u32 = 1 << 31;
+    if std::arch::x86_64::__cpuid(1).ecx & HYPERVISOR == 0 {
+        return None;
+    }
+    let leaf = std::arch::x86_64::__cpuid(0x4000_0000);
+    let signature: Vec<u8> = [leaf.ebx, leaf.ecx, leaf.edx].iter().flat_map(|r| r.to_le_bytes()).collect();
+    Some(String::from_utf8_lossy(&signature).trim_end_matches('\0').to_string())
+}
+
+/// How a VM gets what seedvm needs of its host: the host's own CPU, which
+/// brings VT-x and the counters with it.
+const HOST_CPU: &str =
+    "give the VM its host's CPU (QEMU: -cpu host; libvirt and KubeVirt: the CPU model host-passthrough)";
+
 fn kvm() -> Outcome {
-    let kvm = Kvm::new().map_err(|e| match e.errno() {
-        libc::ENOENT | libc::ENXIO | libc::ENODEV => problem(
+    let kvm = Kvm::new().map_err(|e| match (e.errno(), hypervisor()) {
+        (libc::ENOENT | libc::ENXIO | libc::ENODEV, None) => problem(
             "/dev/kvm does not exist",
             "enable virtualization (VT-x) in the firmware and load KVM: sudo modprobe kvm_intel",
         ),
-        libc::EACCES | libc::EPERM => problem(
+        (libc::ENOENT | libc::ENXIO | libc::ENODEV, Some(hypervisor)) => problem(
+            format!("/dev/kvm does not exist in this VM ({hypervisor})"),
+            format!(
+                "{HOST_CPU}, on a host whose KVM runs nested guests (/sys/module/kvm_intel/parameters/nested \
+                 reads Y there), and load KVM here: sudo modprobe kvm_intel"
+            ),
+        ),
+        (libc::EACCES | libc::EPERM, _) => problem(
             "cannot open /dev/kvm: permission denied",
             "join the kvm group (sudo usermod -aG kvm $USER) and log in again",
         ),
@@ -114,12 +147,20 @@ fn cpu(run_on: usize) -> Outcome {
     let vendor: Vec<u8> = [vendor.ebx, vendor.edx, vendor.ecx].iter().flat_map(|r| r.to_le_bytes()).collect();
     let vendor = String::from_utf8_lossy(&vendor).into_owned();
     let (family, model) = family_model(eax);
-    let found = format!("{vendor} family {family} model {model:#x}");
+    let hypervisor = hypervisor();
+    let found = match &hypervisor {
+        Some(hypervisor) => format!("{vendor} family {family} model {model:#x}, in a VM ({hypervisor})"),
+        None => format!("{vendor} family {family} model {model:#x}"),
+    };
     if vendor != "GenuineIntel" || family != 6 || !SUPPORTED_MODELS.contains(&model) {
+        let supported = "an Intel CPU of the Skylake family (Skylake, Kaby Lake, Coffee Lake, Comet Lake); \
+                         other CPUs are not supported yet";
         return Err(problem(
             format!("this CPU ({found}) is not one seedvm supports"),
-            "run on an Intel CPU of the Skylake family (Skylake, Kaby Lake, Coffee Lake, Comet Lake); \
-             other CPUs are not supported yet",
+            match hypervisor {
+                Some(_) => format!("{HOST_CPU}, on a host with {supported}"),
+                None => format!("run on {supported}"),
+            },
         ));
     }
     let allowed = crate::vmm::allowed_cpus()
@@ -145,9 +186,17 @@ fn counter() -> Outcome {
         ),
         Unavailable::Open(e) => problem(
             format!("{e:#}"),
-            "run on the host itself (not in a VM without a virtual PMU), with no other program holding the CPU's counters",
+            match hypervisor() {
+                Some(_) => format!(
+                    "{HOST_CPU}, which has the host's counters when the host's KVM has its PMU support on \
+                     (kvm.enable_pmu=1 there), with no other program in this VM holding them"
+                ),
+                None => "have no other program hold the CPU's counters".to_string(),
+            },
         ),
-        Unavailable::UserRead(e) => problem(format!("{e:#}"), "echo 1 | sudo tee /sys/bus/event_source/devices/cpu/rdpmc"),
+        Unavailable::UserRead(e) => {
+            problem(format!("{e:#}"), "echo 1 | sudo tee /sys/bus/event_source/devices/cpu/rdpmc")
+        }
     })?;
     Ok("the guest's branches count, and the count reads from user space (RDPMC)".to_string())
 }
