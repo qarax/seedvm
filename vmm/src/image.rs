@@ -14,13 +14,18 @@
 //! then indexed (block.rs), and the container's configuration (entrypoint,
 //! command, environment, working directory, user) is kept next to it in
 //! IMAGE.config, which `seedvm run --image` reads.
+//!
+//! `--add HOST:GUEST` puts host files into the image, each as one more layer
+//! over the image's (see [`Add`]), so a checkout or a configuration file goes
+//! in without a container build.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
@@ -379,6 +384,15 @@ impl Tree {
         Ok(())
     }
 
+    /// Applies `add` as one more layer, written to `out`, and returns the
+    /// layer's digest.
+    fn apply_add(&mut self, add: &Add, out: &Path) -> Result<String> {
+        add.write_layer(self, out)?;
+        self.layers.push(File::open(out)?);
+        self.apply(self.layers.len() - 1)?;
+        sha256_file(out)
+    }
+
     fn contents(&self, path: &[u8]) -> Result<Vec<u8>> {
         let node =
             self.nodes.get(path).with_context(|| format!("the image has no /{}", String::from_utf8_lossy(path)))?;
@@ -483,6 +497,137 @@ impl Tree {
         builder.into_inner()?.flush()?;
         Ok(content)
     }
+}
+
+/// A host file or directory that `--add HOST:GUEST` puts into the image, as
+/// one more layer over the image's.
+#[derive(Clone, Debug)]
+pub struct Add {
+    host: PathBuf,
+    /// Where it goes in the image, normalized; empty for the root.
+    guest: Vec<u8>,
+}
+
+impl fmt::Display for Add {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}:/{}", self.host.display(), String::from_utf8_lossy(&self.guest))
+    }
+}
+
+impl Add {
+    /// `HOST:GUEST`, split at the first colon as `docker run -v` does; GUEST
+    /// is absolute.
+    pub fn parse(spec: &str) -> Result<Add> {
+        let usage = || format!("--add {spec:?}: give HOST:GUEST, GUEST an absolute path in the image");
+        let (host, guest) = spec.split_once(':').with_context(usage)?;
+        if host.is_empty() || !guest.starts_with('/') {
+            bail!(usage());
+        }
+        Ok(Add { host: PathBuf::from(host), guest: normalize(guest.as_bytes())?.unwrap_or_default() })
+    }
+
+    /// Writes the layer at `out`, to go over `tree`: a directory's contents
+    /// under GUEST, or a file at GUEST, in path order, owned by root, with
+    /// their permission bits and the guest clock's epoch as their time, so the
+    /// same files make the same layer however recently they were touched. Of
+    /// GUEST and the directories above it, those `tree` lacks are made, mode
+    /// 0755, and those it has stay as they are. Symlinks are copied, not
+    /// followed.
+    fn write_layer(&self, tree: &Tree, out: &Path) -> Result<()> {
+        let meta = fs::metadata(&self.host).with_context(|| format!("reading {}", self.host.display()))?;
+        let shown = String::from_utf8_lossy(&self.guest);
+        if meta.is_dir() {
+            let host = self.host.canonicalize()?;
+            let scratch = out.parent().expect("a layer is written in a directory").canonicalize()?;
+            if scratch.starts_with(&host) {
+                bail!(
+                    "the import works in {}, inside {}, and would read what it writes there: put IMAGE elsewhere",
+                    scratch.display(),
+                    host.display()
+                );
+            }
+        } else if tree.nodes.get(&tree.resolve_parents(&self.guest)?).is_some_and(|n| n.kind == Kind::Dir) {
+            bail!("/{shown} is a directory in the image: give the file's own path in it");
+        }
+        let mut dirs: Vec<&[u8]> =
+            self.guest.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(i, _)| &self.guest[..i]).collect();
+        if meta.is_dir() && !self.guest.is_empty() {
+            dirs.push(&self.guest);
+        }
+        let mut builder = tar::Builder::new(BufWriter::new(
+            File::create(out).with_context(|| format!("creating {}", out.display()))?,
+        ));
+        for dir in dirs {
+            if !tree.nodes.contains_key(&tree.resolve_parents(dir)?) {
+                builder.append_data(&mut added_header(EntryType::Directory, 0o755), image_path(dir), io::empty())?;
+            }
+        }
+        if meta.is_dir() {
+            append_dir(&mut builder, &self.host, &self.guest)?;
+        } else if self.guest.is_empty() {
+            bail!("a file cannot be the image's root");
+        } else {
+            append_file(&mut builder, &self.host, &self.guest, &meta)?;
+        }
+        builder.into_inner()?.flush()?;
+        Ok(())
+    }
+}
+
+/// The header of an entry `--add` writes: owned by root, at the guest clock's
+/// epoch.
+fn added_header(kind: EntryType, mode: u32) -> Header {
+    let mut header = Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_mode(mode);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(cmos::EPOCH);
+    header.set_size(0);
+    header
+}
+
+fn image_path(path: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(path))
+}
+
+/// Appends what the host directory `dir` holds under `under` (a path in the
+/// image, empty for the root), sorted by name.
+fn append_dir(builder: &mut tar::Builder<impl Write>, dir: &Path, under: &[u8]) -> Result<()> {
+    let mut names = fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    names.sort();
+    for name in names {
+        let host = dir.join(&name);
+        let path = if under.is_empty() { name.as_bytes().to_vec() } else { [under, b"/", name.as_bytes()].concat() };
+        let meta = fs::symlink_metadata(&host).with_context(|| format!("reading {}", host.display()))?;
+        let mode = meta.permissions().mode() & 0o7777;
+        if meta.is_dir() {
+            builder.append_data(&mut added_header(EntryType::Directory, mode), image_path(&path), io::empty())?;
+            append_dir(builder, &host, &path)?;
+        } else if meta.is_symlink() {
+            let target = fs::read_link(&host).with_context(|| format!("reading {}", host.display()))?;
+            builder.append_link(&mut added_header(EntryType::Symlink, mode), image_path(&path), &target)?;
+        } else {
+            append_file(builder, &host, &path, &meta)?;
+        }
+    }
+    Ok(())
+}
+
+/// Appends the host file `host` at `path` in the image. Sockets, fifos and
+/// devices are refused.
+fn append_file(builder: &mut tar::Builder<impl Write>, host: &Path, path: &[u8], meta: &fs::Metadata) -> Result<()> {
+    if !meta.is_file() {
+        bail!("{} is a socket, fifo or device, which --add does not copy", host.display());
+    }
+    let mut header = added_header(EntryType::Regular, meta.permissions().mode() & 0o7777);
+    header.set_size(meta.len());
+    let file = File::open(host).with_context(|| format!("opening {}", host.display()))?;
+    builder.append_data(&mut header, image_path(path), file.take(meta.len()))?;
+    Ok(())
 }
 
 /// Reads a stretch of a file by offset.
@@ -669,8 +814,8 @@ fn uuid(identity: &str) -> String {
 }
 
 /// `seedvm image import`: makes IMAGE (an ext4 image), IMAGE.index and
-/// IMAGE.config from SOURCE.
-pub fn import(source: &Path, image: &Path, size_mib: Option<u64>) -> Result<()> {
+/// IMAGE.config from SOURCE, with `adds` over it in order.
+pub fn import(source: &Path, image: &Path, size_mib: Option<u64>, adds: &[Add]) -> Result<()> {
     let scratch = Scratch(PathBuf::from(format!("{}.import", image.display())));
     let _ = fs::remove_dir_all(&scratch.0);
     fs::create_dir_all(&scratch.0).with_context(|| format!("creating {}", scratch.0.display()))?;
@@ -680,12 +825,17 @@ pub fn import(source: &Path, image: &Path, size_mib: Option<u64>) -> Result<()> 
     for layer in 0..tree.layers.len() {
         tree.apply(layer).with_context(|| format!("applying layer {} of {}", layer + 1, src.layers.len()))?;
     }
+    let mut diff_ids = src.diff_ids;
+    for (i, add) in adds.iter().enumerate() {
+        let out = scratch.0.join(format!("add{i}.tar"));
+        diff_ids.push(tree.apply_add(add, &out).with_context(|| format!("--add {add}"))?);
+    }
     let config = Config::from_image(&src.config, &tree)?;
     let tar = scratch.0.join("root.tar");
     let content = tree.write_tar(&tar)?;
     let size = size_mib.unwrap_or(DEFAULT_SIZE_MIB.max((2 * content).div_ceil(64 << 20) * 64));
     let part = scratch.0.join("image.part");
-    let identity = identity(&src.diff_ids, &config)?;
+    let identity = identity(&diff_ids, &config)?;
     let id = uuid(&identity);
     let epoch = cmos::EPOCH.to_string();
     let status = Process::new("mke2fs")
@@ -910,6 +1060,136 @@ mod tests {
         assert_eq!(paths(&tree), ["a", "a/y", "d", "d/n", "e"]);
         assert_eq!(tree.contents(b"e").unwrap(), b"7");
         assert_eq!(tree.contents(b"a/y").unwrap(), b"2");
+    }
+
+    /// A host directory for --add: a path ending in / is a directory,
+    /// contents "-> T" make a symlink to T, and any other contents a file of
+    /// `mode`.
+    fn host_dir(entries: &[(&str, &str, u32)]) -> PathBuf {
+        let dir = scratch();
+        fs::create_dir_all(&dir).unwrap();
+        for (name, contents, mode) in entries {
+            let path = dir.join(name);
+            if let Some(sub) = name.strip_suffix('/') {
+                fs::create_dir_all(dir.join(sub)).unwrap();
+            } else if let Some(target) = contents.strip_prefix("-> ") {
+                std::os::unix::fs::symlink(target, &path).unwrap();
+            } else {
+                fs::write(&path, contents).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(*mode)).unwrap();
+            }
+        }
+        dir
+    }
+
+    /// Applies `add` over `tree`, its layer written in a scratch directory;
+    /// the layer's digest.
+    fn try_add(tree: &mut Tree, add: &Add) -> Result<String> {
+        let work = scratch();
+        fs::create_dir_all(&work).unwrap();
+        let digest = tree.apply_add(add, &work.join("add.tar"));
+        fs::remove_dir_all(&work).unwrap();
+        digest
+    }
+
+    fn add(spec: &str) -> Add {
+        Add::parse(spec).unwrap()
+    }
+
+    #[test]
+    fn an_added_directory_goes_under_its_guest_path_owned_by_root() {
+        let host = host_dir(&[
+            ("a", "A", 0o640),
+            ("bin/", "", 0),
+            ("bin/run", "#!/bin/sh\n", 0o755),
+            ("empty/", "", 0),
+            ("link", "-> a", 0),
+        ]);
+        let mut tree = tree(vec![layer(&[("opt/", ""), ("etc/", ""), ("etc/hostname", "base")])]);
+        try_add(&mut tree, &add(&format!("{}:/opt/app/src", host.display()))).unwrap();
+        assert_eq!(
+            paths(&tree),
+            [
+                "etc",
+                "etc/hostname",
+                "opt",
+                "opt/app",
+                "opt/app/src",
+                "opt/app/src/a",
+                "opt/app/src/bin",
+                "opt/app/src/bin/run",
+                "opt/app/src/empty",
+                "opt/app/src/link"
+            ]
+        );
+        let node = |p: &str| tree.nodes[p.as_bytes()].clone();
+        // The image's /opt stays as it was; /opt/app is made.
+        assert_eq!(node("opt").mtime, 0);
+        assert_eq!(
+            (node("opt/app").kind, node("opt/app").mode, node("opt/app").mtime),
+            (Kind::Dir, 0o755, cmos::EPOCH)
+        );
+        let a = node("opt/app/src/a");
+        assert_eq!((a.mode, a.uid, a.gid, a.mtime), (0o640, 0, 0, cmos::EPOCH));
+        assert_eq!(tree.contents(b"opt/app/src/a").unwrap(), b"A");
+        assert_eq!(node("opt/app/src/bin/run").mode, 0o755);
+        assert_eq!(node("opt/app/src/link").link.as_deref(), Some(&b"a"[..]));
+        fs::remove_dir_all(&host).unwrap();
+    }
+
+    #[test]
+    fn the_same_files_make_the_same_layer_whenever_they_were_touched() {
+        let digest = |entries: &[(&str, &str, u32)], touch: bool| {
+            let host = host_dir(entries);
+            if touch {
+                let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+                File::options().write(true).open(host.join("f")).unwrap().set_modified(old).unwrap();
+            }
+            let digest = try_add(&mut tree(vec![]), &add(&format!("{}:/w", host.display()))).unwrap();
+            fs::remove_dir_all(&host).unwrap();
+            digest
+        };
+        let one = digest(&[("f", "1", 0o644), ("d/", "", 0), ("d/g", "2", 0o644)], false);
+        assert_eq!(one, digest(&[("d/", "", 0), ("d/g", "2", 0o644), ("f", "1", 0o644)], true));
+        assert_ne!(one, digest(&[("f", "1", 0o755), ("d/", "", 0), ("d/g", "2", 0o644)], false));
+        assert_ne!(one, digest(&[("f", "X", 0o644), ("d/", "", 0), ("d/g", "2", 0o644)], false));
+    }
+
+    #[test]
+    fn an_added_file_goes_to_its_path_but_not_over_a_directory() {
+        let host = host_dir(&[("config.yaml", "k: v", 0o600)]);
+        let file = host.join("config.yaml");
+        let mut tree = tree(vec![layer(&[("etc/", ""), ("etc/hostname", "base")])]);
+        try_add(&mut tree, &add(&format!("{}:/etc/app/config.yaml", file.display()))).unwrap();
+        assert_eq!(paths(&tree), ["etc", "etc/app", "etc/app/config.yaml", "etc/hostname"]);
+        assert_eq!(tree.contents(b"etc/app/config.yaml").unwrap(), b"k: v");
+        let error = format!("{:#}", try_add(&mut tree, &add(&format!("{}:/etc", file.display()))).unwrap_err());
+        assert!(error.contains("/etc is a directory"), "{error}");
+        assert!(try_add(&mut tree, &add(&format!("{}:/", file.display()))).is_err());
+        fs::remove_dir_all(&host).unwrap();
+    }
+
+    #[test]
+    fn an_add_may_not_hold_the_directory_it_is_written_in() {
+        let host = host_dir(&[("f", "1", 0o644), ("work/", "", 0)]);
+        let tree = tree(vec![]);
+        let error = format!(
+            "{:#}",
+            add(&format!("{}:/w", host.display())).write_layer(&tree, &host.join("work/add.tar")).unwrap_err()
+        );
+        assert!(error.contains("put IMAGE elsewhere"), "{error}");
+        fs::remove_dir_all(&host).unwrap();
+    }
+
+    #[test]
+    fn add_specs_need_a_host_path_and_an_absolute_guest_path() {
+        assert_eq!(add("src:/opt/app/").guest, b"opt/app");
+        // The first colon splits: the guest path may hold one, the host path not.
+        assert_eq!((add("a:/b:c").host.as_path(), add("a:/b:c").guest.as_slice()), (Path::new("a"), &b"b:c"[..]));
+        assert!(add("src:/").guest.is_empty());
+        for bad in ["src", "src:opt", ":/opt", "src:/../etc", "a:b:/c"] {
+            assert!(Add::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

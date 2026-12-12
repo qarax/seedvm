@@ -46,7 +46,7 @@ const USAGE: &str = "usage:
             [--stderr FILE]
   seedvm explore (--seeds SEEDS | --stall-seeds SEEDS --stall-gap BRANCHES --stall-max DURATION)
             [--snapshot DIR] [--repeat N] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
-  seedvm image import SOURCE IMAGE [--size MIB]
+  seedvm image import SOURCE IMAGE [--size MIB] [--add HOST:GUEST]...
   seedvm install-guest VMLINUX INITRAMFS
   seedvm doctor [--kernel VMLINUX] [--initramfs CPIO] [--memory MIB] [--result FILE]
   seedvm index IMAGE
@@ -301,12 +301,16 @@ fn real_main() -> Result<ExitCode> {
             if verb != "import" {
                 bail!("{USAGE}");
             }
-            let size = match (args.next().as_deref(), args.next(), args.next()) {
-                (None, None, None) => None,
-                (Some("--size"), Some(mib), None) => Some(mib.parse().context("--size")?),
-                _ => bail!("{USAGE}"),
-            };
-            image::import(source.as_ref(), target.as_ref(), size)?;
+            let (mut size, mut adds) = (None, Vec::new());
+            while let Some(flag) = args.next() {
+                let mut value = || args.next().with_context(|| format!("{flag} needs a value"));
+                match flag.as_str() {
+                    "--size" => size = Some(value()?.parse().context("--size")?),
+                    "--add" => adds.push(image::Add::parse(&value()?)?),
+                    _ => bail!("unknown option {flag}\n{USAGE}"),
+                }
+            }
+            image::import(source.as_ref(), target.as_ref(), size, &adds)?;
             eprintln!("seedvm: wrote {target}, {target}.index and {target}.config");
             Ok(ExitCode::SUCCESS)
         }

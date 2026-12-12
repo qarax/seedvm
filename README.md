@@ -204,6 +204,23 @@ the container's configuration (entrypoint, command, environment, working
 directory, user) and an `id` that names the image's layers and that
 configuration.
 
+To put your own files in, such as a checkout of the program under test or a
+configuration file, add them at import, each as one more layer over the
+image's:
+
+    target/release/seedvm image import out/images/python out/images/work.ext4 \
+        --add examples:/work --add config.yaml:/etc/app/config.yaml
+    target/release/seedvm run --seed 1 --image out/images/work.ext4 -- python3 /work/flaky.py counter
+
+`--add HOST:GUEST` puts a host directory's contents into the directory GUEST,
+or a host file at the path GUEST (not over a directory), each over the ones
+before it. The files are owned by root and keep their permission bits,
+symlinks are copied as they are, and the directories GUEST needs that the
+image lacks are made, mode 0755. Every time is the guest clock's start, so the
+same files give the same image, byte for byte, and the image's `id` names
+them. After a change, import again; it takes seconds. IMAGE may not be inside
+a directory it adds.
+
 Run it with `--image` in place of `--disk`. Without a command, the image's
 own (its entrypoint and command) runs, with its environment (and, as docker
 gives them, a PATH when it sets none and HOME, the user's home directory), its
