@@ -1,7 +1,7 @@
 //! The CPU the guest sees: seedvm's own, the same on every host. Its CPUID
-//! is a constant (`LEAVES` with `FEATURES`), and a host whose KVM cannot
-//! offer every feature it has is refused (`missing`, which the doctor's kvm
-//! check and VM creation call).
+//! is a constant (`LEAVES` with `FEATURES` and `SOFTWARE_FEATURES`), and a
+//! host whose KVM cannot offer every one of its `FEATURES` is refused
+//! (`missing`, which the doctor's kvm check and VM creation call).
 //!
 //! The guest's programs act on CPUID: the kernel patches itself by it, and
 //! glibc picks its string functions and sizes its copies by it. Each choice
@@ -86,7 +86,6 @@ const FEATURES: &[Feature] = &[
     feature("xsave", 0x1, 0, Reg::Ecx, 26),
     feature("avx", 0x1, 0, Reg::Ecx, 28),
     feature("f16c", 0x1, 0, Reg::Ecx, 29),
-    feature("hypervisor", 0x1, 0, Reg::Ecx, 31),
     feature("fsgsbase", 0x7, 0, Reg::Ebx, 0),
     feature("bmi1", 0x7, 0, Reg::Ebx, 3),
     feature("avx2", 0x7, 0, Reg::Ebx, 5),
@@ -116,6 +115,11 @@ const FEATURES: &[Feature] = &[
     feature("pdpe1gb", 0x8000_0001, 0, Reg::Edx, 26),
     feature("lm", 0x8000_0001, 0, Reg::Edx, 29),
 ];
+
+/// Features that are the hypervisor's to set, not the host's to have: KVM
+/// shows the guest these bits whether or not it lists them as supported
+/// (Linux 6.8 does not list `hypervisor`), so no host is checked for them.
+const SOFTWARE_FEATURES: &[Feature] = &[feature("hypervisor", 0x1, 0, Reg::Ecx, 31)];
 
 /// The model's physical and linear address bits; a host must have as many.
 const PHYS_BITS: u32 = 39;
@@ -166,7 +170,7 @@ pub fn guest_cpuid() -> CpuId {
         .iter()
         .chain([&ADDRESS_SIZES])
         .map(|&(function, index, mut regs)| {
-            for f in FEATURES.iter().filter(|f| f.leaf == function && f.subleaf == index) {
+            for f in FEATURES.iter().chain(SOFTWARE_FEATURES).filter(|f| f.leaf == function && f.subleaf == index) {
                 regs[f.reg as usize] |= 1 << f.bit;
             }
             let [eax, ebx, ecx, edx] = regs;
@@ -252,6 +256,14 @@ mod tests {
         host[6].eax = 0x0000_3024; // 36 physical address bits
         assert_eq!(missing_from(&host), ["avx2", "bmi2", "39 physical address bits (it has 36)"]);
         assert!(missing_from(&[]).contains(&"lm".to_string()));
+    }
+
+    #[test]
+    fn a_host_need_not_list_what_is_the_hypervisors_to_set() {
+        let mut host = i7_8750h();
+        host[1].ecx &= !(1 << 31); // hypervisor, as Linux 6.8 lists leaf 1
+        assert!(missing_from(&host).is_empty(), "{:?}", missing_from(&host));
+        assert_ne!(model_reg(0x1, 0, Reg::Ecx) & 1 << 31, 0, "the guest still has hypervisor");
     }
 
     #[test]
