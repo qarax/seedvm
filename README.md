@@ -41,8 +41,11 @@ loopback).
   Granite Rapids. seedvm counts each kind of core's retired conditional
   branches by the event Intel's event lists give it; on a hybrid CPU, the
   kind `--cpu` names, performance or efficient core (a run on one kind is not
-  the same run on the other). Only an i7-8750H has been tested, and
-  `scripts/check.sh` is the test for another. AMD is not supported yet. Its
+  the same run on the other). Two have been tested, an i7-8750H and a Xeon
+  Platinum 8488C (Sapphire Rapids): a seed gives the same run on both, and a
+  snapshot taken on one resumes on the other. `scripts/check.sh` is the test
+  for another, and `scripts/remote.sh` compares it with this one. AMD is not
+  supported yet. Its
   KVM must offer every feature
   of the guest's CPU (see [The guest's CPU](#the-guests-cpu)). The host may be
   a virtual machine on such a CPU, a KubeVirt VM for one (see
@@ -631,7 +634,7 @@ hours.
 
 ## Limitations
 
-- One vCPU, Intel only, and only an i7-8750H tested.
+- One vCPU, Intel only, and two CPUs tested (an i7-8750H and a Xeon 8488C).
 - The guest must run the patched kernel.
 - No network device: programs in the guest talk over loopback only.
 - Debugging inside the guest (ptrace single-step, hardware watchpoints) is not
