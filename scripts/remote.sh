@@ -12,7 +12,7 @@
 # and scripts go to ~/seedvm-remote on HOST, which is removed once the results
 # are back in out/remote/ (the verdicts in out/remote/report.txt). If
 # kernel.perf_event_paranoid is above 1 there, or /dev/kvm is not writable,
-# the job fixes that with sudo -n.
+# the job fixes that with sudo -n (the second by joining the kvm group).
 #
 #   1. The doctor's checks pass there.
 #   2. A boot with seed 1 that takes a snapshot, here and there: trace, exits,
@@ -61,6 +61,12 @@ if [ "$mode" = full ]; then
 fi
 cat >"$bundle/job.sh" <<EOF
 set -euo pipefail
+if [ ! -w /dev/kvm ]; then
+	# The kvm group, not an ACL entry: logind rewrites the ACLs of /dev/kvm as
+	# sessions come and go.
+	sudo -n usermod -aG kvm "\$(id -un)"
+	exec sg kvm -c "bash \$0"
+fi
 cd ~/seedvm-remote
 out=\$PWD/out/remote cpu=$cpu
 mkdir -p "\$out"
@@ -68,9 +74,6 @@ source scripts/lib.sh
 echo "\$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs), Linux \$(uname -r)" >"\$out/machine.txt"
 if [ "\$(cat /proc/sys/kernel/perf_event_paranoid)" -gt 1 ]; then
 	sudo -n sysctl -qw kernel.perf_event_paranoid=1
-fi
-if [ ! -w /dev/kvm ]; then
-	sudo -n setfacl -m "u:\$(id -un):rw" /dev/kvm
 fi
 "\$vmm" doctor --kernel "\$kernel" --initramfs "\$initramfs" >"\$out/doctor.txt"
 boot there 1 ${workload[*]} --snapshots "\$out/there-snaps"
