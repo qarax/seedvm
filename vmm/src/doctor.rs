@@ -10,15 +10,10 @@ use std::path::Path;
 use kvm_bindings::{KVM_CAP_PMU_CAPABILITY, KVM_PMU_CAP_DISABLE};
 use kvm_ioctls::{Cap, Kvm};
 
-use crate::counters::{self, Unavailable};
+use crate::counters::{self, Processor, Unavailable};
 use crate::cpuid;
 use crate::report::Json;
 use crate::symbols;
-
-/// Intel family 6 models of the Skylake family (Skylake, Kaby Lake, Coffee
-/// Lake, Comet Lake, client parts), whose branch event (counters.rs) seedvm
-/// counts virtual time with.
-const SUPPORTED_MODELS: [u32; 6] = [0x4e, 0x5e, 0x8e, 0x9e, 0xa5, 0xa6];
 
 /// A function every seedvm guest kernel has (kernel patch 0003), and one the
 /// newest patch the VMM relies on adds (0010, the command's output): a kernel
@@ -88,7 +83,7 @@ pub fn kvm_capabilities(kvm: &Kvm) -> Result<(), Problem> {
             match hypervisor() {
                 // A named CPU model offers less than the host has.
                 Some(_) => HOST_CPU.to_string(),
-                None => "run on an Intel Core processor from Skylake on".to_string(),
+                None => "run on an Intel processor from Skylake on".to_string(),
             },
         ));
     }
@@ -143,31 +138,20 @@ fn kvm() -> Outcome {
     Ok(format!("/dev/kvm opens, KVM API version {}, with what seedvm needs", kvm.get_api_version()))
 }
 
-/// The family and model in CPUID leaf 1's EAX, the extended family and
-/// model folded in as the vendors define.
-fn family_model(eax: u32) -> (u32, u32) {
-    let base_family = (eax >> 8) & 0xf;
-    let family = if base_family == 0xf { base_family + ((eax >> 20) & 0xff) } else { base_family };
-    let base_model = (eax >> 4) & 0xf;
-    let model = if base_family == 6 || base_family == 0xf { base_model | ((eax >> 16) & 0xf) << 4 } else { base_model };
-    (family, model)
-}
-
-/// The CPU model, and that the run may go on `run_on` (--cpu, or the CPU
-/// this process is on).
+/// The CPU model, whose kind of core decides the branch event
+/// (counters.rs), and that the run may go on `run_on` (--cpu, or the CPU
+/// this process is on). In a VM the model is the one the VM shows.
 fn cpu(run_on: usize) -> Outcome {
-    let (vendor, eax) = (std::arch::x86_64::__cpuid(0), std::arch::x86_64::__cpuid(1).eax);
-    let vendor: Vec<u8> = [vendor.ebx, vendor.edx, vendor.ecx].iter().flat_map(|r| r.to_le_bytes()).collect();
-    let vendor = String::from_utf8_lossy(&vendor).into_owned();
-    let (family, model) = family_model(eax);
+    let processor = Processor::this();
     let hypervisor = hypervisor();
     let found = match &hypervisor {
-        Some(hypervisor) => format!("{vendor} family {family} model {model:#x}, in a VM ({hypervisor})"),
-        None => format!("{vendor} family {family} model {model:#x}"),
+        Some(hypervisor) => format!("{processor}, in a VM ({hypervisor})"),
+        None => processor.to_string(),
     };
-    if vendor != "GenuineIntel" || family != 6 || !SUPPORTED_MODELS.contains(&model) {
-        let supported = "an Intel CPU of the Skylake family (Skylake, Kaby Lake, Coffee Lake, Comet Lake); \
-                         other CPUs are not supported yet";
+    let Some(core) = processor.core() else {
+        let supported = "an Intel CPU with a Skylake core or a later one that is not hybrid (Skylake to Comet Lake, \
+                         Ice Lake, Tiger Lake, Rocket Lake, and Xeon from Skylake-SP to Granite Rapids); hybrid \
+                         Intel CPUs (Alder Lake on) and AMD are not supported yet";
         return Err(problem(
             format!("this CPU ({found}) is not one seedvm supports"),
             match hypervisor {
@@ -175,7 +159,7 @@ fn cpu(run_on: usize) -> Outcome {
                 None => format!("run on {supported}"),
             },
         ));
-    }
+    };
     let allowed = crate::vmm::allowed_cpus()
         .map_err(|e| problem(format!("{e:#}"), "check this process's CPU affinity (taskset -pc $$)"))?;
     if !allowed.contains(&run_on) {
@@ -184,7 +168,7 @@ fn cpu(run_on: usize) -> Outcome {
             "give --cpu a CPU it may use (taskset -pc $$ lists them), or leave --cpu out",
         ));
     }
-    Ok(format!("{found}; the run goes on CPU {run_on}"))
+    Ok(format!("{found}, a {} core; the run goes on CPU {run_on}", core.name))
 }
 
 /// Counting the guest's branches and reading the count from user space: the
@@ -398,13 +382,6 @@ mod tests {
             fs::write(dir.join("memory.stat"), stat).unwrap();
         }
         root
-    }
-
-    #[test]
-    fn the_extended_family_and_model_count() {
-        assert_eq!(family_model(0x0009_06ea), (6, 0x9e)); // i7-8750H
-        assert_eq!(family_model(0x00a2_0f10), (0x19, 0x21)); // a Zen 3 Ryzen
-        assert_eq!(family_model(0x0000_0f41), (0xf, 0x4)); // a Pentium 4
     }
 
     #[test]

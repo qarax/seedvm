@@ -34,9 +34,13 @@ loopback).
 
 ## Requirements
 
-- A Linux host with `/dev/kvm` and an Intel CPU of the Skylake family (Skylake,
-  Kaby Lake, Coffee Lake, Comet Lake). Only an i7-8750H has been tested. Newer
-  Intel CPUs and AMD are not supported yet. Its KVM must offer every feature
+- A Linux host with `/dev/kvm` and an Intel CPU with a Skylake core or a later
+  one that is not hybrid: Skylake, Kaby Lake, Coffee Lake, Comet Lake, Ice
+  Lake, Tiger Lake and Rocket Lake, and Xeon from Skylake-SP to Granite
+  Rapids. seedvm counts each one's retired conditional branches by the event
+  Intel's event lists give it; only an i7-8750H has been tested, and
+  `scripts/check.sh` is the test for another. Hybrid Intel CPUs (Alder Lake
+  on) and AMD are not supported yet. Its KVM must offer every feature
   of the guest's CPU (see [The guest's CPU](#the-guests-cpu)). The host may be
   a virtual machine on such a CPU, a KubeVirt VM for one (see
   [In a virtual machine](#in-a-virtual-machine)).
@@ -294,7 +298,7 @@ same run in both (the same trace, console, memory and disk), and a snapshot
 taken in one resumes in the other. `scripts/nested.sh` checks that on a
 machine: it boots the machine's own kernel as a VM and compares.
 
-The VM must have its host's CPU, not a named model:
+The simplest is to give the VM its host's CPU:
 
 | Where | Setting |
 |---|---|
@@ -303,8 +307,10 @@ The VM must have its host's CPU, not a named model:
 | KubeVirt | `spec.domain.cpu.model: host-passthrough` |
 
 A named model comes without a PMU or VT-x, and may lack features of the
-guest's CPU (see [The guest's CPU](#the-guests-cpu)). QEMU can add them: on
-the tested machine, `-cpu Skylake-Client-v4,pmu=on,+vmx,+ss,+zero-fcs-fds,+clflushopt,+pdpe1gb`
+guest's CPU (see [The guest's CPU](#the-guests-cpu)). seedvm picks its branch
+event by the CPU model the VM shows, so a named model must also be of the
+host's generation (a Skylake model on a Skylake host): on another, the event
+counts something else. QEMU can add what is missing: on the tested machine, `-cpu Skylake-Client-v4,pmu=on,+vmx,+ss,+zero-fcs-fds,+clflushopt,+pdpe1gb`
 works. KubeVirt's default (`host-model`) is a named model, KubeVirt has no
 setting that adds a PMU, and it takes the PMU from a realtime VM
 (`spec.domain.cpu.realtime`). The host needs a CPU seedvm supports and a
@@ -614,7 +620,7 @@ hours.
 
 ## Limitations
 
-- One vCPU, Intel only, one CPU family tested.
+- One vCPU, Intel only, and only an i7-8750H tested.
 - The guest must run the patched kernel.
 - No network device: programs in the guest talk over loopback only.
 - Debugging inside the guest (ptrace single-step, hardware watchpoints) is not

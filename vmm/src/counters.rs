@@ -14,6 +14,7 @@
 //! All are perf events on the calling thread, which must be the vCPU thread.
 //! Counting all of guest ring 0 needs perf_event_paranoid <= 1 or CAP_PERFMON.
 
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -23,11 +24,82 @@ use anyhow::{Context, Result, bail};
 const PERF_TYPE_HARDWARE: u32 = 0;
 const PERF_TYPE_RAW: u32 = 4;
 const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
-/// BR_INST_RETIRED.CONDITIONAL on Skylake through Coffee Lake: event 0xc4,
-/// umask 0x01 (perf list: cpu/event=0xc4,umask=1/). rr writes it as
-/// 0x5101c4; the extra bits are USR, INT and EN, which the kernel's perf
-/// driver sets itself from the exclude_* flags.
-const BR_INST_RETIRED_CONDITIONAL: u64 = 0x01c4;
+
+/// A kind of Intel core seedvm counts on, and how its PMU names the guest's
+/// retired conditional branches: BR_INST_RETIRED.CONDITIONAL (COND in later
+/// lists), as the event select with the unit mask above it (perf list:
+/// cpu/event=0xc4,umask=.../). The kernel's perf driver adds the USR, OS and
+/// EN bits itself, from the exclude_* flags.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Core {
+    pub name: &'static str,
+    branch_event: u64,
+}
+
+const SKYLAKE: Core = Core { name: "Skylake", branch_event: 0x01c4 };
+const SUNNY_COVE_ON: Core = Core { name: "Sunny Cove or later", branch_event: 0x11c4 };
+
+/// This host's processor, as CPUID leaves 0 and 1 name it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Processor {
+    pub vendor: String,
+    pub family: u32,
+    pub model: u32,
+}
+
+impl Processor {
+    pub fn this() -> Self {
+        let (leaf0, eax) = (std::arch::x86_64::__cpuid(0), std::arch::x86_64::__cpuid(1).eax);
+        let vendor: Vec<u8> = [leaf0.ebx, leaf0.edx, leaf0.ecx].iter().flat_map(|r| r.to_le_bytes()).collect();
+        Processor::from_cpuid(&String::from_utf8_lossy(&vendor), eax)
+    }
+
+    /// The family and model in leaf 1's EAX, the extended family and model
+    /// folded in as the vendors define.
+    fn from_cpuid(vendor: &str, eax: u32) -> Self {
+        let base_family = (eax >> 8) & 0xf;
+        let family = if base_family == 0xf { base_family + ((eax >> 20) & 0xff) } else { base_family };
+        let base_model = (eax >> 4) & 0xf;
+        let model =
+            if base_family == 6 || base_family == 0xf { base_model | ((eax >> 16) & 0xf) << 4 } else { base_model };
+        Processor { vendor: vendor.to_string(), family, model }
+    }
+
+    /// Its kind of core, if seedvm counts on it, from Intel's event lists
+    /// (github.com/intel/perfmon: mapfile.csv, then each model's core
+    /// events). Hybrid models (Alder Lake on) are not here: their two kinds
+    /// of core have two PMUs, with different events.
+    pub fn core(&self) -> Option<&'static Core> {
+        if self.vendor != "GenuineIntel" || self.family != 6 {
+            return None;
+        }
+        match self.model {
+            // Skylake, Kaby Lake, Coffee Lake and Comet Lake; Skylake-SP,
+            // Cascade Lake and Cooper Lake.
+            0x4e | 0x5e | 0x8e | 0x9e | 0xa5 | 0xa6 | 0x55 => Some(&SKYLAKE),
+            // Ice Lake, Tiger Lake and Rocket Lake; Ice Lake-SP, Sapphire
+            // Rapids, Emerald Rapids and Granite Rapids.
+            0x7d | 0x7e | 0x8c | 0x8d | 0xa7 | 0x6a | 0x6c | 0x8f | 0xcf | 0xad | 0xae => Some(&SUNNY_COVE_ON),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Processor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} family {} model {:#x}", self.vendor, self.family, self.model)
+    }
+}
+
+/// The branch event of this host's core. Runs and the doctor's counter
+/// check come after its cpu check, which refuses a host without one.
+fn branch_event() -> Result<u64> {
+    let processor = Processor::this();
+    match processor.core() {
+        Some(core) => Ok(core.branch_event),
+        None => bail!("seedvm does not know the branch event of this CPU ({processor})"),
+    }
+}
 
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 
@@ -181,12 +253,12 @@ pub enum Unavailable {
 /// count from user space (doctor.rs): opens and maps the event `open` does.
 pub fn check_user_read() -> Result<(), Unavailable> {
     let name = "retired conditional branches";
-    let file = open_guest_event(name, PERF_TYPE_RAW, BR_INST_RETIRED_CONDITIONAL, NEVER, 0).map_err(|e| {
-        match e.root_cause().downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) {
+    let file = open_guest_event(name, PERF_TYPE_RAW, branch_event().map_err(Unavailable::Open)?, NEVER, 0).map_err(
+        |e| match e.root_cause().downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) {
             Some(libc::EACCES | libc::EPERM) => Unavailable::Denied(e),
             _ => Unavailable::Open(e),
-        }
-    })?;
+        },
+    )?;
     UserCounter::map(&file, name).map_err(Unavailable::UserRead)?;
     Ok(())
 }
@@ -268,8 +340,7 @@ pub struct GuestCounters {
 
 impl GuestCounters {
     pub fn open(base: Counts) -> Result<Self> {
-        let file =
-            open_guest_event("retired conditional branches", PERF_TYPE_RAW, BR_INST_RETIRED_CONDITIONAL, NEVER, 0)?;
+        let file = open_guest_event("retired conditional branches", PERF_TYPE_RAW, branch_event()?, NEVER, 0)?;
         let fd = file.as_raw_fd();
         // SAFETY: gettid has no preconditions.
         let owner = FOwnerEx { kind: F_OWNER_TID, pid: unsafe { libc::gettid() } };
@@ -349,4 +420,32 @@ fn set_period(file: &File, period: u64) -> Result<()> {
         return Err(std::io::Error::last_os_error()).context("setting the branch alarm's period");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_extended_family_and_model_count() {
+        let fm = |vendor, eax| {
+            let p = Processor::from_cpuid(vendor, eax);
+            (p.family, p.model)
+        };
+        assert_eq!(fm("GenuineIntel", 0x0009_06ea), (6, 0x9e)); // i7-8750H
+        assert_eq!(fm("AuthenticAMD", 0x00a2_0f10), (0x19, 0x21)); // a Zen 3 Ryzen
+        assert_eq!(fm("GenuineIntel", 0x0000_0f41), (0xf, 0x4)); // a Pentium 4
+    }
+
+    #[test]
+    fn each_core_counts_its_own_conditional_branch_event() {
+        let event = |vendor, eax| Processor::from_cpuid(vendor, eax).core().map(|c| c.branch_event);
+        assert_eq!(event("GenuineIntel", 0x0009_06ea), Some(0x01c4)); // i7-8750H
+        assert_eq!(event("GenuineIntel", 0x0005_0657), Some(0x01c4)); // Cascade Lake
+        assert_eq!(event("GenuineIntel", 0x0007_06e5), Some(0x11c4)); // Ice Lake
+        assert_eq!(event("GenuineIntel", 0x0008_06f8), Some(0x11c4)); // Sapphire Rapids
+        assert_eq!(event("GenuineIntel", 0x000a_06d1), Some(0x11c4)); // Granite Rapids
+        assert_eq!(event("GenuineIntel", 0x0009_0672), None); // Alder Lake, hybrid
+        assert_eq!(event("AuthenticAMD", 0x00a2_0f10), None);
+    }
 }
