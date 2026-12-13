@@ -517,7 +517,10 @@ fn create_vm(kernel: &[u8], memory: GuestMemoryMmap, disk: Option<block::BaseIma
             created => break created.context("KVM_CREATE_VM")?,
         }
     };
-    disable_vpmu(&vm)?;
+    match doctor::guest_pmu(&kvm)? {
+        doctor::GuestPmu::Disable => disable_vpmu(&vm)?,
+        doctor::GuestPmu::Absent => {}
+    }
     msr::install(&vm)?;
     vm.set_tss_address(TSS_ADDR).context("KVM_SET_TSS_ADDR")?;
     boot::register_memory(&vm, &memory)?;
@@ -629,7 +632,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
 
     let outputs_from = world.machine.output_bytes();
     let mut stepper = Stepper::new(world.entry_points);
-    let mut counters = GuestCounters::open(world.counts)?;
+    let mut counters = GuestCounters::open(world.counts, args.cpu)?;
     let mut stats = StopStats::default();
     let mut timers = TimerStats::default();
     let mut host_exits = 0u64;

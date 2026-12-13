@@ -18,11 +18,11 @@ use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 const PERF_TYPE_HARDWARE: u32 = 0;
-const PERF_TYPE_RAW: u32 = 4;
 const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
 
 /// A kind of Intel core seedvm counts on, and how its PMU names the guest's
@@ -38,6 +38,21 @@ pub struct Core {
 
 const SKYLAKE: Core = Core { name: "Skylake", branch_event: 0x01c4 };
 const SUNNY_COVE_ON: Core = Core { name: "Sunny Cove or later", branch_event: 0x11c4 };
+const GRACEMONT_ON: Core = Core { name: "Gracemont or later", branch_event: 0x7ec4 };
+const COUGAR_COVE: Core = Core { name: "Cougar Cove", branch_event: 0x07c4 };
+const DARKMONT: Core = Core { name: "Darkmont", branch_event: 0x07c4 };
+
+/// The kinds of core a model has.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cores {
+    One(&'static Core),
+    /// Performance and efficient cores, each kind counted on a PMU of its
+    /// own with an event of its own.
+    Hybrid {
+        p: &'static Core,
+        e: &'static Core,
+    },
+}
 
 /// This host's processor, as CPUID leaves 0 and 1 name it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,21 +80,28 @@ impl Processor {
         Processor { vendor: vendor.to_string(), family, model }
     }
 
-    /// Its kind of core, if seedvm counts on it, from Intel's event lists
+    /// Its kinds of core, if seedvm counts on them, from Intel's event lists
     /// (github.com/intel/perfmon: mapfile.csv, then each model's core
-    /// events). Hybrid models (Alder Lake on) are not here: their two kinds
-    /// of core have two PMUs, with different events.
-    pub fn core(&self) -> Option<&'static Core> {
+    /// events).
+    pub fn cores(&self) -> Option<Cores> {
         if self.vendor != "GenuineIntel" || self.family != 6 {
             return None;
         }
         match self.model {
             // Skylake, Kaby Lake, Coffee Lake and Comet Lake; Skylake-SP,
             // Cascade Lake and Cooper Lake.
-            0x4e | 0x5e | 0x8e | 0x9e | 0xa5 | 0xa6 | 0x55 => Some(&SKYLAKE),
+            0x4e | 0x5e | 0x8e | 0x9e | 0xa5 | 0xa6 | 0x55 => Some(Cores::One(&SKYLAKE)),
             // Ice Lake, Tiger Lake and Rocket Lake; Ice Lake-SP, Sapphire
             // Rapids, Emerald Rapids and Granite Rapids.
-            0x7d | 0x7e | 0x8c | 0x8d | 0xa7 | 0x6a | 0x6c | 0x8f | 0xcf | 0xad | 0xae => Some(&SUNNY_COVE_ON),
+            0x7d | 0x7e | 0x8c | 0x8d | 0xa7 | 0x6a | 0x6c | 0x8f | 0xcf | 0xad | 0xae => {
+                Some(Cores::One(&SUNNY_COVE_ON))
+            }
+            // Alder Lake, Raptor Lake, Meteor Lake, Lunar Lake and Arrow Lake.
+            0x97 | 0x9a | 0xb7 | 0xba | 0xbf | 0xaa | 0xac | 0xb5 | 0xbd | 0xc5 | 0xc6 => {
+                Some(Cores::Hybrid { p: &SUNNY_COVE_ON, e: &GRACEMONT_ON })
+            }
+            // Panther Lake's cores (Intel's list gives 0xd5 and 0xe5 the same).
+            0xcc | 0xd5 | 0xe5 => Some(Cores::Hybrid { p: &COUGAR_COVE, e: &DARKMONT }),
             _ => None,
         }
     }
@@ -91,14 +113,147 @@ impl fmt::Display for Processor {
     }
 }
 
-/// The branch event of this host's core. Runs and the doctor's counter
-/// check come after its cpu check, which refuses a host without one.
-fn branch_event() -> Result<u64> {
-    let processor = Processor::this();
-    match processor.core() {
-        Some(core) => Ok(core.branch_event),
-        None => bail!("seedvm does not know the branch event of this CPU ({processor})"),
+/// Where the kernel lists its PMUs, each a directory with its perf type.
+const PMU_DEVICES: &str = "/sys/bus/event_source/devices";
+
+/// A core PMU: its directory's name under PMU_DEVICES, and perf's type for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pmu {
+    pub name: &'static str,
+    type_: u32,
+}
+
+impl Pmu {
+    /// A generic hardware event (PERF_COUNT_HW_*) on this PMU: perf's
+    /// extended type in the config's top half, which picks one PMU of a
+    /// hybrid CPU (for "cpu" it is PERF_TYPE_RAW, which perf assumes anyway).
+    fn hardware(&self, event: u64) -> u64 {
+        u64::from(self.type_) << 32 | event
     }
+}
+
+/// Performance or efficient core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    P,
+    E,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HybridPmu {
+    kind: Kind,
+    pmu: Pmu,
+    cpus: Vec<usize>,
+}
+
+/// The kernel's core PMUs: "cpu" where the CPU has one kind of core, and on
+/// a hybrid CPU "cpu_core" and "cpu_atom", each counting on its own CPUs.
+#[derive(Debug, PartialEq, Eq)]
+enum CorePmus {
+    One(Pmu),
+    Hybrid(Vec<HybridPmu>),
+}
+
+fn read_pmu(root: &Path, name: &'static str) -> Result<Option<Pmu>> {
+    let path = root.join(name).join("type");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let type_ = text.trim().parse().with_context(|| format!("{}: not a PMU type", path.display()))?;
+            Ok(Some(Pmu { name, type_ }))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// A CPU list as sysfs writes one: "0-3,8,10-11".
+fn parse_cpus(text: &str) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in text.trim().split(',').filter(|p| !p.is_empty()) {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        cpus.extend(first.parse::<usize>().ok()?..=last.parse().ok()?);
+    }
+    Some(cpus)
+}
+
+fn core_pmus(root: &Path) -> Result<CorePmus> {
+    if let Some(cpu) = read_pmu(root, "cpu")? {
+        return Ok(CorePmus::One(cpu));
+    }
+    let mut hybrid = Vec::new();
+    for (name, kind) in [("cpu_core", Kind::P), ("cpu_atom", Kind::E)] {
+        if let Some(pmu) = read_pmu(root, name)? {
+            let path = root.join(name).join("cpus");
+            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            let cpus = parse_cpus(&text).with_context(|| format!("{}: not a CPU list", path.display()))?;
+            hybrid.push(HybridPmu { kind, pmu, cpus });
+        }
+    }
+    if hybrid.is_empty() {
+        bail!("this machine has no CPU performance counters the kernel can use (no core PMU in {})", root.display());
+    }
+    Ok(CorePmus::Hybrid(hybrid))
+}
+
+/// How the guest's branches are counted on one CPU: on which core PMU, as
+/// which kind of core (on a hybrid CPU).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Counting {
+    pub pmu: Pmu,
+    pub core: &'static Core,
+    pub kind: Option<Kind>,
+}
+
+impl fmt::Display for Counting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            None => write!(f, "a {} core", self.core.name),
+            Some(Kind::P) => write!(f, "a performance core ({})", self.core.name),
+            Some(Kind::E) => write!(f, "an efficient core ({})", self.core.name),
+        }
+    }
+}
+
+fn counting(cores: &Cores, pmus: CorePmus, cpu: usize) -> Result<Counting> {
+    match (cores, pmus) {
+        (Cores::One(core), CorePmus::One(pmu)) => Ok(Counting { pmu, core, kind: None }),
+        // A hybrid model with one kind of core on (its efficient cores
+        // turned off): the kernel gives it one PMU.
+        (Cores::Hybrid { p, .. }, CorePmus::One(pmu)) => Ok(Counting { pmu, core: p, kind: None }),
+        (Cores::Hybrid { p, e }, CorePmus::Hybrid(pmus)) => {
+            let listed: Vec<String> = pmus.iter().map(|h| format!("{} has {:?}", h.pmu.name, h.cpus)).collect();
+            let Some(h) = pmus.into_iter().find(|h| h.cpus.contains(&cpu)) else {
+                bail!("CPU {cpu} is on none of this CPU's core PMUs ({})", listed.join("; "));
+            };
+            let core = match h.kind {
+                Kind::P => p,
+                Kind::E => e,
+            };
+            Ok(Counting { pmu: h.pmu, core, kind: Some(h.kind) })
+        }
+        (Cores::One(_), CorePmus::Hybrid(_)) => {
+            bail!("the kernel has the PMUs of a hybrid CPU, and Intel's lists say this model is not one")
+        }
+    }
+}
+
+/// Why the guest's branches cannot be counted on a CPU.
+#[derive(Debug)]
+pub enum Uncountable {
+    /// The kernel has no core PMU.
+    NoCounters(anyhow::Error),
+    /// seedvm does not count on this CPU, or on this one of its cores.
+    Cpu(anyhow::Error),
+}
+
+/// How the guest's branches are counted on CPU `cpu` of this host.
+pub fn counting_on(cpu: usize) -> Result<Counting, Uncountable> {
+    let processor = Processor::this();
+    let cores = processor.cores().ok_or_else(|| {
+        Uncountable::Cpu(anyhow::anyhow!("seedvm does not know the branch event of this CPU ({processor})"))
+    })?;
+    let pmus = core_pmus(Path::new(PMU_DEVICES)).map_err(Uncountable::NoCounters)?;
+    counting(&cores, pmus, cpu).map_err(Uncountable::Cpu)
 }
 
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
@@ -247,24 +402,32 @@ pub enum Unavailable {
     Open(anyhow::Error),
     /// The count cannot be read from user space (RDPMC).
     UserRead(anyhow::Error),
+    /// seedvm does not count on this CPU, or on this one of its cores.
+    Cpu(anyhow::Error),
 }
 
 /// Whether this host lets seedvm count the guest's branches and read the
-/// count from user space (doctor.rs): opens and maps the event `open` does.
-pub fn check_user_read() -> Result<(), Unavailable> {
+/// count from user space on CPU `cpu` (doctor.rs): opens and maps the event
+/// `open` does.
+pub fn check_user_read(cpu: usize) -> Result<(), Unavailable> {
     let name = "retired conditional branches";
-    let file = open_guest_event(name, PERF_TYPE_RAW, branch_event().map_err(Unavailable::Open)?, NEVER, 0).map_err(
-        |e| match e.root_cause().downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) {
-            Some(libc::EACCES | libc::EPERM) => Unavailable::Denied(e),
-            _ => Unavailable::Open(e),
-        },
-    )?;
-    UserCounter::map(&file, name).map_err(Unavailable::UserRead)?;
+    let counting = counting_on(cpu).map_err(|e| match e {
+        Uncountable::NoCounters(e) => Unavailable::Open(e),
+        Uncountable::Cpu(e) => Unavailable::Cpu(e),
+    })?;
+    let file =
+        open_guest_event(name, counting.pmu.type_, counting.core.branch_event, NEVER, 0).map_err(|e| {
+            match e.root_cause().downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) {
+                Some(libc::EACCES | libc::EPERM) => Unavailable::Denied(e),
+                _ => Unavailable::Open(e),
+            }
+        })?;
+    UserCounter::map(&file, name, &counting.pmu).map_err(Unavailable::UserRead)?;
     Ok(())
 }
 
 impl UserCounter {
-    fn map(file: &File, name: &str) -> Result<Self> {
+    fn map(file: &File, name: &str, pmu: &Pmu) -> Result<Self> {
         // SAFETY: maps the event's first page read-only; perf allows that
         // page alone for any event. Drop unmaps it.
         let page =
@@ -277,8 +440,8 @@ impl UserCounter {
         let capabilities = unsafe { std::ptr::read_volatile(&(*counter.page).capabilities) };
         if capabilities & CAP_USER_RDPMC == 0 {
             bail!(
-                "the {name} counter cannot be read from user space (RDPMC); \
-                 /sys/bus/event_source/devices/cpu/rdpmc must not be 0"
+                "the {name} counter cannot be read from user space (RDPMC); {PMU_DEVICES}/{}/rdpmc must not be 0",
+                pmu.name
             );
         }
         Ok(counter)
@@ -339,8 +502,11 @@ pub struct GuestCounters {
 }
 
 impl GuestCounters {
-    pub fn open(base: Counts) -> Result<Self> {
-        let file = open_guest_event("retired conditional branches", PERF_TYPE_RAW, branch_event()?, NEVER, 0)?;
+    /// On the calling thread, which runs on CPU `cpu` only.
+    pub fn open(base: Counts, cpu: usize) -> Result<Self> {
+        let counting = counting_on(cpu).map_err(|(Uncountable::NoCounters(e) | Uncountable::Cpu(e))| e)?;
+        let name = "retired conditional branches";
+        let file = open_guest_event(name, counting.pmu.type_, counting.core.branch_event, NEVER, 0)?;
         let fd = file.as_raw_fd();
         // SAFETY: gettid has no preconditions.
         let owner = FOwnerEx { kind: F_OWNER_TID, pid: unsafe { libc::gettid() } };
@@ -353,12 +519,13 @@ impl GuestCounters {
                 return Err(std::io::Error::last_os_error()).context("routing the branch alarm's overflow to SIGIO");
             }
         }
-        let branches_user = UserCounter::map(&file, "retired conditional branches")?;
+        let branches_user = UserCounter::map(&file, name, &counting.pmu)?;
+        let instructions = counting.pmu.hardware(PERF_COUNT_HW_INSTRUCTIONS);
         Ok(GuestCounters {
             base,
             branches_user,
-            branches: Counter { file, name: "retired conditional branches" },
-            instructions: Counter::open("retired instructions", PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS)?,
+            branches: Counter { file, name },
+            instructions: Counter::open("retired instructions", PERF_TYPE_HARDWARE, instructions)?,
             armed: None,
         })
     }
@@ -437,15 +604,77 @@ mod tests {
         assert_eq!(fm("GenuineIntel", 0x0000_0f41), (0xf, 0x4)); // a Pentium 4
     }
 
+    fn cores(vendor: &str, eax: u32) -> Option<Cores> {
+        Processor::from_cpuid(vendor, eax).cores()
+    }
+
     #[test]
     fn each_core_counts_its_own_conditional_branch_event() {
-        let event = |vendor, eax| Processor::from_cpuid(vendor, eax).core().map(|c| c.branch_event);
-        assert_eq!(event("GenuineIntel", 0x0009_06ea), Some(0x01c4)); // i7-8750H
-        assert_eq!(event("GenuineIntel", 0x0005_0657), Some(0x01c4)); // Cascade Lake
-        assert_eq!(event("GenuineIntel", 0x0007_06e5), Some(0x11c4)); // Ice Lake
-        assert_eq!(event("GenuineIntel", 0x0008_06f8), Some(0x11c4)); // Sapphire Rapids
-        assert_eq!(event("GenuineIntel", 0x000a_06d1), Some(0x11c4)); // Granite Rapids
-        assert_eq!(event("GenuineIntel", 0x0009_0672), None); // Alder Lake, hybrid
-        assert_eq!(event("AuthenticAMD", 0x00a2_0f10), None);
+        let one = |eax| match cores("GenuineIntel", eax) {
+            Some(Cores::One(core)) => Some(core.branch_event),
+            _ => None,
+        };
+        assert_eq!(one(0x0009_06ea), Some(0x01c4)); // i7-8750H
+        assert_eq!(one(0x0005_0657), Some(0x01c4)); // Cascade Lake
+        assert_eq!(one(0x0007_06e5), Some(0x11c4)); // Ice Lake
+        assert_eq!(one(0x0008_06f8), Some(0x11c4)); // Sapphire Rapids
+        assert_eq!(one(0x000a_06d1), Some(0x11c4)); // Granite Rapids
+        let hybrid = |eax| match cores("GenuineIntel", eax) {
+            Some(Cores::Hybrid { p, e }) => Some((p.branch_event, e.branch_event)),
+            _ => None,
+        };
+        assert_eq!(hybrid(0x0009_0672), Some((0x11c4, 0x7ec4))); // Alder Lake
+        assert_eq!(hybrid(0x000b_06f1), Some((0x11c4, 0x7ec4))); // Raptor Lake
+        assert_eq!(hybrid(0x000c_06c0), Some((0x07c4, 0x07c4))); // Panther Lake
+        assert_eq!(cores("GenuineIntel", 0x0000_06e8), None); // a Core Duo
+        assert_eq!(cores("AuthenticAMD", 0x00a2_0f10), None);
+    }
+
+    /// A scratch PMU directory: (name, type, CPU list or "" for none).
+    fn pmus(test: &str, list: &[(&str, &str, &str)]) -> std::path::PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../target/test-scratch/pmus-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("software")).unwrap();
+        for (name, type_, cpus) in list {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("type"), format!("{type_}\n")).unwrap();
+            if !cpus.is_empty() {
+                std::fs::write(root.join(name).join("cpus"), format!("{cpus}\n")).unwrap();
+            }
+        }
+        root
+    }
+
+    #[test]
+    fn a_cpu_list_reads_as_sysfs_writes_it() {
+        assert_eq!(parse_cpus("0-3,8,10-11\n"), Some(vec![0, 1, 2, 3, 8, 10, 11]));
+        assert_eq!(parse_cpus("5"), Some(vec![5]));
+        assert_eq!(parse_cpus("0-x"), None);
+    }
+
+    #[test]
+    fn a_run_counts_on_the_pmu_and_with_the_event_of_its_cpus_kind_of_core() {
+        let skylake = Cores::One(&SKYLAKE);
+        let alder = Cores::Hybrid { p: &SUNNY_COVE_ON, e: &GRACEMONT_ON };
+        let one = core_pmus(&pmus("one", &[("cpu", "4", "")])).unwrap();
+        let c = counting(&skylake, one, 3).unwrap();
+        assert_eq!((c.pmu.type_, c.core.branch_event, c.kind), (4, 0x01c4, None));
+        assert_eq!(c.pmu.hardware(PERF_COUNT_HW_INSTRUCTIONS), 4 << 32 | 1);
+
+        let hybrid = pmus("hybrid", &[("cpu_core", "8", "0-11"), ("cpu_atom", "10", "12-19")]);
+        let c = counting(&alder, core_pmus(&hybrid).unwrap(), 4).unwrap();
+        assert_eq!((c.pmu.name, c.pmu.type_, c.core.branch_event, c.kind), ("cpu_core", 8, 0x11c4, Some(Kind::P)));
+        let c = counting(&alder, core_pmus(&hybrid).unwrap(), 15).unwrap();
+        assert_eq!((c.pmu.name, c.pmu.type_, c.core.branch_event, c.kind), ("cpu_atom", 10, 0x7ec4, Some(Kind::E)));
+        assert_eq!(c.pmu.hardware(PERF_COUNT_HW_INSTRUCTIONS), 10 << 32 | 1);
+        assert!(counting(&alder, core_pmus(&hybrid).unwrap(), 20).is_err());
+        assert!(counting(&skylake, core_pmus(&hybrid).unwrap(), 4).is_err());
+
+        // A hybrid model with its efficient cores off has one PMU.
+        let c = counting(&alder, core_pmus(&pmus("p-only", &[("cpu", "4", "")])).unwrap(), 2).unwrap();
+        assert_eq!((c.core.branch_event, c.kind), (0x11c4, None));
+
+        assert!(core_pmus(&pmus("none", &[])).is_err());
     }
 }

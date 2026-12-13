@@ -27,6 +27,32 @@ pub const OVERHEAD: u64 = 256 << 20;
 /// The largest XSAVE area seedvm's snapshots hold (KVM_GET_XSAVE's).
 const XSAVE_MAX: i32 = 4096;
 
+/// How the guest is kept from a PMU of its own, whose counters would be the
+/// host's (vmm.rs): the guest's CPU has none (cpuid.rs), and KVM must not
+/// emulate one either.
+pub enum GuestPmu {
+    /// KVM would give the guest a virtual PMU: seedvm turns it off
+    /// (KVM_CAP_PMU_CAPABILITY).
+    Disable,
+    /// KVM gives no guest a PMU: its PMU support is off (kvm.enable_pmu=N),
+    /// as KVM turns it off itself on hybrid CPUs and where the host has no
+    /// counters.
+    Absent,
+}
+
+pub fn guest_pmu(kvm: &Kvm) -> Result<GuestPmu, Problem> {
+    if kvm.check_extension_raw(KVM_CAP_PMU_CAPABILITY.into()) & KVM_PMU_CAP_DISABLE as i32 != 0 {
+        return Ok(GuestPmu::Disable);
+    }
+    match fs::read_to_string("/sys/module/kvm/parameters/enable_pmu") {
+        Ok(on) if on.trim() == "N" => Ok(GuestPmu::Absent),
+        _ => Err(problem(
+            "KVM cannot turn off the guest's virtual PMU (KVM_CAP_PMU_CAPABILITY)",
+            "run a Linux kernel from 6.1 on",
+        )),
+    }
+}
+
 /// A failed check: what is wrong, and what fixes it.
 #[derive(Debug)]
 pub struct Problem {
@@ -61,20 +87,7 @@ pub fn kvm_capabilities(kvm: &Kvm) -> Result<(), Problem> {
             return Err(problem(format!("KVM lacks {name}"), format!("run a Linux kernel from {since} on")));
         }
     }
-    if kvm.check_extension_raw(KVM_CAP_PMU_CAPABILITY.into()) & KVM_PMU_CAP_DISABLE as i32 == 0 {
-        return Err(problem(
-            "KVM cannot hide the PMU from the guest (KVM_CAP_PMU_CAPABILITY)",
-            match hypervisor() {
-                // KVM's PMU support is off where the machine has no counters.
-                Some(_) => format!(
-                    "{HOST_CPU}, which has the host's counters, and keep KVM's PMU support on here (kvm.enable_pmu=1)"
-                ),
-                None => "run a Linux kernel whose KVM has KVM_CAP_PMU_CAPABILITY, with its PMU support on \
-                         (kvm.enable_pmu=1)"
-                    .to_string(),
-            },
-        ));
-    }
+    guest_pmu(kvm)?;
     let missing = cpuid::missing(kvm)
         .map_err(|e| problem(format!("{e:#}"), "check that KVM works on this host (dmesg | grep -i kvm)"))?;
     if !missing.is_empty() {
@@ -135,10 +148,14 @@ fn kvm() -> Outcome {
         _ => problem(format!("cannot open /dev/kvm: {e}"), "check that KVM works on this host (dmesg | grep -i kvm)"),
     })?;
     kvm_capabilities(&kvm)?;
-    Ok(format!("/dev/kvm opens, KVM API version {}, with what seedvm needs", kvm.get_api_version()))
+    let pmu = match guest_pmu(&kvm)? {
+        GuestPmu::Disable => "",
+        GuestPmu::Absent => " (its PMU support is off, so guests have no PMU)",
+    };
+    Ok(format!("/dev/kvm opens, KVM API version {}, with what seedvm needs{pmu}", kvm.get_api_version()))
 }
 
-/// The CPU model, whose kind of core decides the branch event
+/// The CPU model, whose kinds of core decide the branch event
 /// (counters.rs), and that the run may go on `run_on` (--cpu, or the CPU
 /// this process is on). In a VM the model is the one the VM shows.
 fn cpu(run_on: usize) -> Outcome {
@@ -148,10 +165,9 @@ fn cpu(run_on: usize) -> Outcome {
         Some(hypervisor) => format!("{processor}, in a VM ({hypervisor})"),
         None => processor.to_string(),
     };
-    let Some(core) = processor.core() else {
-        let supported = "an Intel CPU with a Skylake core or a later one that is not hybrid (Skylake to Comet Lake, \
-                         Ice Lake, Tiger Lake, Rocket Lake, and Xeon from Skylake-SP to Granite Rapids); hybrid \
-                         Intel CPUs (Alder Lake on) and AMD are not supported yet";
+    if processor.cores().is_none() {
+        let supported = "an Intel CPU with a Skylake core or a later one (Core from Skylake to Panther Lake, Xeon \
+                         from Skylake-SP to Granite Rapids); AMD is not supported yet";
         return Err(problem(
             format!("this CPU ({found}) is not one seedvm supports"),
             match hypervisor {
@@ -159,7 +175,7 @@ fn cpu(run_on: usize) -> Outcome {
                 None => format!("run on {supported}"),
             },
         ));
-    };
+    }
     let allowed = crate::vmm::allowed_cpus()
         .map_err(|e| problem(format!("{e:#}"), "check this process's CPU affinity (taskset -pc $$)"))?;
     if !allowed.contains(&run_on) {
@@ -168,14 +184,18 @@ fn cpu(run_on: usize) -> Outcome {
             "give --cpu a CPU it may use (taskset -pc $$ lists them), or leave --cpu out",
         ));
     }
-    Ok(format!("{found}, a {} core; the run goes on CPU {run_on}", core.name))
+    // The counter check says why a CPU cannot count.
+    Ok(match counters::counting_on(run_on) {
+        Ok(counting) => format!("{found}; the run goes on CPU {run_on}, {counting}"),
+        Err(_) => format!("{found}; the run goes on CPU {run_on}"),
+    })
 }
 
 /// Counting the guest's branches and reading the count from user space: the
 /// open decides, whatever kernel.perf_event_paranoid says (root and
 /// CAP_PERFMON pass it).
-fn counter() -> Outcome {
-    counters::check_user_read().map_err(|e| match e {
+fn counter(run_on: usize) -> Outcome {
+    counters::check_user_read(run_on).map_err(|e| match e {
         Unavailable::Denied(e) => problem(
             format!("{e:#}"),
             "sudo sysctl -w kernel.perf_event_paranoid=1, or give seedvm CAP_PERFMON \
@@ -192,8 +212,9 @@ fn counter() -> Outcome {
             },
         ),
         Unavailable::UserRead(e) => {
-            problem(format!("{e:#}"), "echo 1 | sudo tee /sys/bus/event_source/devices/cpu/rdpmc")
+            problem(format!("{e:#}"), "echo 1 | sudo tee /sys/bus/event_source/devices/cpu*/rdpmc")
         }
+        Unavailable::Cpu(e) => problem(format!("{e:#}"), "give --cpu a CPU of a kind seedvm counts on"),
     })?;
     Ok("the guest's branches count, and the count reads from user space (RDPMC)".to_string())
 }
@@ -326,7 +347,8 @@ fn memory(guest: u64) -> Outcome {
 /// guest kernel and (for a boot) the initramfs a run would use, and (for a
 /// boot) free memory for a guest of `guest_memory` bytes.
 pub fn checks(kernel_path: &Path, run_on: usize, boot: Option<(&Path, u64)>) -> Vec<(&'static str, Outcome)> {
-    let mut all = vec![("kvm", kvm()), ("cpu", cpu(run_on)), ("counter", counter()), ("kernel", kernel(kernel_path))];
+    let mut all =
+        vec![("kvm", kvm()), ("cpu", cpu(run_on)), ("counter", counter(run_on)), ("kernel", kernel(kernel_path))];
     if let Some((initramfs_path, guest_memory)) = boot {
         all.push(("initramfs", initramfs(initramfs_path)));
         all.push(("memory", memory(guest_memory)));

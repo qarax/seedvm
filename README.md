@@ -35,12 +35,15 @@ loopback).
 ## Requirements
 
 - A Linux host with `/dev/kvm` and an Intel CPU with a Skylake core or a later
-  one that is not hybrid: Skylake, Kaby Lake, Coffee Lake, Comet Lake, Ice
-  Lake, Tiger Lake and Rocket Lake, and Xeon from Skylake-SP to Granite
-  Rapids. seedvm counts each one's retired conditional branches by the event
-  Intel's event lists give it; only an i7-8750H has been tested, and
-  `scripts/check.sh` is the test for another. Hybrid Intel CPUs (Alder Lake
-  on) and AMD are not supported yet. Its KVM must offer every feature
+  one: Core from Skylake to Panther Lake (Kaby Lake, Coffee Lake, Comet Lake,
+  Ice Lake, Tiger Lake, Rocket Lake, and the hybrid Alder Lake, Raptor Lake,
+  Meteor Lake, Lunar Lake and Arrow Lake between), and Xeon from Skylake-SP to
+  Granite Rapids. seedvm counts each kind of core's retired conditional
+  branches by the event Intel's event lists give it; on a hybrid CPU, the
+  kind `--cpu` names, performance or efficient core (a run on one kind is not
+  the same run on the other). Only an i7-8750H has been tested, and
+  `scripts/check.sh` is the test for another. AMD is not supported yet. Its
+  KVM must offer every feature
   of the guest's CPU (see [The guest's CPU](#the-guests-cpu)). The host may be
   a virtual machine on such a CPU, a KubeVirt VM for one (see
   [In a virtual machine](#in-a-virtual-machine)).

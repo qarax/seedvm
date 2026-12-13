@@ -12,7 +12,8 @@
 # image in /boot) on this machine's CPU (-cpu host, which is what libvirt's
 # and KubeVirt's host-passthrough asks QEMU for; NESTED_QEMU_CPU names
 # another, such as Skylake-Client-v4,pmu=on), with NESTED_CPUS CPUs
-# (default 4) and NESTED_MEMORY MiB (default 4096). Its root is this
+# (default 4) and NESTED_MEMORY MiB (default 4096), and NESTED_APPEND added
+# to its kernel command line (kvm.enable_pmu=0, say). Its root is this
 # machine's, read-only over 9p, so it has the same programs and this
 # repository at the same path, and its root user reads what you can read;
 # only out/nested/ is writable from it. Everything lands there, the verdicts
@@ -139,7 +140,7 @@ if [ $runs -gt 0 ]; then
 fi
 EOF
 qemu-system-x86_64 -machine q35,accel=kvm -cpu "${NESTED_QEMU_CPU:-host}" -smp "${NESTED_CPUS:-4}" -m "${NESTED_MEMORY:-4096}" \
-	-kernel "$image" -initrd "$out/initramfs.cpio.gz" -append "console=ttyS0 panic=-1 quiet nested.out=$out" \
+	-kernel "$image" -initrd "$out/initramfs.cpio.gz" -append "console=ttyS0 panic=-1 quiet nested.out=$out ${NESTED_APPEND:-}" \
 	-fsdev local,id=root,path=/,security_model=none,readonly=on -device virtio-9p-pci,fsdev=root,mount_tag=hostroot \
 	-fsdev local,id=out,path="$out",security_model=none -device virtio-9p-pci,fsdev=out,mount_tag=nestedout \
 	-nic none -display none -monitor none -no-reboot -serial "file:$out/vm.console"
