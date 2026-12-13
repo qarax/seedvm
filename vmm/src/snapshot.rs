@@ -172,10 +172,17 @@ impl VcpuState {
             bail!("KVM cannot read MSR {:#x}, which the guest may use", entries[read].index);
         }
         let msrs = msrs.as_slice().to_vec();
+        let mut xsave = vcpu.get_xsave().context("KVM_GET_XSAVE")?;
+        // Bytes 464 to 511 of the legacy area are software's: XSAVE and
+        // FXSAVE leave them alone, so the guest never sees them, and the host
+        // kernel puts its own XSAVE features there (as it does for ptrace),
+        // which differ between hosts. Zeroed, the same guest state gives the
+        // same snapshot on every host.
+        xsave.region[464 / 4..512 / 4].fill(0);
         Ok(VcpuState {
             regs: vcpu.get_regs().context("KVM_GET_REGS")?,
             sregs: vcpu.get_sregs().context("KVM_GET_SREGS")?,
-            xsave: vcpu.get_xsave().context("KVM_GET_XSAVE")?,
+            xsave,
             xcrs: vcpu.get_xcrs().context("KVM_GET_XCRS")?,
             msrs,
             debugregs: vcpu.get_debug_regs().context("KVM_GET_DEBUGREGS")?,

@@ -36,8 +36,9 @@ loopback).
 
 - A Linux host with `/dev/kvm` and an Intel CPU of the Skylake family (Skylake,
   Kaby Lake, Coffee Lake, Comet Lake). Only an i7-8750H has been tested. Newer
-  Intel CPUs and AMD are not supported yet. The host may be a virtual machine
-  on such a CPU, a KubeVirt VM for one (see
+  Intel CPUs and AMD are not supported yet. Its KVM must offer every feature
+  of the guest's CPU (see [The guest's CPU](#the-guests-cpu)). The host may be
+  a virtual machine on such a CPU, a KubeVirt VM for one (see
   [In a virtual machine](#in-a-virtual-machine)).
 - Permission to count guest kernel events (or CAP_PERFMON):
 
@@ -239,7 +240,7 @@ everything the command needs. Layers compressed with zstd are not read yet.
     target/release/seedvm doctor
 
 checks that this host can run seedvm: `/dev/kvm` and the KVM features seedvm
-uses, the CPU model and the core a run goes on (`--cpu` for a run, else the
+uses (every feature of the guest's CPU among them), the CPU model and the core a run goes on (`--cpu` for a run, else the
 one seedvm starts on), that this process may count the guest's branches
 (`kernel.perf_event_paranoid` at 1 or less, or CAP_PERFMON) and read the count
 from user space (RDPMC), the guest kernel and initramfs a run would use
@@ -258,6 +259,32 @@ initramfs and memory ones, which its snapshot settles) and stop at the first
 failure with the same words, as an error. In a virtual machine, the `cpu`
 check says so, and what fixes a failure there is the VM's definition.
 
+## The guest's CPU
+
+The guest sees a CPU of seedvm's own, the same on every host: an Intel CPU
+with the i7-8750H's family, model and stepping (6, 0x9e, 10) and its caches
+and TLBs, with the x86-64-v3 features (AVX2, BMI1 and BMI2, FMA, MOVBE and
+the rest) and those Intel Core processors add from Skylake on (ADX, SMAP,
+CLFLUSHOPT, XSAVES and others); `vmm/src/cpuid.rs` lists every one. It has
+39 physical address bits, no AVX-512, TSX, MPX or speculation controls, and
+nothing that would show the guest host time, host randomness or the host's
+counters (no TSC, RDRAND or PMU).
+
+Programs act on what CPUID says: the kernel patches itself by it, and glibc
+picks its string functions and sizes its copies by it. Each choice changes
+how many branches a program takes, and virtual time counts branches, so with
+the host's CPUID a seed's run would depend on the host's CPU model, its
+microcode and any hypervisor in between. With seedvm's it does not: in a VM
+on the i7-8750H that shows seedvm another CPU (QEMU's Skylake-Client-v4
+model, see [In a virtual machine](#in-a-virtual-machine)), a seed gives the
+run it gives on the machine, and their snapshots are byte-identical.
+
+A host whose KVM cannot offer one of these features is refused, and the
+doctor's `kvm` check names each one it lacks. Whether two different physical
+CPUs give the same run has not been tried yet. The guest's instructions still
+run on the host's CPU, so results the architecture leaves undefined (some
+flags after some instructions) are the host's.
+
 ## In a virtual machine
 
 seedvm runs in a KVM guest as it does on the machine under it. Nested
@@ -275,26 +302,24 @@ The VM must have its host's CPU, not a named model:
 | libvirt | `<cpu mode='host-passthrough'/>` |
 | KubeVirt | `spec.domain.cpu.model: host-passthrough` |
 
-A named model comes without a PMU. KubeVirt's default (`host-model`) is one,
-KubeVirt has no setting that adds a PMU, and it takes the PMU from a realtime
-VM (`spec.domain.cpu.realtime`). The host needs a CPU seedvm supports and a
+A named model comes without a PMU or VT-x, and may lack features of the
+guest's CPU (see [The guest's CPU](#the-guests-cpu)). QEMU can add them: on
+the tested machine, `-cpu Skylake-Client-v4,pmu=on,+vmx,+ss,+zero-fcs-fds,+clflushopt,+pdpe1gb`
+works. KubeVirt's default (`host-model`) is a named model, KubeVirt has no
+setting that adds a PMU, and it takes the PMU from a realtime VM
+(`spec.domain.cpu.realtime`). The host needs a CPU seedvm supports and a
 KVM that runs nested guests (`/sys/module/kvm_intel/parameters/nested` reads
 `Y`) with its PMU support on (`kvm.enable_pmu`, the default). In the VM
 seedvm needs what it needs on a machine, and `seedvm doctor` names what is
 missing, the VM's setting included.
 
 What was tested is a QEMU guest on the i7-8750H with Linux 7.3 at both
-levels, which is what a KubeVirt VM is; KubeVirt itself was not. Two things
-follow from how the guest gets its CPU:
-
-- The guest's CPU features are what the KVM under seedvm offers, less what
-  seedvm hides. Another CPU model, or another kernel in the VM or on its
-  host, can offer other features, and then a seed's run in the VM is not its
-  run on the machine (each still repeats exactly where it is). The same CPU
-  and kernels give the same run.
-- seedvm cannot see a counter the host took away from the VM (on a machine
-  it can, and stops). Runs that disagree show it: `explore --repeat 2`
-  lists them as `nondeterministic`.
+levels, which is what a KubeVirt VM is, once with `-cpu host` and once with
+the named model above (`NESTED_QEMU_CPU` in `scripts/nested.sh`); KubeVirt
+itself was not. The guest's CPU is seedvm's whatever CPU the VM has, so both
+gave the machine's run. seedvm cannot see a counter the host took away from
+the VM (on a machine it can, and stops). Runs that disagree show it:
+`explore --repeat 2` lists them as `nondeterministic`.
 
 A run costs more in a VM. Every return from the guest to seedvm passes
 through the hypervisor below, and on a CPU without VMCS shadowing (the
@@ -385,10 +410,11 @@ continuation; another seed gives another one:
 A snapshot is a directory holding guest memory (a sparse file), the disk
 overlay if the run has a disk, and a small state file. Resuming never modifies
 it, and a run with a disk is resumed with `--disk` and the same base image. A
-snapshot only resumes with the kernel image, disk image and guest CPU features
-it was taken with; anything else is refused with a message saying what
-differs. A machine and a VM on it give the guest the same features, so each
-resumes the other's snapshots. It
+snapshot only resumes with the kernel image and disk image it was taken with;
+anything else is refused with a message saying what differs. The guest's CPU
+is the same on every host (see [The guest's CPU](#the-guests-cpu)), so a
+machine and a VM on it resume each other's snapshots, whatever CPU the VM
+has. It
 carries the run's timer slack, so a resume cannot change it. A resume checks
 the memory file against its hash before the guest runs, reading only the pages
 the file stores, on several cores, and then maps it, so guest RAM is read in
@@ -535,10 +561,10 @@ Record both runs with `--log`, then:
   snapshots. A disk request completes inside the exit that submits it.
 - **Unknown means stop.** An I/O port, MSR or exit the VMM has not been taught
   about ends the run with an error naming it.
-- **The guest's caches are seedvm's.** The caches and TLBs the guest's CPUID
-  describes are fixed (the i7-8750H's), not the host's: a hypervisor above
-  seedvm makes up its own, and programs act on them (glibc sizes its memory
-  copies by them).
+- **The guest's CPU is seedvm's.** Its CPUID is a constant, not the host's
+  (see [The guest's CPU](#the-guests-cpu)): programs act on it, and the
+  host's would tie a run to the host's CPU model and microcode and to any
+  hypervisor above seedvm.
 
 ## Guest kernel
 
@@ -603,9 +629,8 @@ hours.
   take about 1.8 µs: an IBPB before every return to user space (VMSCAPE), the
   L1 data cache flush on entering the guest (L1TF), and page-table isolation.
   A host without them runs stops and exits about 30% faster.
-- Snapshots are tied to the kernel image, the disk image and the CPU features
-  the host's KVM offers the guest, so in practice to the host's CPU model and
-  kernel.
+- Snapshots are tied to the kernel image and the disk image. One taken on one
+  physical CPU model has not yet been resumed on another.
 - Virtual time comes from one hardware counter. On the tested CPU, two
   counters on the same event were seen to disagree by a branch at certain
   points of guest code, so a run could count differently on a host where

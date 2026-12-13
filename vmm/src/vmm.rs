@@ -522,7 +522,7 @@ fn create_vm(kernel: &[u8], memory: GuestMemoryMmap, disk: Option<block::BaseIma
     vm.set_tss_address(TSS_ADDR).context("KVM_SET_TSS_ADDR")?;
     boot::register_memory(&vm, &memory)?;
     let vcpu = vm.create_vcpu(0).context("KVM_CREATE_VCPU")?;
-    let cpuid = cpuid::guest_cpuid(&kvm)?;
+    let cpuid = cpuid::guest_cpuid();
     vcpu.set_cpuid2(&cpuid).context("KVM_SET_CPUID2")?;
     let identity = Identity::new(kernel, &cpuid, boot::memory_size(&memory), disk);
     Ok(Vm { _kvm: kvm, _vm: vm, vcpu, memory, identity })

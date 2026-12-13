@@ -54,14 +54,15 @@ const DECISIONS: &[Decision] = &[
     Decision { index: 0x1b, name: "IA32_APIC_BASE", read: Rule::Fault, write: Rule::Fault },
     // KVM's per-vCPU software value (0: nothing locked or enabled).
     kvm(0x3a, "IA32_FEATURE_CONTROL"),
-    // Speculation control: guest state.
-    kvm(0x48, "IA32_SPEC_CTRL"),
+    // The guest's CPU has no speculation controls (cpuid.rs): #GP, as on a
+    // CPU without them.
+    Decision { index: 0x48, name: "IA32_SPEC_CTRL", read: Rule::Fault, write: Rule::Fault },
     // Microcode revision: KVM returns a fixed per-vCPU value and drops guest
     // writes (Linux writes 0, runs CPUID, then reads it).
     kvm(0x8b, "IA32_BIOS_SIGN_ID"),
-    // Read-only, fixed at vCPU creation from what the host CPU is not
-    // vulnerable to.
-    kvm(0x10a, "IA32_ARCH_CAPABILITIES"),
+    // KVM fixes it from what the host CPU is not vulnerable to, and the
+    // guest's CPU does not have it (cpuid.rs): #GP.
+    Decision { index: 0x10a, name: "IA32_ARCH_CAPABILITIES", read: Rule::Fault, write: Rule::Fault },
     // Read-only KVM software value (advertises CPUID faulting).
     kvm(0xce, "MSR_PLATFORM_INFO"),
     // KVM's software CPUID-faulting switch.

@@ -11,6 +11,7 @@ use kvm_bindings::{KVM_CAP_PMU_CAPABILITY, KVM_PMU_CAP_DISABLE};
 use kvm_ioctls::{Cap, Kvm};
 
 use crate::counters::{self, Unavailable};
+use crate::cpuid;
 use crate::report::Json;
 use crate::symbols;
 
@@ -76,6 +77,18 @@ pub fn kvm_capabilities(kvm: &Kvm) -> Result<(), Problem> {
                 None => "run a Linux kernel whose KVM has KVM_CAP_PMU_CAPABILITY, with its PMU support on \
                          (kvm.enable_pmu=1)"
                     .to_string(),
+            },
+        ));
+    }
+    let missing = cpuid::missing(kvm)
+        .map_err(|e| problem(format!("{e:#}"), "check that KVM works on this host (dmesg | grep -i kvm)"))?;
+    if !missing.is_empty() {
+        return Err(problem(
+            format!("KVM here cannot give the guest seedvm's CPU, which has {}", missing.join(", ")),
+            match hypervisor() {
+                // A named CPU model offers less than the host has.
+                Some(_) => HOST_CPU.to_string(),
+                None => "run on an Intel Core processor from Skylake on".to_string(),
             },
         ));
     }
