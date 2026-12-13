@@ -8,10 +8,10 @@
 # HOST is an ssh destination (user@address, or a Host from ~/.ssh/config, the
 # place for a port or a key; REMOTE_SSH adds ssh options) running Linux on a
 # CPU seedvm supports, with bash, jq and python3. Nothing is built or
-# installed there: this machine's seedvm, guest kernel, initramfs, root image
-# and scripts go to ~/seedvm-remote on HOST, which is removed once the results
-# are back in out/remote/ (the verdicts in out/remote/report.txt). If
-# kernel.perf_event_paranoid is above 1 there, or /dev/kvm is not writable,
+# installed there: this machine's seedvm, guest kernel, initramfs, root image,
+# scripts and examples go to ~/seedvm-remote on HOST, which is removed once
+# the results are back in out/remote/ (the verdicts in out/remote/report.txt).
+# If kernel.perf_event_paranoid is above 1 there, or /dev/kvm is not writable,
 # the job fixes that with sudo -n (the second by joining the kvm group).
 #
 #   1. The doctor's checks pass there.
@@ -54,7 +54,7 @@ bundle=$out/bundle
 mkdir -p "$bundle/target/release" "$bundle/out"
 cp "$vmm" "$bundle/target/release/"
 cp "$kernel" "$initramfs" "$bundle/out/"
-cp -r "$repo/scripts" "$bundle/"
+cp -r "$repo/scripts" "$repo/examples" "$bundle/"
 cp -r "$out/here-snaps" "$bundle/"
 if [ "$mode" = full ]; then
 	cp --sparse=always "$rootfs" "$rootfs.index" "$rootfs.config" "$bundle/out/"
