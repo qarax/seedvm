@@ -605,6 +605,14 @@ if an exception entry path could escape the VMM's single-stepping.
     scripts/workloads.sh         # runs the real-software workloads many times and checks they are identical
     scripts/soak.sh              # long runs, to catch rare counter errors
     scripts/nested.sh            # the same run on this machine and in a VM on it
+    scripts/remote.sh HOST       # the same run on this machine and on another, over ssh
+
+`scripts/remote.sh` is the test for a CPU this machine is not: it copies the
+built VMM, guest and root image to HOST (any ssh destination with bash, jq and
+python3; nothing is built there), runs the doctor, a seed and the quick
+acceptance scripts there, resumes each machine's snapshot on the other, and
+removes its copy again (`quick` as a second argument skips the acceptance
+scripts).
 
 Run `scripts/check.sh` after every change; it takes about six minutes on a
 six-core laptop. Run the three scripts at their defaults (about 25 minutes)

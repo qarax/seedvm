@@ -6,7 +6,8 @@
 #                                     default 20; PERTURBED, default 2)
 #
 # Needs what experiment.sh needs. Everything lands in out/workloads/, the
-# verdicts in out/workloads/report.txt.
+# verdicts in out/workloads/report.txt. With ROOTFS_PREBUILT set, out/rootfs.ext4
+# is used as it is, built elsewhere (remote.sh), and step 0 is skipped.
 #
 #   0. The root image is built twice (rootfs/build.sh); the builds must be
 #      byte-identical.
@@ -52,15 +53,20 @@ workloads=(sqlite:512 postgres:1024 etcd:1536 python:512)
 say "seedvm workloads, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu"
 
 # 0.
-"$repo/rootfs/build.sh" >/dev/null
-first=$(sha256sum <"$rootfs" | cut -d' ' -f1)
-"$repo/rootfs/build.sh" >/dev/null
-second=$(sha256sum <"$rootfs" | cut -d' ' -f1)
 say ""
-if [ "$first" = "$second" ]; then
-	say "0. two builds of the root image are byte-identical ($first)"
+if [ -n "${ROOTFS_PREBUILT:-}" ]; then
+	second=$(sha256sum <"$rootfs" | cut -d' ' -f1)
+	say "0. the root image as built elsewhere ($second), not rebuilt"
 else
-	fail "two builds of the root image differ ($first, $second)"
+	"$repo/rootfs/build.sh" >/dev/null
+	first=$(sha256sum <"$rootfs" | cut -d' ' -f1)
+	"$repo/rootfs/build.sh" >/dev/null
+	second=$(sha256sum <"$rootfs" | cut -d' ' -f1)
+	if [ "$first" = "$second" ]; then
+		say "0. two builds of the root image are byte-identical ($first)"
+	else
+		fail "two builds of the root image differ ($first, $second)"
+	fi
 fi
 say "kernel $(sha256sum <"$kernel" | cut -c1-16), initramfs $(sha256sum <"$initramfs" | cut -c1-16), root image ${second:0:16}"
 
