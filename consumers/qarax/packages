@@ -1,0 +1,8 @@
+# The packages qarax's tests run, over the root image's (rootfs/resolve.py
+# consumers/qarax pins them in consumers/qarax/lock).
+openssl      # scripts/gen-node-tls.sh makes the nodes' certificates
+e2fsprogs    # mke2fs
+cpio         # GNU cpio unpacks the initramfs qarax-node makes
+tar          # GNU tar: --zstd and --numeric-owner
+zstd
+erofs-utils  # mkfs.erofs, dump.erofs, fsck.erofs

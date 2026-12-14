@@ -488,6 +488,27 @@ that all of them fit in free memory together: without `--jobs` it runs fewer
 at once if they do not, and an explicit `--jobs` that does not fit is refused,
 saying how many would.
 
+## A project's test suite: qarax
+
+`consumers/` holds harnesses that run another project's tests under seedvm,
+so that a test that fails only now and then fails under particular seeds, and
+under those every time. The first is for qarax, a control plane in Rust on
+PostgreSQL:
+
+    consumers/qarax/build.sh ../qarax     # its tests, built there, over the root image -> out/qarax/qarax.ext4
+    consumers/qarax/explore.sh 1..24 3    # the whole suite once per seed, three runs at a time
+
+`build.sh` builds the checkout's tests as static musl binaries and puts them
+over the root image with the tools they run (`consumers/qarax/packages`,
+pinned in its lock by `python3 -I rootfs/resolve.py consumers/qarax`) and the
+checkout's own files, at the checkout's path: the tests find files by the
+paths they were built at. So the checkout cannot be under /tmp or /run, which
+the guest mounts afresh. In the guest, `guest.sh` starts PostgreSQL and runs
+each test binary, four tests at a time, so the seed decides how they
+interleave. `explore.sh` reports each test that failed and the seeds it failed
+under, and how to rerun one. It skips the tests `consumers/qarax/skip` lists,
+each for something the guest does not have.
+
 ## For scripts and agents
 
 Nothing seedvm reports needs a person to read it: a run's verdict is its exit
@@ -666,6 +687,7 @@ hours.
 | `rootfs/` | The root filesystem: package list and lock, build script, workloads. |
 | `scripts/` | Initramfs build and the test scripts. |
 | `examples/` | A deliberately flaky program, for explore (the loop above, and `workloads.sh`). |
+| `consumers/` | Harnesses that run other projects' test suites under seedvm: qarax. |
 
 ## Licence
 

@@ -1,0 +1,11 @@
+# The tests consumers/qarax/explore.sh skips (libtest --skip filters): each
+# needs something the guest does not have, which no fault of qarax's.
+stop_vm_lets_the_guest_power_off_before_forcing_it  # its stand-in needs a sleep that ignores argv[0]; busybox and Alpine's coreutils go by it
+image_boot_needs_erofs_utils_1_9_4_or_later  # runs a #! script: the guest kernel has no BINFMT_SCRIPT
+vmm::memory::tests::an_api_socket_leads_to_the_process_listening_on_it  # reads HugetlbPages: no HUGETLB_PAGE
+vmm::memory::tests::the_pages_a_process_touched_of_a_file_it_maps  # reads /proc/PID/pagemap: no PROC_PAGE_MONITOR
+# Merging layers with mkfs.erofs needs erofs-utils 1.9.4; Alpine 3.24 has 1.9.1.
+erofs::tests::flattening_applies_each_layer_over_the_ones_below
+erofs::tests::flattening_is_deterministic_across_builds
+erofs::tests::validate_erofs_guest_command_runs_real_dump_erofs_with_usrmerge_symlinks
+erofs::tests::zstd_layer_flattens_into_valid_erofs_image
