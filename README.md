@@ -670,8 +670,8 @@ hours.
   take about 1.8 µs: an IBPB before every return to user space (VMSCAPE), the
   L1 data cache flush on entering the guest (L1TF), and page-table isolation.
   A host without them runs stops and exits about 30% faster.
-- Snapshots are tied to the kernel image and the disk image. One taken on one
-  physical CPU model has not yet been resumed on another.
+- Snapshots are tied to the kernel image and the disk image (not to the CPU:
+  the i7-8750H and the Xeon 8488C resume each other's).
 - Virtual time comes from one hardware counter. On the tested CPU, two
   counters on the same event were seen to disagree by a branch at certain
   points of guest code, so a run could count differently on a host where
