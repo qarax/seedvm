@@ -388,7 +388,7 @@ guest given no more memory than it needs lets more run at once.
 | `--image IMAGE` | An imported image (`seedvm image import`) as the disk, with its configuration: without a command, the image's own runs. |
 | `--cpu N` | Host core to pin the guest to (default: the one seedvm starts on, which its affinity mask allows; results are the same on every core). |
 | `--timer-slack DURATION` | How late a timer interrupt may come, in virtual time (default 1 ms, at most 1 s). 0 makes every timer deadline an exact stop. Part of the run: a resume continues with its snapshot's. |
-| `--snapshot-at B,...` | Stop at these branch counts (on run or resume: a snapshot carries none). |
+| `--snapshot-at B,...` | Stop at these branch counts (on run or resume: a snapshot carries none); given more than once, at all of them. |
 | `--snapshots DIR` | Save a snapshot at each of those stops, in `DIR/<branch count>`. |
 | `--stalls SEED:GAP:MAX_NS` | Inject stalls about every `GAP` branches, each up to `MAX_NS` of virtual time, chosen by `SEED`. |
 | `--probe-gap N` | Stop about every `N` branches and record the registers. Injects nothing; used to test exact stops. |

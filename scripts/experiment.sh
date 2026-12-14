@@ -183,7 +183,12 @@ boot g0 1 --append seedvm.scale=0 --log "$out/g0.log"
 console_at=$("$vmm" console "$out/g0.log" "$out/g0.serial" | awk -F'\t' 'NR == 1 { print $1 }')
 rm -f "$out/g0.log"
 # Snapshot stops without --snapshots only stop.
-boot g1 1 --append seedvm.scale=0 --snapshot-at "$(seq 128 128 "$console_at" | paste -sd,)"
+# In parts of 4096: the whole list is longer than one argument may be.
+stops=()
+while read -r part; do
+	stops+=(--snapshot-at "$part")
+done < <(seq 128 128 "$console_at" | xargs -n 4096 | tr ' ' ,)
+boot g1 1 --append seedvm.scale=0 "${stops[@]}"
 row g0 >"$out/g.tsv"
 row g1 >>"$out/g.tsv"
 say ""

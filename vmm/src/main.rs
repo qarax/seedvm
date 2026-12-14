@@ -37,11 +37,11 @@ use crate::schedule::StallPlan;
 const USAGE: &str = "usage:
   seedvm run [--kernel VMLINUX] [--initramfs CPIO] --seed N [--memory MIB] [--disk IMAGE | --image IMAGE] [--cpu N]
             [--timer-slack DURATION] [--max-virtual-time DURATION] [--probe-gap BRANCHES]
-            [--snapshot-at BRANCH,...] [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
+            [--snapshot-at BRANCH,...]... [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
             [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
             [--stderr FILE] [--append ARGS] [--env KEY=VALUE]... [--workdir DIR] [-- COMMAND [ARGS...]]
   seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE | --image IMAGE] [--cpu N] [--max-virtual-time DURATION]
-            [--snapshot-at BRANCH,...] [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
+            [--snapshot-at BRANCH,...]... [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
             [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
             [--stderr FILE]
   seedvm explore (--seeds SEEDS | --stall-seeds SEEDS --stall-gap BRANCHES --stall-max DURATION)
@@ -194,9 +194,11 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (true, "--timer-slack" | "--env" | "--workdir" | "--") => {
                 bail!("{flag} belongs to the run: a resume continues with its snapshot's")
             }
+            // The lists of several add up: one argument holds at most 128 KiB.
             (_, "--snapshot-at") => {
-                run.snapshot_at =
-                    value()?.split(',').map(|b| b.parse().context("--snapshot-at")).collect::<Result<Vec<u64>>>()?
+                for at in value()?.split(',') {
+                    run.snapshot_at.push(at.parse().context("--snapshot-at")?);
+                }
             }
             (true, "--snapshot") => snapshot = Some(PathBuf::from(value()?)),
             _ => bail!("unknown option {flag}\n{USAGE}"),
