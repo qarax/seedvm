@@ -27,28 +27,14 @@ stage=$out/stage
 epoch=1767225600
 mkdir -p "$cache"
 
-files=()
-while read -r url sha; do
-	# Comments and blank lines.
-	case $url in "" | "#"*) continue ;; esac
-	f=$cache/${url##*/}
-	if [ ! -e "$f" ]; then
-		curl -fsSL -o "$f.part" "$url"
-		mv "$f.part" "$f"
-	fi
-	if ! echo "$sha  $f" | sha256sum -c --quiet --status; then
-		echo "build.sh: $f does not have the sha256 rootfs/lock pins ($sha)" >&2
-		exit 1
-	fi
-	files+=("$f")
-done <"$here/lock"
+. "$here/lock.sh"
+fetch_lock "$here/lock"
 
 rm -rf "$stage"
 mkdir -p "$stage"
 tar -xpzf "${files[0]}" -C "$stage"
 for apk in "${files[@]:1}"; do
-	tar -xpzf "$apk" -C "$stage" --warning=no-unknown-keyword \
-		--exclude=.PKGINFO --exclude='.SIGN.*' --exclude='.pre-*' --exclude='.post-*' --exclude=.trigger
+	unpack_apk "$apk" "$stage"
 done
 # The user postgresql-common's install script would create (Alpine fixes its
 # IDs at 70).
