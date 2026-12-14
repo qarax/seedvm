@@ -36,7 +36,7 @@ mkdir -p "$out"
 status=0
 "$repo/target/release/seedvm" explore --seeds "$1" --jobs "${2:-1}" --out "$out/runs" \
 	--kernel "$repo/out/vmlinux" --initramfs "$repo/out/initramfs.cpio" --memory 2048 \
-	--disk "$image" --max-virtual-time 1200s -- sh /qarax/guest.sh "${args[@]}" >"$out/summary.json" || status=$?
+	--disk "$image" --max-virtual-time 1200s -- sh /qarax/tests.sh "${args[@]}" >"$out/summary.json" || status=$?
 if [ "$status" -gt 1 ]; then
 	# Not a failing test: a run seedvm could not finish, or one seed's runs
 	# that differ.
@@ -45,11 +45,11 @@ if [ "$status" -gt 1 ]; then
 fi
 
 # "test NAME ... FAILED" lines, by test; a run that did not get to the end of
-# guest.sh is reported as unfinished.
+# tests.sh is reported as unfinished.
 total=$(jq '.runs | length' "$out/summary.json")
 jq -r '.runs[] | "\(.seed) \(.stdout)"' "$out/summary.json" |
 	while read -r seed stdout; do
-		grep -q '^guest.sh: done' "$stdout" || echo "(unfinished) $seed"
+		grep -q '^tests.sh: done' "$stdout" || echo "(unfinished) $seed"
 		sed -n "s/^test \(.*\) \.\.\. FAILED$/\1 $seed/p" "$stdout"
 	done | sort -k1,1 -k2,2n |
 	awk -v total="$total" '{ seeds[$1] = seeds[$1] " " $2; n[$1]++ }

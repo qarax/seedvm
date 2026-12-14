@@ -1,0 +1,364 @@
+#!/usr/bin/python3
+"""A stand-in for Cloud Hypervisor, for qarax-node in a guest without KVM.
+
+It takes the arguments qarax-node starts Cloud Hypervisor with (--api-socket
+PATH, --no-shutdown, --event-monitor path=PATH; --version alone prints the
+version) and answers the part of the REST API qarax-node uses on that socket,
+with the state changes Cloud Hypervisor makes and the errors it gives for a
+change its state machine refuses. The VM it runs is a guest that takes
+BOOT_SECONDS to boot, ignores the power button until then, and powers off
+POWER_OFF_SECONDS after a press. Snapshots write config.json and state.json,
+and live migration moves the VM's config to another fake over the
+receiver's TCP or unix socket, reporting migration-starting and
+migration-finished on the event monitor as Cloud Hypervisor does.
+"""
+
+import json
+import os
+import socket
+import socketserver
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler
+
+VERSION = "v55.0"
+BOOT_SECONDS = 2.0
+POWER_OFF_SECONDS = 0.5
+
+
+class Refused(Exception):
+    """A request Cloud Hypervisor would refuse: answered 500 with the text."""
+
+
+class Vmm:
+    """One VMM: no VM, or a VM's config and its state, which is Created,
+    Running or Paused (Cloud Hypervisor reports a VM shut down as Created).
+    The guest's own state is generation, which every boot and every stop
+    bumps so that a power-off scheduled for an earlier boot does nothing, and
+    booted_at, when the current boot began."""
+
+    def __init__(self, keep_after_power_off, events):
+        self.lock = threading.Lock()
+        self.config = None
+        self.state = None
+        self.generation = 0
+        self.booted_at = None
+        self.keep_after_power_off = keep_after_power_off
+        self.events = events
+        self.next_device = 3
+
+    # Every method below is called with self.lock held.
+
+    def require(self, *states):
+        if self.config is None:
+            raise Refused("VM is not created")
+        if self.state not in states:
+            raise Refused(f"invalid state transition from {self.state}")
+
+    def boot(self):
+        self.require("Created")
+        self.run("Running")
+        self.event("vm", "booted")
+
+    def run(self, state):
+        self.state = state
+        self.generation += 1
+        self.booted_at = time.monotonic()
+
+    def stop(self):
+        self.state = "Created"
+        self.generation += 1
+        self.booted_at = None
+
+    def power_button(self):
+        self.require("Running", "Paused")
+        if self.state == "Paused" or time.monotonic() - self.booted_at < BOOT_SECONDS:
+            return  # A guest still booting, or paused, drops the press.
+        generation = self.generation
+        threading.Timer(POWER_OFF_SECONDS, self.guest_powered_off, [generation]).start()
+
+    def guest_powered_off(self, generation):
+        with self.lock:
+            if generation != self.generation:
+                return
+            if self.state == "Paused":
+                # Frozen mid power-off: it finishes once resumed.
+                threading.Timer(0.25, self.guest_powered_off, [generation]).start()
+                return
+            log("guest powered off")
+            self.stop()
+            self.event("vm", "shutdown")
+            if not self.keep_after_power_off:
+                os._exit(0)
+
+    def add_device(self, kind, body):
+        self.require("Created", "Running", "Paused")
+        device = json.loads(body or "{}")
+        device.setdefault("id", f"_{kind}{self.next_device}")
+        self.config.setdefault(kind, [])
+        self.config[kind] = (self.config[kind] or []) + [device]
+        bdf = f"0000:00:{self.next_device:02x}.0"
+        self.next_device += 1
+        return {"id": device["id"], "bdf": bdf}
+
+    def remove_device(self, body):
+        self.require("Created", "Running", "Paused")
+        wanted = json.loads(body)["id"]
+        for kind in ("disks", "net", "fs", "vsock", "pmem", "devices", "user_devices"):
+            devices = self.config.get(kind)
+            if isinstance(devices, list) and any(d.get("id") == wanted for d in devices):
+                self.config[kind] = [d for d in devices if d.get("id") != wanted]
+                return
+            if isinstance(devices, dict) and devices.get("id") == wanted:
+                self.config[kind] = None
+                return
+        raise Refused(f"no device {wanted}")
+
+    def info(self):
+        if self.config is None:
+            raise Refused("VM is not created")
+        return {
+            "config": self.config,
+            "state": self.state,
+            "memory_actual_size": (self.config.get("memory") or {}).get("size", 0),
+            "device_tree": {},
+        }
+
+    def event(self, source, event):
+        if self.events is None:
+            return
+        now = time.monotonic()
+        record = {
+            "timestamp": {"secs": int(now), "nanos": int(now % 1 * 1e9)},
+            "source": source,
+            "event": event,
+            "properties": None,
+        }
+        self.events.write(json.dumps(record, indent=2) + "\n\n")
+        self.events.flush()
+
+
+def directory(url):
+    if not url.startswith("file://"):
+        raise Refused(f"unsupported snapshot URL {url}")
+    return url[len("file://") :]
+
+
+def migration_socket(url, listen):
+    """A socket for a migration URL, tcp:HOST:PORT or unix:PATH: listening on
+    it, for the receiver, or connected to it, for the sender."""
+    kind, _, address = url.partition(":")
+    if kind == "tcp":
+        host, _, port = address.rpartition(":")
+        family, address = socket.AF_INET, (host, int(port))
+    elif kind == "unix":
+        family = socket.AF_UNIX
+    else:
+        raise Refused(f"unsupported migration URL {url}")
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    if listen:
+        if family == socket.AF_INET:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(address)
+        sock.listen(1)
+    else:
+        sock.connect(address)
+    return sock
+
+
+def receive_migration(vmm, body):
+    with vmm.lock:
+        if vmm.config is not None:
+            raise Refused("a VM is already created")
+    listener = migration_socket(json.loads(body)["receiver_url"], listen=True)
+    connection, _ = listener.accept()
+    listener.close()
+    with connection, connection.makefile("rw") as stream:
+        sent = json.loads(stream.readline())
+        with vmm.lock:
+            vmm.config = sent["config"]
+            vmm.run(sent["state"])
+        stream.write("received\n")
+        stream.flush()
+    log("migration received")
+
+
+def send_migration(vmm, body):
+    """Starts the migration and returns, as Cloud Hypervisor does; the event
+    monitor says how it ended, and the VMM exits once it has succeeded."""
+    url = json.loads(body)["destination_url"]
+    with vmm.lock:
+        vmm.require("Running", "Paused")
+        vmm.event("vm", "migration-starting")
+
+    def send():
+        try:
+            with migration_socket(url, listen=False) as connection:
+                with connection.makefile("rw") as stream:
+                    with vmm.lock:
+                        sent = {"config": vmm.config, "state": vmm.state}
+                    stream.write(json.dumps(sent) + "\n")
+                    stream.flush()
+                    if stream.readline() != "received\n":
+                        raise OSError("the destination did not take the VM")
+        except (OSError, ValueError) as e:
+            log(f"migration failed: {e}")
+            with vmm.lock:
+                vmm.event("vm", "migration-failed")
+            return
+        with vmm.lock:
+            vmm.event("vm", "migration-finished")
+        log("migration sent; exiting")
+        os._exit(0)
+
+    threading.Thread(target=send, daemon=True).start()
+
+
+def answer(vmm, method, endpoint, body):
+    """The status and JSON body (or None) for one API request."""
+    if (method, endpoint) == ("GET", "vmm.ping"):
+        return 200, {"build_version": VERSION, "version": VERSION.lstrip("v"), "pid": os.getpid(), "features": ["kvm"]}
+    if (method, endpoint) == ("PUT", "vmm.shutdown"):
+        log("vmm.shutdown; exiting")
+        threading.Timer(0.05, os._exit, [0]).start()
+        return 204, None
+    if (method, endpoint) == ("PUT", "vm.receive-migration"):
+        receive_migration(vmm, body)
+        return 204, None
+    if (method, endpoint) == ("PUT", "vm.send-migration"):
+        send_migration(vmm, body)
+        return 204, None
+    with vmm.lock:
+        match (method, endpoint):
+            case ("GET", "vm.info"):
+                return 200, vmm.info()
+            case ("GET", "vm.counters"):
+                vmm.require("Running", "Paused")
+                return 200, {}
+            case ("PUT", "vm.create"):
+                if vmm.config is not None:
+                    raise Refused("VM is already created")
+                vmm.config = json.loads(body)
+                vmm.state = "Created"
+            case ("PUT", "vm.boot"):
+                vmm.boot()
+            case ("PUT", "vm.shutdown"):
+                vmm.require("Running", "Paused")
+                vmm.stop()
+                vmm.event("vm", "shutdown")
+            case ("PUT", "vm.reboot"):
+                vmm.require("Running", "Paused")
+                vmm.run("Running")
+            case ("PUT", "vm.power-button"):
+                vmm.power_button()
+            case ("PUT", "vm.pause"):
+                vmm.require("Running")
+                vmm.state = "Paused"
+            case ("PUT", "vm.resume"):
+                vmm.require("Paused")
+                vmm.state = "Running"
+            case ("PUT", "vm.delete"):
+                vmm.config = vmm.state = None
+                vmm.generation += 1
+            case ("PUT", "vm.snapshot"):
+                vmm.require("Paused")
+                target = directory(json.loads(body)["destination_url"])
+                with open(os.path.join(target, "config.json"), "w") as f:
+                    json.dump(vmm.config, f)
+                with open(os.path.join(target, "state.json"), "w") as f:
+                    json.dump({"state": "Paused"}, f)
+            case ("PUT", "vm.restore"):
+                if vmm.config is not None:
+                    raise Refused("VM is already created")
+                source = directory(json.loads(body)["source_url"])
+                with open(os.path.join(source, "config.json")) as f:
+                    vmm.config = json.load(f)
+                vmm.run("Paused")
+            case ("PUT", "vm.resize"):
+                vmm.require("Created", "Running", "Paused")
+                resize = json.loads(body)
+                if resize.get("desired_vcpus") is not None:
+                    vmm.config["cpus"]["boot_vcpus"] = resize["desired_vcpus"]
+                if resize.get("desired_ram") is not None:
+                    vmm.config["memory"]["size"] = resize["desired_ram"]
+            case ("PUT", "vm.resize-disk"):
+                vmm.require("Created", "Running", "Paused")
+            case ("PUT", "vm.remove-device"):
+                vmm.remove_device(body)
+            case ("PUT", add) if add.startswith("vm.add-"):
+                kind = {"disk": "disks", "net": "net", "fs": "fs", "pmem": "pmem", "vsock": "vsock", "device": "devices", "user-device": "user_devices"}.get(add[len("vm.add-") :])
+                if kind is None:
+                    return 404, None
+                return 200, vmm.add_device(kind, body)
+            case _:
+                return 404, None
+    return 204, None
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def handle_request(self):
+        endpoint = self.path.rsplit("/", 1)[-1]
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length).decode() if length else ""
+        try:
+            status, reply = answer(self.server.vmm, self.command, endpoint, body)
+            payload = b"" if reply is None else json.dumps(reply).encode()
+        except Refused as e:
+            status, payload = 500, str(e).encode()
+        log(f"{self.command} {endpoint} -> {status}")
+        self.send_response(status)
+        if status != 204:
+            self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if status != 204:
+            self.wfile.write(payload)
+
+    do_GET = do_PUT = do_PATCH = handle_request
+
+    def log_message(self, format, *args):
+        pass
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+
+def log(message):
+    print(f"fake-cloud-hypervisor[{os.getpid()}]: {message}", file=sys.stderr, flush=True)
+
+
+def main(argv):
+    if "--version" in argv:
+        print(f"cloud-hypervisor {VERSION}")
+        return 0
+    options = {}
+    keep_after_power_off = False
+    args = iter(argv)
+    for arg in args:
+        if arg == "--no-shutdown":
+            keep_after_power_off = True
+        elif arg in ("--api-socket", "--event-monitor"):
+            options[arg] = next(args)
+        else:
+            log(f"unknown argument {arg}")
+            return 2
+    events = None
+    if "--event-monitor" in options:
+        path = dict(kv.split("=", 1) for kv in options["--event-monitor"].split(","))["path"]
+        events = open(path, "a")
+    vmm = Vmm(keep_after_power_off, events)
+    vmm.event("vmm", "starting")
+    socket_path = options["--api-socket"]
+    if socket_path.startswith("path="):
+        socket_path = socket_path[len("path=") :]
+    server = Server(socket_path, Handler)
+    server.vmm = vmm
+    log(f"serving {socket_path}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
