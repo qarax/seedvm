@@ -5,7 +5,9 @@
 //! sequence of records, each `KIND=VALUE` and a NUL. `arg` records are the
 //! arguments in order (the first names the program), `env` records the
 //! environment (`KEY=VALUE`), one `workdir` record the working directory,
-//! and an optional `user` record (`UID:GID`) whom to run it as.
+//! and an optional `user` record (`UID:GID`) whom to run it as. A `stdin`
+//! record, if there is one, is the last, and everything after its `=` is what
+//! the command reads from its standard input.
 //!
 //! This init stays PID 1: it mounts the root filesystem and the API
 //! filesystems, chroots into it, brings the loopback interface up, runs the
@@ -14,7 +16,9 @@
 //! written reaches the disk before power-off.
 
 use std::ffi::{CStr, CString};
-use std::io::Write;
+use std::fs::File;
+use std::io::{Seek, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 
 pub struct Command {
     argv: Vec<CString>,
@@ -22,13 +26,22 @@ pub struct Command {
     workdir: CString,
     /// The uid and gid to run as; root without.
     user: Option<(libc::uid_t, libc::gid_t)>,
+    /// What it reads from its standard input (/dev/null without).
+    stdin: Option<Vec<u8>>,
 }
 
 /// The command a run description describes.
 pub fn parse(description: &[u8]) -> Command {
     let (mut argv, mut env, mut workdir, mut user) = (Vec::new(), Vec::new(), None, None);
-    let records = description.strip_suffix(&[0]).expect("the run description ends with a NUL");
-    for record in records.split(|b| *b == 0) {
+    let (mut rest, mut stdin) = (description, None);
+    while !rest.is_empty() {
+        if let Some(bytes) = rest.strip_prefix(b"stdin=") {
+            stdin = Some(bytes.to_vec());
+            break;
+        }
+        let end = rest.iter().position(|b| *b == 0).expect("a run description record ends with a NUL");
+        let record = &rest[..end];
+        rest = &rest[end + 1..];
         let eq = record.iter().position(|b| *b == b'=').expect("a run description record has no '='");
         let value = CString::new(&record[eq + 1..]).unwrap();
         match &record[..eq] {
@@ -44,7 +57,7 @@ pub fn parse(description: &[u8]) -> Command {
         }
     }
     assert!(!argv.is_empty(), "the run description has no command");
-    Command { argv, env, workdir: workdir.expect("the run description has no workdir"), user }
+    Command { argv, env, workdir: workdir.expect("the run description has no workdir"), user, stdin }
 }
 
 fn check(rc: libc::c_int, what: &str) {
@@ -159,15 +172,32 @@ pub fn run(command: &Command) -> libc::c_int {
     status
 }
 
+/// A file in memory that holds `bytes`, to be read from its start.
+fn memory_file(bytes: &[u8]) -> File {
+    // SAFETY: a NUL-terminated name; the new descriptor is the File's alone.
+    let mut file = unsafe {
+        let fd = libc::memfd_create(c"stdin".as_ptr(), libc::MFD_CLOEXEC);
+        assert!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+        File::from_raw_fd(fd)
+    };
+    file.write_all(bytes).unwrap();
+    file.rewind().unwrap();
+    file
+}
+
 /// Starts the command in a child and reaps every process until that child
-/// exits; returns its wait status. The child's standard input is /dev/null,
-/// its output and error go to the VMM (/proc/seedvm-stdout and -stderr,
+/// exits; returns its wait status. The child's standard input is what the
+/// description says, or /dev/null, its output and error go to the VMM (/proc/seedvm-stdout and -stderr,
 /// kernel patch 0010). Failing to start, it says why on its standard error
 /// and exits with 127 (no working directory, no such program) or 126 (the
 /// program cannot be executed), as a shell does.
 fn spawn_and_reap(command: &Command) -> libc::c_int {
     let argv: Vec<*const libc::c_char> = command.argv.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
     let envp: Vec<*const libc::c_char> = command.env.iter().map(|e| e.as_ptr()).chain([std::ptr::null()]).collect();
+    let stdin = match &command.stdin {
+        Some(bytes) => memory_file(bytes),
+        None => File::open("/dev/null").unwrap(),
+    };
     std::io::stdout().flush().unwrap();
     // SAFETY: the child only calls async-signal-safe functions before execve.
     let pid = unsafe { libc::fork() };
@@ -181,15 +211,12 @@ fn spawn_and_reap(command: &Command) -> libc::c_int {
                 libc::_exit(code)
             }
         }
-        // SAFETY: NUL-terminated paths; the descriptors opened become 0, 1, 2.
+        // SAFETY: NUL-terminated paths; the descriptors become 0, 1, 2.
         unsafe {
             libc::setsid();
-            for (fd, path, flags) in [
-                (0, c"/dev/null", libc::O_RDONLY),
-                (1, c"/proc/seedvm-stdout", libc::O_WRONLY),
-                (2, c"/proc/seedvm-stderr", libc::O_WRONLY),
-            ] {
-                let opened = libc::open(path.as_ptr(), flags);
+            assert!(libc::dup2(stdin.as_raw_fd(), 0) == 0, "the standard input");
+            for (fd, path) in [(1, c"/proc/seedvm-stdout"), (2, c"/proc/seedvm-stderr")] {
+                let opened = libc::open(path.as_ptr(), libc::O_WRONLY);
                 assert!(opened >= 0 && libc::dup2(opened, fd) == fd, "opening {}", path.to_string_lossy());
                 libc::close(opened);
             }

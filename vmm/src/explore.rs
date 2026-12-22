@@ -49,7 +49,7 @@ fn plan_flag(fault: Fault) -> String {
 }
 
 /// Seeds as a list of numbers and inclusive ranges: `1..32,40`.
-fn parse_seeds(flag: &str, value: &str) -> Result<Vec<u64>> {
+pub fn parse_seeds(flag: &str, value: &str) -> Result<Vec<u64>> {
     let mut seeds = Vec::new();
     for part in value.split(',') {
         let number = |s: &str| s.parse::<u64>().with_context(|| format!("{flag} {value:?}: {s:?} is not a seed"));
@@ -167,7 +167,8 @@ pub fn explore(program: String, args: Vec<String>) -> Result<ExitCode> {
         })
         .collect();
     let runs = Runs::prepare(&options, &varies.options(seeds[0]), plan.len())?;
-    let jobs: Vec<Job> = plan.iter().map(|run| Job { name: run.name.clone(), own: varies.options(run.seed) }).collect();
+    let job = |run: &Run| Job { name: run.name.clone(), args: options.run_args(&varies.options(run.seed)) };
+    let jobs: Vec<Job> = plan.iter().map(job).collect();
     let outcomes = runs.run(&jobs)?;
     let reproduce = |seed: u64| Json::str(options.reproduce(&varies.options(seed)));
 

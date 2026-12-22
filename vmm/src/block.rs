@@ -25,6 +25,7 @@ use virtio_queue::{Queue, QueueState, QueueT};
 use vm_memory::{Address, Bytes, GuestMemoryBackend, GuestMemoryMmap, VolatileSlice};
 
 use crate::codec::{Dec, Enc};
+use crate::disklog::{DiskLog, Header};
 
 /// Where the device's registers are, and its interrupt line.
 pub const MMIO_BASE: u64 = 0xd000_0000;
@@ -79,7 +80,7 @@ const VIRTIO_BLK_T_GET_ID: u32 = 8;
 const VIRTIO_BLK_S_OK: u8 = 0;
 const DISK_ID: &[u8] = b"seedvm-disk";
 
-type Block = Box<[u8; BLOCK]>;
+pub type Block = Box<[u8; BLOCK]>;
 
 /// The base image is checked in chunks of this size, each the first time the
 /// guest reads from it, against the image's index.
@@ -142,6 +143,8 @@ pub struct Disk {
     flushed: BTreeMap<u64, Block>,
     /// Written since the last flush.
     pending: BTreeMap<u64, Block>,
+    /// Where every write and flush goes too, if the run keeps a log.
+    pub log: Option<DiskLog>,
 }
 
 /// What a snapshot needs to know about the base image: the hash of its
@@ -196,6 +199,7 @@ impl Disk {
             chunk_hashes,
             flushed: BTreeMap::new(),
             pending: BTreeMap::new(),
+            log: None,
         };
         Ok((disk, image))
     }
@@ -230,7 +234,7 @@ impl Disk {
     }
 
     /// One block as the guest sees it.
-    fn block(&mut self, index: u64) -> Result<Block> {
+    pub fn block(&mut self, index: u64) -> Result<Block> {
         if let Some(b) = self.written_block(index) {
             return Ok(b.clone());
         }
@@ -285,8 +289,9 @@ impl Disk {
         Ok(())
     }
 
-    /// Writes `src` (guest memory) at `offset`, into the overlay.
-    fn write(&mut self, offset: u64, src: &VolatileSlice<'_>) -> Result<()> {
+    /// Writes `src` (guest memory, from `page` on) at `offset`, into the
+    /// overlay.
+    fn write(&mut self, offset: u64, src: &VolatileSlice<'_>, page: u64) -> Result<()> {
         self.check_range(offset, src.len())?;
         let mut done = 0;
         while done < src.len() {
@@ -296,14 +301,41 @@ impl Disk {
             // A whole block replaces what was there; part of one changes it.
             let mut block = if n == BLOCK { Box::new([0; BLOCK]) } else { self.block(index)? };
             src.subslice(done, n)?.copy_to(&mut block[within..within + n]);
+            if let Some(log) = &mut self.log {
+                log.write(index, block.clone(), page + done as u64);
+            }
             self.pending.insert(index, block);
             done += n;
         }
         Ok(())
     }
+
     /// Everything written so far is now durable.
     fn flush(&mut self) {
         self.flushed.append(&mut self.pending);
+        if let Some(log) = &mut self.log {
+            log.flush();
+        }
+    }
+
+    /// Block `index` as an earlier run left it, before this one starts.
+    pub fn leave(&mut self, index: u64, block: Block) -> Result<()> {
+        self.check_range(index.saturating_mul(BLOCK as u64), BLOCK)?;
+        self.flushed.insert(index, block);
+        Ok(())
+    }
+
+    /// Logs every write and flush from here on, after what an earlier run
+    /// left.
+    pub fn log_to(&mut self, path: &Path, header: &Header) -> Result<()> {
+        let mut log = DiskLog::create(path, header)?;
+        for (index, block) in &self.flushed {
+            log.write(*index, block.clone(), 0);
+        }
+        log.flush();
+        log.stamp(None, 0, 0)?;
+        self.log = Some(log);
+        Ok(())
     }
 
     /// Blocks written and flushed, and written but not flushed.
@@ -543,7 +575,7 @@ impl VirtioBlk {
                         self.disk.read(offset, &buffer)?;
                         written += d.len();
                     } else {
-                        self.disk.write(offset, &buffer)?;
+                        self.disk.write(offset, &buffer, d.addr().raw_value())?;
                     }
                     offset = offset.checked_add(u64::from(d.len())).context("virtio-blk: a request past any disk")?;
                 }
@@ -651,7 +683,7 @@ mod tests {
 
     fn write(d: &mut Disk, offset: u64, data: &[u8]) -> Result<()> {
         let mut copy = data.to_vec();
-        d.write(offset, &VolatileSlice::from(&mut copy[..]))
+        d.write(offset, &VolatileSlice::from(&mut copy[..]), 0)
     }
 
     #[test]

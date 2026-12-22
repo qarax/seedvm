@@ -28,9 +28,11 @@ use vmm_sys_util::ioctl_iow_nr;
 
 use crate::block::{self, Disk, VirtioBlk};
 use crate::boot::{self, RNG_SEED_LEN};
+use crate::cmos::{self, Cmos};
 use crate::codec::{Dec, Enc};
 use crate::counters::{Counts, GuestCounters};
 use crate::cpuid;
+use crate::disklog::Header;
 use crate::doctor;
 use crate::exact::{self, MARGIN, Stepper, translate};
 use crate::explain::Explain;
@@ -38,6 +40,7 @@ use crate::introspect::{self, Held, View};
 use crate::machine::{self, Effect, Machine};
 use crate::msr;
 use crate::pause::{self, Pause};
+use crate::powercut::Cut;
 use crate::report::Json;
 use crate::rng::Rng;
 use crate::run::Command;
@@ -80,6 +83,7 @@ const RFLAGS_IF: u64 = 1 << 9;
 pub const DEFAULT_MAX_IDLE_TIME: u64 = 3_600_000_000_000;
 
 /// Where a run starts.
+#[expect(clippy::large_enum_variant, reason = "a process makes one")]
 pub enum Start {
     Boot {
         initramfs: PathBuf,
@@ -93,6 +97,11 @@ pub enum Start {
         timer_slack: u64,
         /// What the guest init runs (none: its built-in experiment).
         command: Option<Command>,
+        /// The power cut that ended the run this one comes after: it finds
+        /// the disk as that left it, and the command's output so far.
+        after: Option<Cut>,
+        /// Where everything done to the disk goes (disklog.rs).
+        disk_log: Option<PathBuf>,
     },
     Resume {
         snapshot: PathBuf,
@@ -625,8 +634,22 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
         stderr: args.stderr.as_ref().map_or_else(|| Ok(Box::new(std::io::stderr()) as Box<dyn Write>), file)?,
     };
     let (vm, mut world) = match &args.start {
-        Start::Boot { initramfs, seed, append, probe_gap, memory, timer_slack, command } => {
-            let disk = open_disk(args.disk.as_deref(), &mut wall)?;
+        Start::Boot { initramfs, seed, append, probe_gap, memory, timer_slack, command, after, disk_log } => {
+            let mut disk = open_disk(args.disk.as_deref(), &mut wall)?;
+            let mut command = command.clone();
+            let mut epoch = cmos::EPOCH;
+            if let Some(cut) = after {
+                let (Some((disk, image)), Some(check)) = (&mut disk, command.take()) else {
+                    bail!("--after-cut needs a disk, and a command to run on it");
+                };
+                let left = cut.leave(disk, image)?;
+                epoch = left.epoch;
+                command = Some(check.with_stdin(left.output)?);
+            }
+            if let Some(path) = disk_log {
+                let Some((disk, image)) = &mut disk else { bail!("--disk-log needs a disk") };
+                disk.log_to(path, &Header { image: image.clone(), epoch })?;
+            }
             let (disk, image) = disk.unzip();
             let vm = create_vm(&kernel, boot::anonymous_memory(*memory)?, image)?;
             let mut rng = Rng::new(*seed);
@@ -638,7 +661,7 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
             boot::setup_vcpu(&vm.vcpu, entry)?;
             let world = World {
                 seed: *seed,
-                machine: Machine::new(disk.map(VirtioBlk::new), timer, command.clone(), outputs),
+                machine: Machine::new(disk.map(VirtioBlk::new), Cmos::new(epoch), timer, command, outputs),
                 clock: VirtualClock::default(),
                 schedule: Schedule::new(rng, *probe_gap),
                 trace: Trace::new(),
@@ -834,6 +857,9 @@ fn run_loop(
                         }
                     }
                     _ => {}
+                }
+                if let Some(log) = machine.disk_log().filter(|log| log.waiting()) {
+                    log.stamp(look(&kernel, &vcpu, &memory)?.as_ref(), counts.branches, now)?;
                 }
                 // An event the guest armed for no later than now may be due now.
                 timers.note(Fired::Exit, machine.advance(now), now);
@@ -1113,9 +1139,9 @@ fn run_loop(
 
     let hex = |h: [u8; 32]| Json::str(blake3::Hash::from(h).to_hex().as_str());
     let path = |p: &Path| Json::str(p.display().to_string());
-    let (initramfs, resumed_from) = match &args.start {
-        Start::Boot { initramfs, .. } => (Some(initramfs), None),
-        Start::Resume { snapshot } => (None, Some(snapshot)),
+    let (initramfs, after, resumed_from) = match &args.start {
+        Start::Boot { initramfs, after, .. } => (Some(initramfs), after.as_ref(), None),
+        Start::Resume { snapshot } => (None, None, Some(snapshot)),
     };
     // Where an output went (`unset` without a file), how much of it the run
     // had written before this process (a resume's start) and since.
@@ -1145,6 +1171,7 @@ fn run_loop(
                 ("initramfs", Json::opt(initramfs, |p| path(p))),
                 ("disk", Json::opt(args.disk.as_deref(), path)),
                 ("resumed_from", Json::opt(resumed_from, |p| path(p))),
+                ("after_cut", Json::opt(after, Cut::to_json)),
             ]),
         ),
         ("trace", hex(trace)),

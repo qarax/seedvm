@@ -11,6 +11,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use crate::block::{self, Disk, VirtioBlk};
 use crate::cmos::{self, Cmos};
 use crate::codec::{Dec, Enc};
+use crate::disklog::DiskLog;
 use crate::pause::{self, Pause};
 use crate::pic::{self, Pic};
 use crate::run::Command;
@@ -132,13 +133,19 @@ pub fn port_class(port: u16) -> ExitClass {
 
 impl Machine {
     /// `timer`: the event timer, not armed.
-    pub fn new(block: Option<VirtioBlk>, timer: EventTimer, command: Option<Command>, outputs: Outputs) -> Self {
+    pub fn new(
+        block: Option<VirtioBlk>,
+        cmos: Cmos,
+        timer: EventTimer,
+        command: Option<Command>,
+        outputs: Outputs,
+    ) -> Self {
         let description = command.as_ref().map_or(Vec::new(), Command::description);
         Machine {
             pic: Pic::new(),
             timer,
             pause: Pause::default(),
-            cmos: Cmos::default(),
+            cmos,
             console: Sink::new(outputs.console, 0),
             stdout: Sink::new(outputs.stdout, 0),
             stderr: Sink::new(outputs.stderr, 0),
@@ -162,7 +169,12 @@ impl Machine {
         for sink in [&mut self.console, &mut self.stdout, &mut self.stderr] {
             sink.out.flush().context("writing the guest's output")?;
         }
-        Ok(())
+        self.disk_log().map_or(Ok(()), DiskLog::finish)
+    }
+
+    /// The disk's log, if the run keeps one.
+    pub fn disk_log(&mut self) -> Option<&mut DiskLog> {
+        self.block.as_mut()?.disk.log.as_mut()
     }
 
     /// Bytes the guest has written so far: to its console, and the
@@ -328,7 +340,12 @@ impl Machine {
                 let mut buf = [0u8; 4096];
                 let len = read_buffer(u32::from_le_bytes([*a, *b, *c, *d]), memory, &mut buf)?;
                 match port {
-                    SEEDVM_STDOUT => self.stdout.write(&buf[..len])?,
+                    SEEDVM_STDOUT => {
+                        self.stdout.write(&buf[..len])?;
+                        if let Some(log) = self.disk_log() {
+                            log.output(&buf[..len]);
+                        }
+                    }
                     SEEDVM_STDERR => self.stderr.write(&buf[..len])?,
                     _ => {}
                 }

@@ -8,6 +8,7 @@
 //! that does not fit is refused, saying how many would. Each run makes the
 //! doctor's checks too, but alone; the sum is checked here, once.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ use crate::{ERROR_EXIT, doctor, vmm};
 const PER_RUN: [&str; 6] = ["--cpu", "--result", "--console", "--stdout", "--stderr", "--log"];
 /// Options refused: a run's result and output are kept, nothing more, and no
 /// run ever reads a snapshot another is still writing.
-const REFUSED: [&str; 3] = ["--snapshot-at", "--snapshots", "--memory-dump"];
+const REFUSED: [&str; 4] = ["--snapshot-at", "--snapshots", "--memory-dump", "--disk-log"];
 /// Every verdict a run can end with (vmm::Verdict), success first.
 pub const VERDICTS: [&str; 7] = ["success", "failed", "error", "timeout", "stuck_idle", "idle_timeout", "kernel_panic"];
 
@@ -94,6 +95,23 @@ pub struct Outcome {
     pub trace: Option<String>,
     pub vtime_ns: Option<u64>,
     pub error: Option<String>,
+}
+
+impl Outcome {
+    /// Whether another run ended as this one: the same verdict, and the same
+    /// status of the command.
+    pub fn same_end(&self, other: &Outcome) -> bool {
+        self.verdict == other.verdict && status_text(&self.status) == status_text(&other.status)
+    }
+
+    /// How it ended, for a document.
+    pub fn ended(&self) -> Vec<(&'static str, Json)> {
+        vec![
+            ("verdict", Json::str(self.verdict)),
+            ("exit_code", Json::Num(self.exit_code)),
+            ("status", self.status.clone()),
+        ]
+    }
 }
 
 /// A status object from a run's result: {"exited": N}, {"signaled": N} or null.
@@ -201,6 +219,29 @@ impl Options {
         snapshot.chain(self.pass.iter().cloned()).chain(own.iter().cloned()).chain(command).collect()
     }
 
+    /// The options of the runs that look at what these left, as `sh -c script`:
+    /// the same but for the options in `without`.
+    pub fn check(&self, script: &str, without: &[&str]) -> Options {
+        let mut pass = Vec::new();
+        let mut it = self.pass.iter();
+        while let Some(flag) = it.next() {
+            let value = (flag != "--end-hashes").then(|| it.next().expect("an option's value"));
+            if !without.contains(&flag.as_str()) {
+                pass.extend([Some(flag), value].into_iter().flatten().cloned());
+            }
+        }
+        let command = Some(["sh", "-c", script].map(str::to_string).to_vec());
+        Options {
+            program: self.program.clone(),
+            invocation: self.invocation.clone(),
+            snapshot: None,
+            pass,
+            command,
+            out: self.out.clone(),
+            jobs: self.jobs,
+        }
+    }
+
     /// The command line of the run with `own` among its options.
     pub fn reproduce(&self, own: &[String]) -> String {
         let args = self.run_args(own);
@@ -213,8 +254,8 @@ impl Options {
 pub struct Job {
     /// Of its directory.
     pub name: String,
-    /// Its own options.
-    pub own: Vec<String>,
+    /// Its options (`Options::run_args`).
+    pub args: Vec<String>,
 }
 
 /// Where runs with some common options go: each job has a CPU.
@@ -222,6 +263,8 @@ pub struct Runs<'a> {
     options: &'a Options,
     exe: PathBuf,
     cpus: Vec<usize>,
+    /// How many `make` has made.
+    made: Cell<u64>,
 }
 
 impl<'a> Runs<'a> {
@@ -279,7 +322,7 @@ impl<'a> Runs<'a> {
             bail!("--out {} is not empty: give a new directory", options.out.display());
         }
         let exe = std::env::current_exe().context("finding seedvm's executable")?;
-        Ok(Runs { options, exe, cpus })
+        Ok(Runs { options, exe, cpus, made: Cell::new(0) })
     }
 
     /// The CPU of each job.
@@ -301,13 +344,24 @@ impl<'a> Runs<'a> {
             .arg(self.options.mode())
             .args(["--cpu", &cpu.to_string(), "--result", &path("result.json"), "--console", &path("console")])
             .args(["--stdout", &path("stdout"), "--stderr", &path("stderr")])
-            .args(self.options.run_args(&job.own))
+            .args(&job.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(own)
             .spawn()
             .with_context(|| format!("starting {}", self.exe.display()))?;
         Ok(child.id())
+    }
+
+    /// A run's files, for a document.
+    pub fn files(&self, run: &str) -> Vec<(&'static str, Json)> {
+        let file = |f: &str| Json::str(self.file(run, f).display().to_string());
+        vec![
+            ("result", file("result.json")),
+            ("stdout", file("stdout")),
+            ("stderr", file("stderr")),
+            ("console", file("console")),
+        ]
     }
 
     /// The result of the run named `run`, if it left one.
@@ -374,6 +428,21 @@ impl<'a> Runs<'a> {
         }
         Ok(outcomes.into_iter().map(|o| o.expect("every run ended")).collect())
     }
+
+    /// As `run`, for runs that must all get to a verdict: an error of one is
+    /// an error.
+    pub fn make(&self, jobs: &[Job]) -> Result<Vec<Outcome>> {
+        let outcomes = self.run(jobs)?;
+        self.made.set(self.made.get() + jobs.len() as u64);
+        match jobs.iter().zip(&outcomes).find(|(_, o)| o.verdict == "error") {
+            Some((job, o)) => bail!("the run {}: {}", job.name, o.error.as_deref().unwrap_or("failed to run")),
+            None => Ok(outcomes),
+        }
+    }
+
+    pub fn made(&self) -> u64 {
+        self.made.get()
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +482,8 @@ mod tests {
         assert!(o.given("--disk") && !o.given("--mine"));
         let own = ["--seed".to_string(), "1".to_string()];
         assert_eq!(o.reproduce(&own), "seedvm run --memory 512 --end-hashes --disk d --seed 1 -- sh -c x");
+        let check = o.check("test -s /a", &["--memory"]);
+        assert_eq!(check.reproduce(&own), "seedvm run --end-hashes --disk d --seed 1 -- sh -c 'test -s /a'");
         let parse = |args: &str| {
             let args = args.split(' ').map(str::to_string).collect();
             Options::parse("seedvm".into(), "explore", args, |_, _| Ok(false))

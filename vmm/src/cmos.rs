@@ -1,8 +1,9 @@
 //! The MC146818 real-time clock in CMOS, as far as Linux reads it at boot
 //! (`mach_get_cmos_time`): the date and time registers, in BCD, 24-hour mode.
 //!
-//! The clock shows `EPOCH` plus virtual time, so the guest's wall clock is
-//! a function of its execution too. Index writes may carry the NMI-disable
+//! The clock shows its epoch (`EPOCH`, or after a power cut the time of the
+//! cut) plus virtual time, so the guest's wall clock is a function of its
+//! execution too. Index writes may carry the NMI-disable
 //! bit; data writes and unmodelled registers are errors.
 
 use anyhow::{Result, bail};
@@ -12,7 +13,8 @@ use crate::codec::{Dec, Enc};
 pub const INDEX: u16 = 0x70;
 pub const DATA: u16 = 0x71;
 
-/// What the RTC shows at virtual time zero: 2026-01-01 00:00:00 UTC.
+/// What the RTC shows at virtual time zero of a first boot: 2026-01-01
+/// 00:00:00 UTC.
 pub const EPOCH: u64 = 1_767_225_600;
 
 const STATUS_A: u8 = 0x0a;
@@ -40,18 +42,25 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (year, month, day)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Cmos {
     index: u8,
+    /// What it shows at virtual time zero, in seconds since 1970.
+    epoch: u64,
 }
 
 impl Cmos {
+    pub fn new(epoch: u64) -> Self {
+        Cmos { index: 0, epoch }
+    }
+
     pub fn encode(&self, e: &mut Enc) {
         e.u8(self.index);
+        e.u64(self.epoch);
     }
 
     pub fn decode(d: &mut Dec) -> Result<Self> {
-        Ok(Cmos { index: d.u8()? })
+        Ok(Cmos { index: d.u8()?, epoch: d.u64()? })
     }
 
     pub fn write(&mut self, port: u16, value: u8) -> Result<()> {
@@ -67,7 +76,7 @@ impl Cmos {
         if port != DATA {
             bail!("CMOS read of port {port:#x} is not modelled");
         }
-        let secs = EPOCH + now / 1_000_000_000;
+        let secs = self.epoch + now / 1_000_000_000;
         let (year, month, day) = civil_from_days(secs / 86_400);
         let time = secs % 86_400;
         Ok(match self.index {
@@ -113,7 +122,7 @@ mod tests {
 
     #[test]
     fn shows_epoch_plus_virtual_time_in_bcd() {
-        let mut cmos = Cmos::default();
+        let mut cmos = Cmos::new(EPOCH);
         let now = (86_400 + 3_600 * 13 + 60 * 59 + 58) * 1_000_000_000 + 999;
         assert_eq!(read_reg(&mut cmos, 0x09, now), 0x26);
         assert_eq!(read_reg(&mut cmos, CENTURY, now), 0x20);
@@ -128,7 +137,7 @@ mod tests {
 
     #[test]
     fn unmodelled_accesses_are_errors() {
-        let mut cmos = Cmos::default();
+        let mut cmos = Cmos::new(EPOCH);
         cmos.write(INDEX, 0x10).unwrap();
         assert!(cmos.read(DATA, 0).is_err());
         assert!(cmos.write(DATA, 0).is_err());

@@ -6,6 +6,7 @@ mod cmos;
 mod codec;
 mod counters;
 mod cpuid;
+mod disklog;
 mod doctor;
 mod exact;
 mod explain;
@@ -18,6 +19,7 @@ mod msr;
 mod pause;
 mod pic;
 mod pinpoint;
+mod powercut;
 mod report;
 mod rng;
 mod run;
@@ -45,7 +47,8 @@ const USAGE: &str = "usage:
             [--stalls SEED:GAP:MAX] [--pauses SEED:GAP:MAX] [--faults-until BRANCH] [--explain BRANCH]
             [--probe-gap BRANCHES] [--snapshot-at BRANCH,...]... [--snapshots DIR]
             [--log FILE] [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
-            [--stderr FILE] [--append ARGS] [--env KEY=VALUE]... [--workdir DIR] [-- COMMAND [ARGS...]]
+            [--stderr FILE] [--append ARGS] [--env KEY=VALUE]... [--workdir DIR] [--disk-log FILE]
+            [--after-cut CUT] [-- COMMAND [ARGS...]]
   seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE | --image IMAGE] [--cpu N]
             [--max-virtual-time DURATION] [--max-idle-time DURATION]
             [--stalls SEED:GAP:MAX] [--pauses SEED:GAP:MAX] [--faults-until BRANCH] [--explain BRANCH]
@@ -55,6 +58,8 @@ const USAGE: &str = "usage:
             --pause-seeds SEEDS --pause-gap BRANCHES --pause-max DURATION)
             [--snapshot DIR] [--repeat N] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
   seedvm pinpoint [--snapshot DIR] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
+  seedvm powercut --cut-seeds SEEDS --check SCRIPT [--check-time DURATION] [--jobs N] --out DIR
+            [run options...] [-- COMMAND [ARGS...]]
   seedvm image import SOURCE IMAGE [--size MIB] [--add HOST:GUEST]...
   seedvm install-guest VMLINUX INITRAMFS
   seedvm doctor [--kernel VMLINUX] [--initramfs CPIO] [--memory MIB] [--result FILE]
@@ -158,6 +163,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
     let (mut probe_gap, mut append, mut memory) = (None, String::new(), DEFAULT_MEMORY_MIB << 20);
     let (mut timer_slack, mut result, mut env, mut workdir, mut command) =
         (timer::DEFAULT_SLACK, None, Vec::new(), None, None);
+    let (mut after, mut disk_log) = (None, None);
     let mut run = vmm::RunArgs {
         start: vmm::Start::Resume { snapshot: PathBuf::new() },
         kernel: PathBuf::new(),
@@ -213,6 +219,9 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
                 timer_slack = parse_duration(&flag, &value()?)?;
                 timer::check_slack(timer_slack).context("--timer-slack")?;
             }
+            (false, "--after-cut") => after = Some(powercut::Cut::load(value()?.as_ref())?),
+            (false, "--disk-log") => disk_log = Some(PathBuf::from(value()?)),
+            (true, "--disk-log") => bail!("{flag}: a log starts with the run, so a resume cannot have one"),
             (true, "--timer-slack" | "--env" | "--workdir" | "--") => {
                 bail!("{flag} belongs to the run: a resume continues with its snapshot's")
             }
@@ -271,6 +280,8 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             memory,
             timer_slack,
             command,
+            after,
+            disk_log,
         }
     };
     Ok((run, result))
@@ -321,6 +332,10 @@ fn real_main() -> Result<ExitCode> {
         Some("pinpoint") => {
             let program = std::env::args().next().unwrap_or_else(|| "seedvm".to_string());
             pinpoint::pinpoint(program, args.collect())
+        }
+        Some("powercut") => {
+            let program = std::env::args().next().unwrap_or_else(|| "seedvm".to_string());
+            powercut::powercut(program, args.collect())
         }
         Some("image") => {
             let (Some(verb), Some(source), Some(target)) = (args.next(), args.next(), args.next()) else {
