@@ -33,6 +33,10 @@ loopback).
   (what a paused VM looks like from inside), and a pause, where one thread
   stops at a chosen instruction and every other one runs on (what a race
   needs).
+- **Power cuts.** `seedvm powercut` runs a program once, then boots from the
+  disks that a power cut could have left at any moment of it, dozens a second,
+  and checks each. When a check fails, it names the few blocks, by file, whose
+  loss is enough.
 - **Causes.** Of a failing run's faults, `seedvm pinpoint` finds the one that
   decides that it fails, and shows what the other threads did meanwhile to the
   memory the held thread was using.
@@ -149,7 +153,8 @@ more than an hour needs a longer `--max-idle-time`.
 `signaled`, `null` if the command never reported); `run` (`seed`,
 `timer_slack_ns`, `command` with `argv`, `env` and `workdir`,
 `max_virtual_time_ns`, `max_idle_time_ns`, the `kernel`, `initramfs` and
-`disk` it used, and `resumed_from` for a resume); `trace`, `trace_without_stops`, `exits`,
+`disk` it used, `resumed_from` for a resume, and the `after_cut` it started
+from); `trace`, `trace_without_stops`, `exits`,
 `branches`, `instructions`, `vtime_ns` and `skipped_ns`; `memory` and
 `disk` (with `--end-hashes`); `console` (where its output went, and its
 size), and `stdout` and `stderr` (where the command's went, and their sizes;
@@ -205,7 +210,8 @@ composes like any other command:
 
     target/release/seedvm run --seed 1 --disk out/rootfs.ext4 -- sh -c 'seq 1 5' | wc -l
 
-Its standard input is empty (/dev/null). The command's output also appears
+Its standard input is empty (/dev/null), but for a run after a power cut (see
+[Cutting the power](#cutting-the-power)). The command's output also appears
 in the console, in order with everything else, and a program that cannot be
 started says so on the command's standard error (with status 127 or 126, as
 in a shell).
@@ -412,6 +418,8 @@ guest given no more memory than it needs lets more run at once.
 | `--pauses SEED:GAP:MAX` | Likewise pauses: each holds the thread that is running then, for up to `MAX` (at most 4.29 s), while the others run. |
 | `--faults-until BRANCH` | No fault comes after this branch count. Up to there the run is the one it is without this option. |
 | `--explain BRANCH` | Report what the other threads did to the held one's memory during the pause at this branch count (see [Pinpointing a failure](#pinpointing-a-failure)). |
+| `--disk-log FILE` | Log every block the guest writes, every flush, and what the command prints, in order (on run only). The guest cannot tell. |
+| `--after-cut CUT` | Start from the disk a power cut left (on run only): CUT is a JSON file as `seedvm powercut` writes them. |
 | `--probe-gap N` | Stop about every `N` branches and record the registers. Injects nothing; used to test exact stops. |
 | `--log FILE` | Write a record of every exit. |
 | `--memory-dump FILE` | Write guest RAM at power-off. |
@@ -571,6 +579,71 @@ The exit code is 0 when a fault decides, 1 when the run fails without any
 (then `decides` is `null`: the boot seed alone gives the failure), and 2 for
 an error, such as a run that succeeds. `run` and `resume` explain a pause of
 their own with `--explain BRANCH`.
+
+## Cutting the power
+
+A disk says that a block is written before it is: until the guest flushes it,
+the block may be in the disk's cache only, and a power cut takes any of those
+blocks and leaves the others. A program that forgets a flush, or counts on two
+blocks being written together, passes every test in which nothing pulls the
+plug. `examples/crash.py inplace` writes a file of three blocks over and over,
+and fsyncs it each time before it says that it is saved:
+
+    crash=$(cat examples/crash.py)
+    target/release/seedvm powercut --seed 1 --memory 512 --disk out/rootfs.ext4 \
+        --cut-seeds 1..32 --check "python3 -c '$crash' check" --out out/cuts \
+        -- python3 -c "$crash" inplace >out/cuts.json
+    jq -c '.counts, .smallest.lost' out/cuts.json
+
+The program runs once. Each cut seed is then a moment in that run and a choice
+of which blocks, of those not flushed yet, the disk had not written: a third of
+the moments are just after the program printed something, a third just before a
+flush, when the most can be lost, and the rest anywhere. For each, the guest
+boots from what the disk held, with its clock a moment after the cut, mounts it
+(which replays the file system's journal), and runs the `--check`, a script
+for the image's `sh`. The check's standard input is what the program had
+printed by the cut, so it can hold the program to what it said: here, that
+the file is whole, and no older than the last state said to be saved. A check
+that ends with status 0 passes; anything else is a failure, and so is one that
+takes more than `--check-time` (60s of virtual time), or a disk that does not
+mount.
+
+One disk in six fails here, and the smallest loss that is enough is one block:
+
+    {"record":125,...,"block":40458,"file":"/var/lib/crash/state","offset":0}
+
+that is, the first block of the file kept its old state while the other two got
+the new one: the power went during the fsync, and nothing says that a write of
+three blocks is all or nothing. (`crash.py rename` does it right, and passes.)
+The document on stdout has:
+
+- `workload`: the program's run, with how many `writes` (blocks) and
+  `flushes` it made.
+- `cuts`: every cut, with its `cut_seed`, the `branch` and virtual time it
+  came at, how many bytes the program had `printed`, how many blocks were
+  `unflushed` and how many of those are `lost`, how the check ended, its
+  files, and the command line that makes it again.
+- `smallest`: the first cut that fails, with as little lost as still fails the
+  check the same way. `lost` lists those blocks, each with where it is on the
+  disk and which file it is of (`null` for the file system's own blocks, and
+  for direct I/O, which does not go through the page cache). An empty list says
+  that nothing the disk had been given needs to be lost: the program did not
+  even write it by then, or left its files so in between. `complete` is false
+  if the search was given up after 256 checks.
+
+The exit code is 0 when every check passes, 1 when one fails, and 2 for an
+error, such as a check that fails on the disk of the whole run, without a cut.
+The program's run takes any of `run`'s options, and faults among them; the
+checks take the same but for its faults and its `--max-virtual-time`, which is
+a way to cut short a server that does not end. A run after a cut is a run like
+any other: `--log`, `--snapshot-at` and the rest work on it, and with
+`--disk-log` it can be cut in its turn, in the middle of the recovery.
+
+A few programs of the root image, each committing records in a loop and
+printing each one's number once it is committed: SQLite with
+`synchronous=FULL`, PostgreSQL and etcd lose nothing in 48 cuts or more, and
+SQLite with `synchronous=NORMAL`, PostgreSQL with `fsync=off` and etcd with
+`--unsafe-no-fsync` lose records they had committed, as they say they may.
 
 ## A project's test suite: qarax
 
@@ -788,6 +861,9 @@ hours.
   take about 1.8 µs: an IBPB before every return to user space (VMSCAPE), the
   L1 data cache flush on entering the guest (L1TF), and page-table isolation.
   A host without them runs stops and exits about 30% faster.
+- A power cut takes or leaves whole 4 KiB blocks. A disk may promise only
+  512-byte sectors, so a program that is safe here could still find a block
+  torn in the middle.
 - Snapshots are tied to the kernel image and the disk image (not to the CPU:
   the i7-8750H and the Xeon 8488C resume each other's).
 - Virtual time comes from one hardware counter. On the tested CPU, two
@@ -804,7 +880,7 @@ hours.
 | `kernel/` | Guest kernel config, patches and build script. |
 | `rootfs/` | The root filesystem: package list and lock, build script, workloads. |
 | `scripts/` | Initramfs build and the test scripts. |
-| `examples/` | A deliberately flaky program, for explore (the loop above, and `workloads.sh`). |
+| `examples/` | Programs with bugs on purpose: a flaky one, for explore and pinpoint, and one that a power cut breaks. `workloads.sh` runs both. |
 | `consumers/` | Harnesses that run other projects under seedvm: qarax's test suite, and a qarax cluster. |
 
 ## Licence

@@ -1,4 +1,4 @@
-//! The byte encoding of snapshot state: little-endian integers in a fixed
+//! The byte encoding of snapshots and disk logs: little-endian integers in a fixed
 //! order, written and read by each component itself. Decoding never trusts
 //! the input: every read is bounds-checked.
 
@@ -52,7 +52,7 @@ impl<'a> Dec<'a> {
 
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.data.len() < n {
-            bail!("the snapshot state ends early");
+            bail!("the data ends early");
         }
         let (head, tail) = self.data.split_at(n);
         self.data = tail;
@@ -67,7 +67,7 @@ impl<'a> Dec<'a> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            v => bail!("the snapshot state has {v} where a boolean belongs"),
+            v => bail!("the data has {v} where a boolean belongs"),
         }
     }
 
@@ -92,12 +92,12 @@ impl<'a> Dec<'a> {
 
     pub fn pod<T: FromBytes>(&mut self) -> Result<T> {
         let bytes = self.bytes()?;
-        T::read_from_bytes(bytes).map_err(|_| anyhow::anyhow!("a KVM structure in the snapshot has the wrong size"))
+        T::read_from_bytes(bytes).map_err(|_| anyhow::anyhow!("a KVM structure has the wrong size"))
     }
 
     pub fn finish(self) -> Result<()> {
         if !self.data.is_empty() {
-            bail!("the snapshot state has {} bytes left over", self.data.len());
+            bail!("the data has {} bytes left over", self.data.len());
         }
         Ok(())
     }

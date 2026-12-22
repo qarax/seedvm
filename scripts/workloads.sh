@@ -49,6 +49,14 @@
 #      runs that end their faults there and just before must fail and pass,
 #      and the explained run must be the failing one, step for step, and name
 #      the other process's write between the held one's read and write.
+#  10. Power cuts (examples/crash.py, and SQLite): seedvm powercut must find
+#      disks that fail the check of a program that writes in place, and of one
+#      that does not wait for its writes, and none for one that does it right
+#      or for SQLite. The smallest loss must be one block of the program's
+#      file, its run must reproduce, and the cuts must be the same however many
+#      run at once. A run must not change for being logged, nor its log when
+#      perturbed; a run after a cut must end the same when perturbed, and when
+#      resumed from a snapshot.
 set -euo pipefail
 
 runs=${1:-20}
@@ -316,6 +324,77 @@ else
 	fi
 	say "    $(pinpointed '.explain.conflicts[0] | "\(.kind), \(.memory.file): \(.before.instruction); \(.during.comm) (\(.during.tid)) \(.during.instruction); \(.after.instruction)"')"
 fi
+
+# 10.
+crash=$(cat "$repo/examples/crash.py")
+say ""
+say "10. power cuts (examples/crash.py), and SQLite's"
+opts=(--memory 512 --disk "$rootfs")
+check="python3 -c '$crash' check"
+
+# powercut NAME SEEDS EXIT CHECK [options...] -- COMMAND: seedvm powercut,
+# which must exit with EXIT; its document goes to $out/NAME.json.
+powercut() {
+	local name=$1 seeds=$2 expected=$3 check=$4 status=0
+	shift 4
+	"$vmm" powercut --kernel "$kernel" --initramfs "$initramfs" --seed 1 "${opts[@]}" --cut-seeds "$seeds" \
+		--check "$check" --out "$out/$name" "$@" >"$out/$name.json" 2>"$out/$name.err" || status=$?
+	if [ "$status" -ne "$expected" ]; then
+		fail "powercut $name exits with $status, not $expected: $(cat "$out/$name.err") $(jq -c .counts "$out/$name.json")"
+	fi
+	say "  $name: $(jq -r '"\(.counts | tojson) of \(.powercut.cut_seeds | length) cuts in a run of \(.workload.writes) blocks written and \(.workload.flushes) flushes; \(.powercut.runs) runs"' "$out/$name.json")"
+}
+
+powercut cut-inplace 1..32 1 "$check" -- python3 -c "$crash" inplace
+smallest=$(jq -r '.smallest | "\(.complete) \(.lost | length) \(.lost[0].file)"' "$out/cut-inplace.json")
+if [ "$smallest" != "true 1 /var/lib/crash/state" ]; then
+	fail "the smallest loss is not one block of the program's file: $smallest"
+fi
+status=0
+eval "$(jq -r .smallest.reproduce "$out/cut-inplace.json")" 2>"$out/cut-again.stderr" >/dev/null || status=$?
+if [ "$status" != "$(jq .smallest.exit_code "$out/cut-inplace.json")" ] || ! cmp -s "$out/cut-again.stderr" "$(jq -r .smallest.stderr "$out/cut-inplace.json")"; then
+	fail "the smallest loss does not reproduce (exit $status)"
+fi
+say "    $(jq -r '.smallest.lost[0] | "without the block at \(.offset) of \(.file)"' "$out/cut-inplace.json"): $(cat "$out/cut-again.stderr")"
+powercut cut-alone 1..32 1 "$check" --jobs 1 -- python3 -c "$crash" inplace
+cuts='[(.cuts[], .smallest) | {cut_seed, branch, printed, unflushed, lost, verdict, status}]'
+if [ "$(jq -c "$cuts" "$out/cut-inplace.json")" != "$(jq -c "$cuts" "$out/cut-alone.json")" ]; then
+	fail "one at a time, the cuts are others"
+fi
+powercut cut-early 1..32 1 "$check" -- python3 -c "$crash" early
+powercut cut-rename 1..64 0 "$check" -- python3 -c "$crash" rename
+powercut cut-sqlite 1..64 0 '
+	last=$(grep committed | tail -1 | cut -d" " -f2)
+	[ -n "$last" ] || exit 0
+	[ "$(sqlite3 /root/db "PRAGMA integrity_check")" = ok ] || exit 3
+	[ "$(sqlite3 /root/db "SELECT count(*) FROM t")" -ge "$last" ]' -- sh -c '
+	sqlite3 -batch /root/db "PRAGMA journal_mode=WAL; CREATE TABLE t(n INTEGER)" >/dev/null
+	sync
+	{ echo "PRAGMA synchronous=FULL;"
+	for i in $(seq 1 100); do echo "INSERT INTO t VALUES($i); SELECT '\''committed $i'\'';"; done; } | sqlite3 -batch /root/db'
+
+cmd=(-- python3 -c "$crash" rename)
+boot cut-ref 1 "${opts[@]}" "${cmd[@]}"
+boot cut-logged 1 "${opts[@]}" --disk-log "$out/cut.log" "${cmd[@]}"
+ends_like cut-logged cut-ref
+cmd=(--after-cut "$out/cut.json" -- python3 -c "$crash" check)
+echo '{"log": "cut.log", "at": 300, "lost": []}' >"$out/cut.json"
+boot cut-after 1 "${opts[@]}" "${cmd[@]}"
+at=$(($(field branches cut-after) * 3 / 4))
+boot cut-straight 1 "${opts[@]}" --snapshot-at "$at" --snapshots "$out/cut-snaps" "${cmd[@]}"
+ends_like cut-straight cut-after
+resume cut-resumed "$out/cut-snaps/$at" --disk "$rootfs"
+ends_like cut-resumed cut-after
+start_hog
+perturbed_boot cut-p1 1 "${opts[@]}" --disk-log "$out/cut-p1.log" -- python3 -c "$crash" rename
+ends_like cut-p1 cut-ref
+perturbed_boot cut-p2 1 "${opts[@]}" "${cmd[@]}"
+ends_like cut-p2 cut-after
+stop_hog
+if ! cmp "$out/cut.log" "$out/cut-p1.log"; then
+	fail "a perturbed run's disk log differs"
+fi
+say "  a logged run ends as one that is not, and a perturbed one leaves the same log; a run after a cut ends the same perturbed and resumed"
 
 say ""
 if [ "$failed" -eq 0 ]; then

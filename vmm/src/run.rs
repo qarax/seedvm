@@ -1,5 +1,5 @@
-//! What a run asks the guest init to run: a command, its environment and
-//! working directory (the guest side is kernel patch 0009 and the init's
+//! What a run asks the guest init to run: a command, its environment, working
+//! directory and standard input (the guest side is kernel patch 0009 and the init's
 //! command.rs). It belongs to the run: a snapshot carries it.
 
 use anyhow::{Result, bail};
@@ -25,6 +25,8 @@ pub struct Command {
     pub workdir: String,
     /// The uid and gid it runs as; root without.
     pub user: Option<(u32, u32)>,
+    /// What it reads from its standard input.
+    pub stdin: Vec<u8>,
 }
 
 /// DEFAULT_ENV as `KEY=VALUE` entries.
@@ -63,15 +65,24 @@ impl Command {
             }
         }
         let env = merged.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
-        let command = Command { argv, env, workdir, user };
-        if command.description().len() > MAX_DESCRIPTION {
-            bail!("the command and its environment take more than {MAX_DESCRIPTION} bytes");
+        Command { argv, env, workdir, user, stdin: Vec::new() }.checked()
+    }
+
+    /// The command with `stdin` to read.
+    pub fn with_stdin(self, stdin: Vec<u8>) -> Result<Self> {
+        Command { stdin, ..self }.checked()
+    }
+
+    fn checked(self) -> Result<Self> {
+        if self.description().len() > MAX_DESCRIPTION {
+            bail!("the command, its environment and its standard input take more than {MAX_DESCRIPTION} bytes");
         }
-        Ok(command)
+        Ok(self)
     }
 
     /// What the guest reads from /proc/seedvm-run: records `KIND=VALUE`,
-    /// each ended by a NUL.
+    /// each ended by a NUL, and last the standard input, if there is any, as
+    /// `stdin=` and everything after it.
     pub fn description(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let records = self.argv.iter().map(|a| ("arg", a)).chain(self.env.iter().map(|e| ("env", e)));
@@ -81,6 +92,10 @@ impl Command {
             out.push(b'=');
             out.extend_from_slice(value.as_bytes());
             out.push(0);
+        }
+        if !self.stdin.is_empty() {
+            out.extend_from_slice(b"stdin=");
+            out.extend_from_slice(&self.stdin);
         }
         out
     }
@@ -97,6 +112,7 @@ impl Command {
                     Json::Obj(vec![("uid", Json::Num(uid.into())), ("gid", Json::Num(gid.into()))])
                 }),
             ),
+            ("stdin_bytes", Json::Num(self.stdin.len() as u64)),
         ])
     }
 
@@ -109,6 +125,7 @@ impl Command {
         }
         e.bytes(self.workdir.as_bytes());
         e.opt_u64(self.user.map(|(uid, gid)| u64::from(uid) << 32 | u64::from(gid)));
+        e.bytes(&self.stdin);
     }
 
     pub fn decode(d: &mut Dec) -> Result<Self> {
@@ -117,7 +134,7 @@ impl Command {
         let (argv, env) = (list(d)?, list(d)?);
         let workdir = String::from_utf8(d.bytes()?.to_vec())?;
         let user = d.opt_u64()?.map(|v| ((v >> 32) as u32, v as u32));
-        Ok(Command { argv, env, workdir, user })
+        Ok(Command { argv, env, workdir, user, stdin: d.bytes()?.to_vec() })
     }
 }
 
@@ -141,8 +158,13 @@ mod tests {
             env: vec!["A=1".into()],
             workdir: "/w".into(),
             user: Some((65532, 7)),
+            stdin: Vec::new(),
         };
-        assert_eq!(c.description(), b"arg=sh\0arg=-c\0arg=echo hi\0env=A=1\0workdir=/w\0user=65532:7\0");
+        let records = b"arg=sh\0arg=-c\0arg=echo hi\0env=A=1\0workdir=/w\0user=65532:7\0";
+        assert_eq!(c.description(), records);
+        let c = c.with_stdin(b"a\0b".to_vec()).unwrap();
+        assert_eq!(c.description(), [records.as_slice(), b"stdin=a\0b"].concat());
+        assert!(c.with_stdin(vec![0; MAX_DESCRIPTION]).is_err());
     }
 
     #[test]
@@ -159,6 +181,7 @@ mod tests {
     fn round_trips() {
         let c =
             Command::new(vec!["sh".into(), "x y".into()], &default_env(), &["A=1".into()], "/srv".into(), Some((1, 2)))
+                .and_then(|c| c.with_stdin(vec![0, 255]))
                 .unwrap();
         let mut e = Enc::default();
         c.encode(&mut e);

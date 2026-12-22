@@ -221,9 +221,15 @@ impl View<'_> {
     }
 
     fn file(&self, va: u64) -> Option<(String, u64)> {
+        self.file_at(translate(self.memory, self.cr3, va)?)
+    }
+
+    /// Which file the page of memory at guest-physical address `pa` holds a
+    /// part of, by its path in its own file system, and the address's offset
+    /// in it.
+    pub fn file_at(&self, pa: u64) -> Option<(String, u64)> {
         let l = &self.layout;
-        let pfn = translate(self.memory, self.cr3, va)? >> 12;
-        let page = self.u64(self.kernel.vmemmap)? + pfn * l.page_size;
+        let page = self.u64(self.kernel.vmemmap)? + (pa >> 12) * l.page_size;
         let mapping = self.u64(page + l.page_mapping)?;
         // The low bits mark memory that is no file's (PAGE_MAPPING_FLAGS).
         if mapping == 0 || mapping & 3 != 0 {
@@ -242,7 +248,7 @@ impl View<'_> {
                     names.push(name);
                 }
                 names.reverse();
-                let offset = (self.u64(page + l.page_index)? << 12) + (va & 0xfff);
+                let offset = (self.u64(page + l.page_index)? << 12) + (pa & 0xfff);
                 return Some((format!("/{}", names.join("/")), offset));
             }
             names.push(self.string(self.u64(dentry + l.dentry_name)?, NAME)?);

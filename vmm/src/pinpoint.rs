@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::report::Json;
-use crate::runs::{Job, Options, Outcome, Runs, status_text};
+use crate::runs::{Job, Options, Outcome, Runs};
 
 /// The option that ends a run's faults, and the one that explains a pause.
 const UNTIL: &str = "--faults-until";
@@ -71,17 +71,9 @@ pub fn pinpoint(program: String, args: Vec<String>) -> Result<ExitCode> {
     }
     let until = |branch: u64| vec![UNTIL.to_string(), branch.to_string()];
     let runs = Runs::prepare(&options, &[], usize::MAX)?;
-    let mut made = 0;
-    let mut make = |jobs: &[Job]| -> Result<Vec<Outcome>> {
-        let outcomes = runs.run(jobs)?;
-        made += jobs.len() as u64;
-        match jobs.iter().zip(&outcomes).find(|(_, o)| o.verdict == "error") {
-            Some((job, o)) => bail!("the run {}: {}", job.name, o.error.as_deref().unwrap_or("failed to run")),
-            None => Ok(outcomes),
-        }
-    };
+    let job = |name: String, own: &[String]| Job { name, args: options.run_args(own) };
 
-    let ends = make(&[Job { name: "all".into(), own: vec![] }, Job { name: "none".into(), own: until(0) }])?;
+    let ends = runs.make(&[job("all".into(), &[]), job("none".into(), &until(0))])?;
     let [all, none] = ends.try_into().unwrap_or_else(|_| unreachable!("two runs"));
     if all.verdict == "success" {
         bail!("the run succeeds: there is no failure to pinpoint");
@@ -95,7 +87,7 @@ pub fn pinpoint(program: String, args: Vec<String>) -> Result<ExitCode> {
         bail!("the run has no faults (--pauses, --stalls) that could decide it");
     }
 
-    let as_before = |o: &Outcome| o.verdict == all.verdict && status_text(&o.status) == status_text(&all.status);
+    let as_before = |o: &Outcome| all.same_end(o);
     let name = |count: usize| match count {
         0 => "none".to_string(),
         n if n == points.len() => "all".to_string(),
@@ -110,8 +102,8 @@ pub fn pinpoint(program: String, args: Vec<String>) -> Result<ExitCode> {
             if counts.is_empty() {
                 break;
             }
-            let jobs: Vec<Job> = counts.iter().map(|&n| Job { name: name(n), own: until(points[n - 1]) }).collect();
-            let outcomes = make(&jobs)?;
+            let jobs: Vec<Job> = counts.iter().map(|&n| job(name(n), &until(points[n - 1]))).collect();
+            let outcomes = runs.make(&jobs)?;
             let tried: Vec<(usize, bool)> = counts.iter().copied().zip(outcomes.iter().map(as_before)).collect();
             search = search.narrow(&tried);
             if let Some(i) = counts.iter().position(|&n| n == search.passes) {
@@ -123,27 +115,17 @@ pub fn pinpoint(program: String, args: Vec<String>) -> Result<ExitCode> {
 
     // A run's files, and the command line that makes it again.
     let run = |count: usize, own: &[String]| {
-        let file = |f: &str| Json::str(runs.file(&name(count), f).display().to_string());
-        vec![
-            ("result", file("result.json")),
-            ("stdout", file("stdout")),
-            ("stderr", file("stderr")),
-            ("console", file("console")),
-            ("reproduce", Json::str(options.reproduce(own))),
-        ]
-    };
-    let ended = |o: &Outcome| {
-        vec![("verdict", Json::str(o.verdict)), ("exit_code", Json::Num(o.exit_code)), ("status", o.status.clone())]
+        [runs.files(&name(count)), vec![("reproduce", Json::str(options.reproduce(own)))]].concat()
     };
     let (decides, explained, fails, passes) = match &decided {
-        None => (Json::Null, Json::Null, Json::Obj([ended(&all), run(0, &until(0))].concat()), Json::Null),
+        None => (Json::Null, Json::Null, Json::Obj([all.ended(), run(0, &until(0))].concat()), Json::Null),
         Some((search, passed)) => {
             let at = points[search.fails - 1];
             let result = runs.result(&name(search.fails))?.context("a run left no result")?;
             let here: Vec<&Value> = faults(&result)?.iter().filter(|f| f["branch"] == at).collect();
             let explained = if here.iter().any(|f| f["held"].is_object()) {
                 let own = [until(at), vec![EXPLAIN.to_string(), at.to_string()]].concat();
-                make(&[Job { name: "explained".into(), own }])?;
+                runs.make(&[job("explained".into(), &own)])?;
                 let explained = runs.result("explained")?.context("a run left no result")?;
                 Json::Raw(explained["explain"].to_string())
             } else {
@@ -152,8 +134,8 @@ pub fn pinpoint(program: String, args: Vec<String>) -> Result<ExitCode> {
             (
                 Json::Arr(here.into_iter().map(|f| Json::Raw(f.to_string())).collect()),
                 explained,
-                Json::Obj([ended(&all), run(search.fails, &until(at))].concat()),
-                Json::Obj([ended(passed), run(search.passes, &until(at - 1))].concat()),
+                Json::Obj([all.ended(), run(search.fails, &until(at))].concat()),
+                Json::Obj([passed.ended(), run(search.passes, &until(at - 1))].concat()),
             )
         }
     };
@@ -163,7 +145,7 @@ pub fn pinpoint(program: String, args: Vec<String>) -> Result<ExitCode> {
             Json::Obj(vec![
                 ("mode", Json::str(options.mode())),
                 ("faults", Json::Num(injected)),
-                ("runs", Json::Num(made)),
+                ("runs", Json::Num(runs.made())),
                 ("jobs", Json::Num(runs.cpus().len() as u64)),
                 ("out", Json::str(options.out.display().to_string())),
                 ("cwd", Json::str(std::env::current_dir()?.display().to_string())),
