@@ -376,7 +376,7 @@ guest given no more memory than it needs lets more run at once.
 | `-- COMMAND [ARGS...]` | Run this command in the root image (needs `--disk`). Without one, the init runs its built-in experiment. |
 | `--env KEY=VALUE` | Set an environment variable for the command (repeatable). The command starts with `PATH` (the usual directories), `HOME=/root` and `LANG=C.UTF-8`. |
 | `--workdir DIR` | The command's working directory (default `/`). |
-| `--seed N` | Boot seed. Feeds the guest's random number generator. |
+| `--seed N` | Boot seed. Feeds the guest's random number generator, and draws which timers fire at an exact point, and where (see [How it works](#how-it-works)). |
 | `--max-virtual-time DURATION` | End the run when virtual time reaches this, with the verdict `timeout` (on run or resume). |
 | `--result FILE` | Write the run's result as JSON. |
 | `--console FILE` | Write the guest's console (kernel, init and command output, in order) to FILE; without it the console is not kept. |
@@ -531,7 +531,8 @@ seedvm's own stdout and stderr, and explore's document says what every run
 did and how to run each again. Here is the loop, end to end, with a
 deliberately flaky program, `examples/flaky.py`: two threads that race on a
 counter, which only some seeds' schedules break, and a lease that only a long
-pause (a stall) breaks.
+pause (a stall) breaks. (Its third mode, `shared`, is a race that shows only
+when the kernel preempts a program in mid-computation.)
 
 Check the host, and import an image (once):
 
@@ -598,7 +599,11 @@ Record both runs with `--log`, then:
   one for the timer slack does the VMM stop it exactly there. Exits come at
   the same points of the guest's execution in every run, so this is as
   deterministic as stopping at the deadline, and much cheaper: most deadlines
-  then cost no stop at all. An idle guest still skips exactly to the deadline.
+  then cost no stop at all. Code between two exits closer together than the
+  slack would never be preempted that way, and its races never found, so one
+  timer in eight, drawn from the seed, fires at an exact point within the slack
+  instead, whatever exits come first (`vmm/src/timer.rs`). An idle guest still
+  skips exactly to the deadline.
 - **No host clock or host randomness.** The guest kernel is patched so it never
   reads the CPU's timestamp counter; when a program reads it (the Go runtime
   does), the kernel answers with virtual time. The CPU's random-number

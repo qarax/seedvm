@@ -128,12 +128,12 @@ pub fn port_class(port: u16) -> ExitClass {
 }
 
 impl Machine {
-    /// `timer_slack`: how late the event timer may fire (timer.rs).
-    pub fn new(block: Option<VirtioBlk>, timer_slack: u64, command: Option<Command>, outputs: Outputs) -> Self {
+    /// `timer`: the event timer, not armed.
+    pub fn new(block: Option<VirtioBlk>, timer: EventTimer, command: Option<Command>, outputs: Outputs) -> Self {
         let description = command.as_ref().map_or(Vec::new(), Command::description);
         Machine {
             pic: Pic::new(),
-            timer: EventTimer::new(timer_slack),
+            timer,
             cmos: Cmos::default(),
             console: Sink::new(outputs.console, 0),
             stdout: Sink::new(outputs.stdout, 0),
@@ -219,14 +219,16 @@ impl Machine {
         Ok(Machine { pic, timer, cmos, console, stdout, stderr, command, description, status, block })
     }
 
-    /// Fires the timer if virtual time `now` has reached its deadline;
+    /// Fires the timer if at virtual time `now` a guest exit may (timer.rs);
     /// returns the deadline when it fired.
     pub fn advance(&mut self, now: u64) -> Option<u64> {
-        let fired = self.timer.advance(now);
-        if fired.is_some() {
-            self.pic.pulse(TIMER_IRQ);
-        }
-        fired
+        self.timer.advance(now).inspect(|_| self.pic.pulse(TIMER_IRQ))
+    }
+
+    /// Fires the timer of an idle guest, which has skipped to its deadline;
+    /// returns the deadline.
+    pub fn wake(&mut self) -> Option<u64> {
+        self.timer.wake().inspect(|_| self.pic.pulse(TIMER_IRQ))
     }
 
     /// Virtual time of the next timer deadline, if the timer is armed.

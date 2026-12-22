@@ -9,11 +9,19 @@ In a guest, the command can carry it: python3 -c "$(cat examples/flaky.py)" leas
     python3 flaky.py lease     A worker must renew a 50 ms lease while it works.
                                A pause longer than that (a stall) lets the
                                lease expire: it says so and exits 1.
+    python3 flaky.py shared    Two processes add to one counter in shared
+                               memory without a lock, and read the clock after
+                               each addition. Additions are lost only if the
+                               kernel preempts a process in the middle of one:
+                               it says how many and exits 1.
 
 Which schedule a run gets depends on its boot seed (through addresses, hash
-seeds and so the moments the threads switch); a pause comes only from a stall.
+seeds and so the moments the threads switch, and through the timers that fire
+at a seeded point); a pause comes only from a stall.
 """
 
+import mmap
+import os
 import sys
 import threading
 import time
@@ -62,4 +70,27 @@ def lease():
     print("the lease held")
 
 
-{"counter": counter, "lease": lease}[sys.argv[1]](*map(int, sys.argv[2:]))
+def shared():
+    n = 4_000
+    total = memoryview(mmap.mmap(-1, 8)).cast("q")
+
+    def add():
+        for _ in range(n):
+            seen = total[0]
+            for _ in range(200):  # most of the time goes to the addition
+                pass
+            total[0] = seen + 1
+            time.monotonic()
+
+    child = os.fork()
+    add()
+    if child == 0:
+        os._exit(0)
+    os.waitpid(child, 0)
+    if total[0] != 2 * n:
+        print(f"lost {2 * n - total[0]} of {2 * n} additions")
+        sys.exit(1)
+    print(f"all {2 * n} additions")
+
+
+{"counter": counter, "lease": lease, "shared": shared}[sys.argv[1]](*map(int, sys.argv[2:]))
