@@ -41,6 +41,14 @@
 #   8. A program stuck reading a pipe nobody writes to: the run must end after
 #      an idle hour, with the verdict idle_timeout, and a resume of a snapshot
 #      taken in that hour must end as the straight run did.
+#   9. The race with a narrow window (examples/flaky.py narrow), under seeds 1
+#      to 32 with pauses: as in 5. A run with pauses must end the same when
+#      perturbed, and when resumed from snapshots at a pause's stop and one
+#      branch on, while the pause is still on its way to where it lands. For a
+#      failing seed, seedvm pinpoint must find the pause that decides it: the
+#      runs that end their faults there and just before must fail and pass,
+#      and the explained run must be the failing one, step for step, and name
+#      the other process's write between the held one's read and write.
 set -euo pipefail
 
 runs=${1:-20}
@@ -257,6 +265,56 @@ ends_like stuck-resumed stuck
 say "  the straight run took $(field wall.total_ms stuck-ref) ms of host time"
 if [ "$(field verdict stuck-ref)" != idle_timeout ]; then
 	fail "the stuck program's run ended with the verdict $(field verdict stuck-ref)"
+fi
+
+# 9.
+say ""
+say "9. its race with a narrow window (examples/flaky.py narrow), boot seeds 1 to 32 with pauses"
+opts=(--memory 512 --disk "$rootfs" --pauses 1:1000000:5ms)
+cmd=(-- python3 -c "$flaky" narrow)
+run_explore narrow --initramfs "$initramfs" --seeds 1..32 "${opts[@]}" "${cmd[@]}"
+found narrow seeds
+reproduces narrow
+seed=$(jq 'first(.runs[] | select(.verdict == "success")).seed' "$out/narrow.json")
+boot narrow-ref "$seed" "${opts[@]}" "${cmd[@]}"
+at=$(jq '[.faults[] | select(.steps > 1)][-1].branch' "$out/narrow-ref.json")
+boot narrow-straight "$seed" "${opts[@]}" --snapshot-at "$at,$((at + 1))" --snapshots "$out/narrow-snaps" "${cmd[@]}"
+ends_like narrow-straight narrow-ref
+resume narrow-r1 "$out/narrow-snaps/$at" --disk "$rootfs"
+ends_like narrow-r1 narrow-ref
+resume narrow-r2 "$out/narrow-snaps/$((at + 1))" --disk "$rootfs"
+ends_like narrow-r2 narrow-ref
+start_hog
+perturbed_boot narrow-p1 "$seed" "${opts[@]}" "${cmd[@]}"
+ends_like narrow-p1 narrow-ref
+perturbed_resume narrow-p2 "$out/narrow-snaps/$at" --disk "$rootfs"
+ends_like narrow-p2 narrow-ref
+stop_hog
+say "  seed $seed, $(field stops.pauses narrow-ref) pauses: a perturbed run, and 2 quiet resumes and a perturbed one from a pause's stop and just after, end as the straight run did"
+seed=$(jq 'first(.runs[] | select(.verdict == "failed")).seed // empty' "$out/narrow.json")
+status=0
+"$vmm" pinpoint --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" "${opts[@]}" --out "$out/pinpoint" "${cmd[@]}" \
+	>"$out/pinpoint.json" 2>"$out/pinpoint.err" || status=$?
+if [ "$status" -ne 0 ]; then
+	fail "pinpoint did not find what decides seed $seed (exit $status): $(cat "$out/pinpoint.err")"
+else
+	pinpointed() { jq -r "$1" "$out/pinpoint.json"; }
+	say "  seed $seed fails by $(pinpointed '.decides[0] | "the pause at branch \(.branch), \(.ns / 1000 | round) us of \(.held.comm) (\(.held.tid))"'), found in $(pinpointed .pinpoint.runs) runs of $(pinpointed .pinpoint.faults) faults"
+	for end in fails passes; do
+		status=0
+		eval "$(pinpointed ".$end.reproduce")" >"$out/pinpoint.$end.stdout" 2>/dev/null || status=$?
+		if [ "$status" != "$(pinpointed ".$end.exit_code")" ] || ! cmp -s "$out/pinpoint.$end.stdout" "$(pinpointed ".$end.stdout")"; then
+			fail "the run that $end does not reproduce (exit $status)"
+		fi
+		say "    $end: $(cat "$out/pinpoint.$end.stdout")"
+	done
+	if [ "$(jq -r .trace "$out/pinpoint/explained/result.json")" != "$(jq -r .trace "$(pinpointed .fails.result)")" ]; then
+		fail "the explained run is not the failing one"
+	fi
+	if [ "$(pinpointed '.explain.conflicts[0] | "\(.kind) \(.before.access) \(.during.access) \(.after.access)"')" != "interleaved read write write" ]; then
+		fail "the lost addition is not the first conflict: $(pinpointed '.explain | tojson')"
+	fi
+	say "    $(pinpointed '.explain.conflicts[0] | "\(.kind), \(.memory.file): \(.before.instruction); \(.during.comm) (\(.during.tid)) \(.during.instruction); \(.after.instruction)"')"
 fi
 
 say ""

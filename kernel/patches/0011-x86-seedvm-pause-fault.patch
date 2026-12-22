@@ -1,0 +1,132 @@
+x86: seedvm pause fault
+
+The VMM can hold one thread where it is while every other thread runs on, as
+a scheduler that took the CPU from it there would: it raises IRQ6 at a point
+of its choosing, and the handler gives the interrupted thread task work that
+sleeps for the time the VMM asks. Task work runs on the way back to user
+space, where a thread holds none of the kernel's locks, so however long the
+pause, only other programs' use of what the thread holds can wait for it.
+
+A table of offsets lets the VMM read from the kernel's memory which thread it
+held and in which file that thread was.
+
+--- a/arch/x86/kernel/seedvm.c	2026-12-22 21:52:45.519612741 +0200
++++ b/arch/x86/kernel/seedvm.c	2026-12-22 22:12:21.341716288 +0200
+@@ -20,16 +20,26 @@
+  * Port 0xdfc, 32-bit write: the command's wait status.
+  * Ports 0xe00 and 0xe04, 32-bit write: the command's standard output and
+  *   standard error, a buffer at a time, as for the console.
++ * Port 0xe08, 32-bit read: after IRQ6, how long to hold the interrupted
++ *   thread, in nanoseconds (0: not at all).
++ * Port 0xe0c, 8-bit write: the running thread was held, and goes on.
+  */
+ #include <linux/clockchips.h>
+ #include <linux/clocksource.h>
+ #include <linux/console.h>
++#include <linux/dcache.h>
+ #include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/hrtimer.h>
+ #include <linux/init.h>
++#include <linux/interrupt.h>
+ #include <linux/io.h>
++#include <linux/mm.h>
+ #include <linux/notifier.h>
+ #include <linux/proc_fs.h>
+ #include <linux/reboot.h>
++#include <linux/slab.h>
++#include <linux/task_work.h>
+ #include <linux/tty.h>
+ #include <linux/tty_driver.h>
+ #include <linux/uaccess.h>
+@@ -45,6 +55,10 @@
+ #define SEEDVM_PORT_STATUS	0xdfc
+ #define SEEDVM_PORT_STDOUT	0xe00
+ #define SEEDVM_PORT_STDERR	0xe04
++#define SEEDVM_PORT_PAUSE_NS	0xe08
++#define SEEDVM_PORT_PAUSE_OVER	0xe0c
++
++#define SEEDVM_IRQ_PAUSE	6
+ 
+ static u64 seedvm_clock_read(struct clocksource *cs)
+ {
+@@ -326,3 +340,79 @@
+ 	return 0;
+ }
+ device_initcall(seedvm_run_init);
++
++/*
++ * The pause fault: at a point of its choosing the VMM raises IRQ6, and the
++ * thread it interrupts is held for a while, as if the CPU had been taken from
++ * it there, while every other thread runs on. The thread sleeps on its way
++ * back to user space, where it holds none of the kernel's locks; a pause that
++ * finds it in the kernel so holds it as its system call or fault returns.
++ */
++#define SEEDVM_NEVER_HELD	(PF_KTHREAD | PF_USER_WORKER | PF_EXITING)
++
++struct seedvm_pause {
++	struct callback_head	work;
++	u32			ns;
++};
++
++static void seedvm_hold(struct callback_head *work)
++{
++	struct seedvm_pause *pause = container_of(work, struct seedvm_pause, work);
++	ktime_t until = ktime_add_ns(ktime_get(), pause->ns);
++
++	kfree(pause);
++	/* A wakeup meant for an earlier sleep may come during this one. */
++	do {
++		set_current_state(TASK_UNINTERRUPTIBLE);
++	} while (schedule_hrtimeout(&until, HRTIMER_MODE_ABS));
++	outb(0, SEEDVM_PORT_PAUSE_OVER);
++}
++
++static irqreturn_t seedvm_pause_irq(int irq, void *dev)
++{
++	/* 0 when a pause came before the last one's interrupt was handled. */
++	u32 ns = inl(SEEDVM_PORT_PAUSE_NS);
++	struct seedvm_pause *pause;
++
++	/* These do not go back to user space. */
++	if (!ns || current->flags & SEEDVM_NEVER_HELD)
++		return IRQ_HANDLED;
++	pause = kmalloc(sizeof(*pause), GFP_ATOMIC);
++	if (!pause)
++		return IRQ_HANDLED;
++	pause->ns = ns;
++	init_task_work(&pause->work, seedvm_hold);
++	if (task_work_add(current, &pause->work, TWA_RESUME))
++		kfree(pause);
++	return IRQ_HANDLED;
++}
++
++static int __init seedvm_pause_init(void)
++{
++	return request_irq(SEEDVM_IRQ_PAUSE, seedvm_pause_irq, 0, "seedvm-pause", NULL);
++}
++device_initcall(seedvm_pause_init);
++
++/*
++ * Where the VMM finds, in the kernel's memory, which thread is running and
++ * which file a page belongs to (vmm/src/introspect.rs reads this table in this
++ * order). The kernel itself does nothing for it.
++ */
++const u32 seedvm_layout[] __used = {
++	offsetof(struct task_struct, flags),
++	SEEDVM_NEVER_HELD,
++	offsetof(struct task_struct, pid),
++	offsetof(struct task_struct, tgid),
++	offsetof(struct task_struct, comm),
++	sizeof(struct pt_regs),
++	offsetof(struct pt_regs, ip),
++	offsetof(struct pt_regs, cs),
++	sizeof(struct page),
++	offsetof(struct page, mapping),
++	offsetof(struct page, __folio_index),
++	offsetof(struct address_space, host),
++	offsetof(struct inode, i_dentry),
++	offsetof(struct dentry, d_u.d_alias),
++	offsetof(struct dentry, d_parent),
++	offsetof(struct dentry, d_name.name),
++};

@@ -11,6 +11,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use crate::block::{self, Disk, VirtioBlk};
 use crate::cmos::{self, Cmos};
 use crate::codec::{Dec, Enc};
+use crate::pause::{self, Pause};
 use crate::pic::{self, Pic};
 use crate::run::Command;
 use crate::timer::{self, EventTimer};
@@ -90,6 +91,7 @@ pub enum Effect {
 pub struct Machine {
     pub pic: Pic,
     timer: EventTimer,
+    pub pause: Pause,
     cmos: Cmos,
     console: Sink,
     stdout: Sink,
@@ -123,6 +125,7 @@ pub fn port_class(port: u16) -> ExitClass {
         timer::ARM | timer::STOP => ExitClass::Timer,
         SEEDVM_POWER_OFF => ExitClass::PowerOff,
         SEEDVM_RUN_SIZE | SEEDVM_RUN_PAGE | SEEDVM_STATUS => ExitClass::Run,
+        pause::LENGTH | pause::OVER => ExitClass::Pause,
         _ => unreachable!("port {port:#x} has no device"),
     }
 }
@@ -134,6 +137,7 @@ impl Machine {
         Machine {
             pic: Pic::new(),
             timer,
+            pause: Pause::default(),
             cmos: Cmos::default(),
             console: Sink::new(outputs.console, 0),
             stdout: Sink::new(outputs.stdout, 0),
@@ -185,6 +189,7 @@ impl Machine {
     pub fn encode(&self, e: &mut Enc) {
         self.pic.encode(e);
         self.timer.encode(e);
+        self.pause.encode(e);
         self.cmos.encode(e);
         for n in self.output_bytes() {
             e.u64(n);
@@ -203,7 +208,8 @@ impl Machine {
     /// `disk` is the base image the run resumes with; the caller has checked
     /// that it is the snapshot's.
     pub fn decode(d: &mut Dec, disk: Option<Disk>, outputs: Outputs) -> Result<Self> {
-        let (pic, timer, cmos) = (Pic::decode(d)?, EventTimer::decode(d)?, Cmos::decode(d)?);
+        let (pic, timer) = (Pic::decode(d)?, EventTimer::decode(d)?);
+        let (pause, cmos) = (Pause::decode(d)?, Cmos::decode(d)?);
         let console = Sink::new(outputs.console, d.u64()?);
         let stdout = Sink::new(outputs.stdout, d.u64()?);
         let stderr = Sink::new(outputs.stderr, d.u64()?);
@@ -216,7 +222,14 @@ impl Machine {
             (true, None) => bail!("the snapshot has a disk: resume it with --disk"),
             (false, Some(_)) => bail!("the snapshot has no disk: resume it without --disk"),
         };
-        Ok(Machine { pic, timer, cmos, console, stdout, stderr, command, description, status, block })
+        Ok(Machine { pic, timer, pause, cmos, console, stdout, stderr, command, description, status, block })
+    }
+
+    /// Asks the guest to hold the thread it is running, if a pause lands here.
+    pub fn land_pause(&mut self) -> Option<pause::Coming> {
+        let landed = self.pause.land()?;
+        self.pic.pulse(pause::IRQ);
+        Some(landed)
     }
 
     /// Fires the timer if at virtual time `now` a guest exit may (timer.rs);
@@ -287,6 +300,10 @@ impl Machine {
                 4 => data.copy_from_slice(&(self.description.len() as u32).to_le_bytes()),
                 n => bail!("{n}-byte read of the seedvm run size port"),
             },
+            pause::LENGTH => match data.len() {
+                4 => data.copy_from_slice(&self.pause.take().to_le_bytes()),
+                n => bail!("{n}-byte read of the seedvm pause port"),
+            },
             _ => bail!("unhandled port read: {}-byte in from {port:#x}", data.len()),
         }
         Ok(())
@@ -325,6 +342,10 @@ impl Machine {
                 [a, b, c, d] => self.status = Some(u32::from_le_bytes([*a, *b, *c, *d])),
                 _ => bail!("{}-byte write to the seedvm status port", data.len()),
             },
+            // It asks for nothing: it tells the VMM when (vmm.rs).
+            pause::OVER => {
+                byte(port, data)?;
+            }
             SEEDVM_POWER_OFF => {
                 byte(port, data)?;
                 return Ok(Effect::PowerOff);

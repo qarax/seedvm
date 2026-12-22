@@ -29,8 +29,13 @@ loopback).
   snapshots; seedvm tracks which written blocks the guest has flushed.
 - **Real software.** A reproducible Alpine root filesystem with PostgreSQL,
   SQLite, etcd and Python, built without root.
-- **Faults.** One so far: a stall, where time jumps forward while the guest
-  does not run (what a paused VM looks like from inside).
+- **Faults.** A stall, where time jumps forward while the guest does not run
+  (what a paused VM looks like from inside), and a pause, where one thread
+  stops at a chosen instruction and every other one runs on (what a race
+  needs).
+- **Causes.** Of a failing run's faults, `seedvm pinpoint` finds the one that
+  decides that it fails, and shows what the other threads did meanwhile to the
+  memory the held thread was using.
 
 ## Requirements
 
@@ -150,8 +155,12 @@ more than an hour needs a longer `--max-idle-time`.
 size), and `stdout` and `stderr` (where the command's went, and their sizes;
 `from` is how much of each the run had written before a resume began);
 `snapshots` (what this invocation saved: each one's `path`, the `branch` it
-was taken at, `ms` it took, `state_bytes` and `at_ms` after start); and the
-statistics above. When seedvm fails once it has read its options, `--result`
+was taken at, `ms` it took, `state_bytes` and `at_ms` after start); `faults`
+(those this invocation injected: each one's `fault`, `stall` or `pause`, the
+`branch` and virtual time it came at, and how many `ns` it lasts; for a pause
+the `steps` from there to the instruction it landed on, and the thread it
+`held`, `null` if it found none); `explain` (with `--explain`, see
+[Pinpointing a failure](#pinpointing-a-failure)); and the statistics above. When seedvm fails once it has read its options, `--result`
 gets `{"verdict":"error","exit_code":2,"error":"..."}`; a usage error is
 only reported on stderr.
 
@@ -399,7 +408,10 @@ guest given no more memory than it needs lets more run at once.
 | `--timer-slack DURATION` | How late a timer interrupt may come, in virtual time (default 1 ms, at most 1 s). 0 makes every timer deadline an exact stop. Part of the run: a resume continues with its snapshot's. |
 | `--snapshot-at B,...` | Stop at these branch counts (on run or resume: a snapshot carries none); given more than once, at all of them. |
 | `--snapshots DIR` | Save a snapshot at each of those stops, in `DIR/<branch count>`. |
-| `--stalls SEED:GAP:MAX_NS` | Inject stalls about every `GAP` branches, each up to `MAX_NS` of virtual time, chosen by `SEED`. |
+| `--stalls SEED:GAP:MAX` | Inject stalls about every `GAP` branches, each up to `MAX` (a DURATION) of virtual time, chosen by `SEED`. |
+| `--pauses SEED:GAP:MAX` | Likewise pauses: each holds the thread that is running then, for up to `MAX` (at most 4.29 s), while the others run. |
+| `--faults-until BRANCH` | No fault comes after this branch count. Up to there the run is the one it is without this option. |
+| `--explain BRANCH` | Report what the other threads did to the held one's memory during the pause at this branch count (see [Pinpointing a failure](#pinpointing-a-failure)). |
 | `--probe-gap N` | Stop about every `N` branches and record the registers. Injects nothing; used to test exact stops. |
 | `--log FILE` | Write a record of every exit. |
 | `--memory-dump FILE` | Write guest RAM at power-off. |
@@ -460,7 +472,9 @@ explore branches on stall seeds instead, each run a resume:
     target/release/seedvm explore --snapshot out/snaps/120000000 --kernel out/vmlinux \
         --stall-seeds 1..64 --stall-gap 5000000 --stall-max 3ms --out out/branches >out/branches.json
 
-(`--stall-seeds` with a `--seed` does the same from a boot.) A snapshot is
+(`--stall-seeds` with a `--seed` does the same from a boot, and
+`--pause-seeds`, `--pause-gap` and `--pause-max` do it with pauses.) A
+snapshot is
 only read: explore saves no snapshots and no memory dumps (`--snapshot-at`,
 `--snapshots` and `--memory-dump` are refused), so no run reads a snapshot
 that another is writing; reproduce a run with `seedvm run` to get those.
@@ -473,7 +487,7 @@ What explore prints on stdout is one JSON document:
 - `groups`: the runs by outcome (verdict and status), failures first, each with
   its seeds and `reproduce`, the `seedvm run` (or `resume`) command line that
   reproduces the run of its first seed.
-- `runs`: for each run its `name`, `seed` (or `stall_seed`) and `repeat`; the
+- `runs`: for each run its `name`, `seed` (or `stall_seed`, `pause_seed`) and `repeat`; the
   `cpu`, `verdict`, `exit_code`, `status`, `trace`, `vtime_ns` and `wall_ms`;
   the `error` of a run that failed to run; `reproduce`; and the files under
   `out` with its `result` (the JSON `run --result` writes), the command's
@@ -496,6 +510,67 @@ one disk hash per seed. Each run at once needs its guest's memory and about
 that all of them fit in free memory together: without `--jobs` it runs fewer
 at once if they do not, and an explicit `--jobs` that does not fit is refused,
 saying how many would.
+
+## Pinpointing a failure
+
+Some races have a window of a few instructions, and no boot seed is likely to
+switch threads inside it. Pauses find them: `examples/flaky.py narrow` passes
+under each of the seeds 1 to 96, and with pauses it fails under 6 of the first
+32:
+
+    flaky=$(cat examples/flaky.py)
+    target/release/seedvm explore --seeds 1..32 --memory 512 --disk out/rootfs.ext4 \
+        --pauses 1:1000000:5ms --out out/narrow -- python3 -c "$flaky" narrow >out/narrow.json
+
+A failing run has many pauses (this one about a hundred), and nearly all of
+them do not matter. `seedvm pinpoint` takes the options of a run that fails
+(or, with `--snapshot`, of a resume), finds the one that does, and says why:
+
+    seed=$(jq 'first(.runs[] | select(.verdict == "failed")).seed' out/narrow.json)
+    target/release/seedvm pinpoint --seed $seed --memory 512 --disk out/rootfs.ext4 \
+        --pauses 1:1000000:5ms --out out/pinpoint -- python3 -c "$flaky" narrow >out/pinpoint.json
+
+It ends the run's faults ever closer around the one that decides. Without the
+faults after a point a run is still the same run up to there, so it ends with
+two runs that are identical until one fault comes, of which one fails and the
+other does not. That takes about as many rounds as the number of faults has
+binary digits, or fewer, since each tries as many points at once as there are
+`--jobs`. If the fault is a pause, one more run single-steps the guest from
+shortly before it until shortly after, which the guest cannot tell, and
+compares what the programs did to memory. What it prints is one JSON document:
+
+- `decides`: the fault, as in a run's `faults` (two, if a stall and a pause
+  come at one branch count).
+- `explain`: the `conflicts` between the held thread and the others, the
+  likeliest first, at most ten of those `found`. Each has a `kind`, the
+  `memory` it is over, and the accesses, each with its instruction and where
+  in which file it is: the held thread's last one `before` the pause, the
+  other's `during` it (with its `pid`, `tid` and `comm`, and how many `times`
+  the others did so), and the held thread's first one `after` it.
+- `fails` and `passes`: the two runs, with their files and the command line
+  that makes each again. `seedvm diff` of their logs shows where they part.
+
+| `kind` | What happened |
+|---|---|
+| `interleaved` | The held thread used the memory before and after, and what the others did in between fits neither before both nor after both: a lost update, a check that no longer holds. |
+| `stale` | It read the memory before, and another changed it. |
+| `reordered` | It came to the memory only after another had been there, and one of the two wrote. |
+
+A conflict is `atomic` when one of its accesses is (a LOCK prefix, or XCHG);
+those come last, since most are locks doing their work. For the race above,
+the only conflict is the lost addition: the held process read the counter, the
+other one wrote it, and the held one wrote it. `complete` is false if the
+pause was longer than the 3 million instructions that are stepped during it
+(some 30 seconds of host time). Only what programs do themselves is seen, not
+what the kernel reads and writes for them. A place in a program is a file and
+an offset in it, which `addr2line` and `objdump` understand (for a file whose
+segments are not where their addresses say, after adding the difference
+`readelf -l` shows).
+
+The exit code is 0 when a fault decides, 1 when the run fails without any
+(then `decides` is `null`: the boot seed alone gives the failure), and 2 for
+an error, such as a run that succeeds. `run` and `resume` explain a pause of
+their own with `--explain BRANCH`.
 
 ## A project's test suite: qarax
 
@@ -541,7 +616,9 @@ did and how to run each again. Here is the loop, end to end, with a
 deliberately flaky program, `examples/flaky.py`: two threads that race on a
 counter, which only some seeds' schedules break, and a lease that only a long
 pause (a stall) breaks. (Its third mode, `shared`, is a race that shows only
-when the kernel preempts a program in mid-computation.)
+when the kernel preempts a program in mid-computation, and its fourth,
+`narrow`, one that needs a pause fault: see
+[Pinpointing a failure](#pinpointing-a-failure).)
 
 Check the host, and import an image (once):
 
@@ -613,6 +690,15 @@ Record both runs with `--log`, then:
   timer in eight, drawn from the seed, fires at an exact point within the slack
   instead, whatever exits come first (`vmm/src/timer.rs`). An idle guest still
   skips exactly to the deadline.
+- **A pause holds one thread.** The VMM stops the guest at a seeded branch
+  count and raises an interrupt, and the guest kernel puts the thread it
+  interrupted to sleep on its way back to user space, where a thread holds
+  none of the kernel's locks (`vmm/src/pause.rs`). A branch count alone always
+  stops right after a conditional branch, and the load and the store of an
+  addition may have none between them, so a pause goes on from there for a
+  seeded number of instructions, up to 63. Which thread it held, and in which
+  file, the VMM reads from the kernel's own structures in guest memory
+  (`vmm/src/introspect.rs`), so the guest does nothing for it.
 - **No host clock or host randomness.** The guest kernel is patched so it never
   reads the CPU's timestamp counter; when a program reads it (the Go runtime
   does), the kernel answers with virtual time. The CPU's random-number
@@ -630,7 +716,7 @@ Record both runs with `--log`, then:
 ## Guest kernel
 
 Linux 6.16.9 with a minimal single-CPU configuration (`kernel/seedvm.config`,
-which also says why each option is there) and ten patches:
+which also says why each option is there) and eleven patches:
 
 | Patch | What it does |
 |---|---|
@@ -644,6 +730,7 @@ which also says why each option is there) and ten patches:
 | 0008 | Block devices keep no I/O statistics, which read the clock for every request. |
 | 0009 | The init reads the command to run from the VMM and hands back its exit status. |
 | 0010 | The command's standard output and error go to the VMM a buffer per exit, apart from the console. |
+| 0011 | The VMM can hold one thread for a while, and finds in a table where the kernel keeps what it needs to name it. |
 
 The build fails if the kernel image still contains a timestamp-counter read, or
 if an exception entry path could escape the VMM's single-stepping.
@@ -686,6 +773,9 @@ hours.
 - One vCPU, Intel only, and two CPUs tested (an i7-8750H and a Xeon 8488C).
 - The guest must run the patched kernel.
 - No network device: programs in the guest talk over loopback only.
+- With one vCPU, nothing comes between the parts of one instruction. An
+  addition to memory in a single instruction without LOCK (`addq $1, total`)
+  loses updates on a real machine with several CPUs, and never here.
 - Debugging inside the guest (ptrace single-step, hardware watchpoints) is not
   supported and stops the VMM with an error. So does 32-bit guest code.
 - Each exact stop costs 5 to 8 ms of host time, and about 50 ms in a VM. A

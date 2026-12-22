@@ -28,6 +28,8 @@ pub enum ExitClass {
     PowerOff,
     /// Reading the run description, reporting the command's status.
     Run,
+    /// Taking a pause, reporting that it is over.
+    Pause,
     /// The disk's virtio-mmio registers.
     Virtio,
     Hlt,
@@ -36,7 +38,7 @@ pub enum ExitClass {
     Msr,
 }
 
-const CLASSES: [(ExitClass, &str); 12] = [
+const CLASSES: [(ExitClass, &str); 13] = [
     (ExitClass::Clock, "clock"),
     (ExitClass::Timer, "timer"),
     (ExitClass::Pic, "pic"),
@@ -45,6 +47,7 @@ const CLASSES: [(ExitClass, &str); 12] = [
     (ExitClass::Cmos, "cmos"),
     (ExitClass::PowerOff, "power_off"),
     (ExitClass::Run, "run"),
+    (ExitClass::Pause, "pause"),
     (ExitClass::Virtio, "virtio"),
     (ExitClass::Hlt, "hlt"),
     (ExitClass::Window, "window"),

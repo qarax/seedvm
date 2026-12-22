@@ -142,16 +142,23 @@ pub fn drain_kicks() {
 /// Translates a guest virtual address through the guest's 4-level page
 /// tables; None when it is not mapped.
 pub fn translate(memory: &GuestMemoryMmap, cr3: u64, va: u64) -> Option<u64> {
+    translate_page(memory, cr3, va).map(|(pa, _)| pa)
+}
+
+/// As `translate`, and whether the mapping lets a program write there.
+pub fn translate_page(memory: &GuestMemoryMmap, cr3: u64, va: u64) -> Option<(u64, bool)> {
     const ADDR: u64 = 0x000f_ffff_ffff_f000;
     let mut table = cr3 & ADDR;
+    let mut writable = true;
     for (level, shift) in [(4, 39), (3, 30), (2, 21), (1, 12)] {
         let entry: u64 = memory.read_obj(GuestAddress(table + ((va >> shift) & 0x1ff) * 8)).ok()?;
         if entry & 1 == 0 {
             return None;
         }
+        writable &= entry & 2 != 0;
         if level == 1 || entry & 0x80 != 0 {
             let page = entry & ADDR & !((1u64 << shift) - 1);
-            return Some(page | (va & ((1u64 << shift) - 1)));
+            return Some((page | (va & ((1u64 << shift) - 1)), writable));
         }
         table = entry & ADDR;
     }
@@ -159,7 +166,7 @@ pub fn translate(memory: &GuestMemoryMmap, cr3: u64, va: u64) -> Option<u64> {
 }
 
 /// Reads guest virtual memory up to the first unmapped page; how much it read.
-fn read_virt(memory: &GuestMemoryMmap, cr3: u64, va: u64, buf: &mut [u8]) -> usize {
+pub fn read_virt(memory: &GuestMemoryMmap, cr3: u64, va: u64, buf: &mut [u8]) -> usize {
     let mut done = 0;
     while done < buf.len() {
         let at = va + done as u64;
@@ -206,7 +213,7 @@ enum FlagsUse {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Next {
     flags: FlagsUse,
-    /// It may load CR3 or CS, so `Paging` must be read again after it.
+    /// It may load what `Paging` holds, which must be read again after it.
     loads_paging: bool,
 }
 
@@ -245,6 +252,13 @@ fn classify_one(bytes: &[u8]) -> One {
         [0xcf, ..] => plain(FlagsUse::Load, true),
         [0x0f, 0x07, ..] => plain(FlagsUse::Sysret, true),
         [0x0f, 0x22 | 0x34 | 0x35, ..] | [0xca | 0xcb, ..] => plain(FlagsUse::Other, true),
+        // What loads FS or GS: POP, LFS and LGS, MOV; and their bases alone:
+        // WRFSBASE and WRGSBASE, F3 0F AE /2 and /3 on a register.
+        [0x0f, 0xa1 | 0xa9 | 0xb4 | 0xb5, ..] => plain(FlagsUse::Other, true),
+        [0x8e, modrm, ..] if matches!((modrm >> 3) & 7, 4 | 5) => plain(FlagsUse::Other, true),
+        [0x0f, 0xae, modrm, ..] if matches!(modrm >> 3, 0o32 | 0o33) && bytes[..prefixes].contains(&0xf3) => {
+            plain(FlagsUse::Other, true)
+        }
         [0xff, modrm, ..] if matches!((modrm >> 3) & 7, 3 | 5) => plain(FlagsUse::Other, true),
         // MOV Sreg, r/m with ModRM.reg = 2 (SS). POP SS does not exist in
         // 64-bit mode.
@@ -281,18 +295,39 @@ fn classify(bytes: &[u8]) -> Result<Next> {
 }
 
 /// What stepping needs of the guest's special registers: where its page
-/// tables are, and whether its code is 64-bit.
+/// tables are, whether its code is 64-bit, and the program that runs, if one
+/// does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Paging {
     cr3: u64,
     cs: u16,
     long_mode: bool,
+    user: Option<User>,
+}
+
+/// The special registers a program's memory operands go by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct User {
+    pub cr3: u64,
+    pub fs_base: u64,
+    pub gs_base: u64,
 }
 
 impl Paging {
     fn read(vcpu: &VcpuFd) -> Result<Self> {
         let sregs = vcpu.get_sregs().context("KVM_GET_SREGS")?;
-        Ok(Paging { cr3: sregs.cr3, cs: sregs.cs.selector, long_mode: sregs.cs.l == 1 })
+        Ok(Paging {
+            cr3: sregs.cr3,
+            cs: sregs.cs.selector,
+            long_mode: sregs.cs.l == 1,
+            // The kernel changes the bases as it switches threads: they are the
+            // program's only while it runs.
+            user: (sregs.cs.selector & 3 == 3).then_some(User {
+                cr3: sregs.cr3,
+                fs_base: sregs.fs.base,
+                gs_base: sregs.gs.base,
+            }),
+        })
     }
 }
 
@@ -319,8 +354,8 @@ pub struct Stepper {
     pushf_next: Option<u64>,
     /// TF was put in R11 for a SYSRET being stepped; take it out again.
     sysret_r11: bool,
-    /// The guest's CR3 and CS as last read, while nothing since can have
-    /// loaded either.
+    /// The special registers as last read, while nothing since can have
+    /// loaded them.
     paging: Option<Paging>,
     pub stats: Stats,
 }
@@ -400,7 +435,8 @@ impl Stepper {
         self.paging = None;
     }
 
-    /// The guest's CR3 and CS, read again if something may have loaded them.
+    /// The guest's special registers, read again if something may have loaded
+    /// them.
     fn paging(&mut self, vcpu: &VcpuFd) -> Result<Paging> {
         Ok(match self.paging {
             Some(paging) => paging,
@@ -415,13 +451,15 @@ impl Stepper {
         if self.sysret_r11 {
             bail!("stepping ended with TF still in R11 for a SYSRET");
         }
-        // What tells the stepper that CR3 or CS was loaded is its own reading
-        // of the guest's instructions: had it missed one, it decoded what
-        // followed through the wrong page tables.
+        // What tells the stepper that one of these was loaded is its own
+        // reading of the guest's instructions: had it missed a load of CR3, it
+        // decoded what followed through the wrong page tables.
         if let Some(kept) = self.paging.take() {
             let now = Paging::read(vcpu)?;
             if kept != now {
-                bail!("the guest's CR3 or CS changed at a step that could not change them: {kept:x?} became {now:x?}");
+                bail!(
+                    "the guest's CR3, CS, FS or GS changed at a step that could not change it: {kept:x?} became {now:x?}"
+                );
             }
         }
         let regs = vcpu.get_regs().context("KVM_GET_REGS")?;
@@ -432,7 +470,8 @@ impl Stepper {
     /// trap flag at the current RIP when it may be gone. (KVM sets TF only
     /// when told to, at the RIP it is told about; IRET, POPF and SYSRET load
     /// RFLAGS without it, and event delivery clears it.)
-    pub fn before_step(&mut self, vcpu: &VcpuFd, memory: &GuestMemoryMmap, regs: &kvm_regs) -> Result<()> {
+    /// Returns the program the step belongs to, if it is one's.
+    pub fn before_step(&mut self, vcpu: &VcpuFd, memory: &GuestMemoryMmap, regs: &kvm_regs) -> Result<Option<User>> {
         let paging = self.paging(vcpu)?;
         if !paging.long_mode {
             bail!("stepping outside 64-bit mode (CS {:#x}) is not supported", paging.cs);
@@ -461,7 +500,7 @@ impl Stepper {
         }
         // After this instruction runs, TF must be put back if it loads RFLAGS.
         self.rearm = flags == FlagsUse::Load;
-        Ok(())
+        Ok(paging.user)
     }
 
     /// Handles a KVM_EXIT_DEBUG while stepping: a step completed (DR6.BS),
@@ -561,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn knows_the_instructions_that_load_cr3_or_cs() {
+    fn knows_the_instructions_that_load_what_paging_holds() {
         let loads = |b: &[u8]| classify(b).unwrap().loads_paging;
         assert!(loads(&[0x0f, 0x22, 0xd8])); // mov %rax,%cr3
         assert!(loads(&[0x41, 0x0f, 0x22, 0xdc])); // mov %r12,%cr3
@@ -576,6 +615,13 @@ mod tests {
         assert!(loads(&[0xff, 0x2c, 0x24])); // ljmp *(%rsp)
         assert!(loads(&[0x48, 0xff, 0x18])); // lcall *(%rax)
         assert!(loads(&[0x8e, 0xd0, 0x48, 0xcf])); // mov %eax,%ss; iretq
+        assert!(loads(&[0x8e, 0xe0])); // mov %eax,%fs
+        assert!(loads(&[0x0f, 0xa9])); // pop %gs
+        assert!(!loads(&[0x8e, 0xd8])); // mov %eax,%ds
+        assert!(loads(&[0xf3, 0x48, 0x0f, 0xae, 0xd0])); // wrfsbase %rax
+        assert!(loads(&[0xf3, 0x48, 0x0f, 0xae, 0xdb])); // wrgsbase %rbx
+        assert!(!loads(&[0xf3, 0x48, 0x0f, 0xae, 0xc0])); // rdfsbase %rax
+        assert!(!loads(&[0x0f, 0xae, 0x10])); // ldmxcsr (%rax)
         assert!(!loads(&[0xff, 0xe0])); // jmp *%rax
         assert!(!loads(&[0xff, 0x10])); // call *(%rax)
         assert!(!loads(&[0xff, 0x30])); // push (%rax)

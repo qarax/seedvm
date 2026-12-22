@@ -14,10 +14,15 @@ In a guest, the command can carry it: python3 -c "$(cat examples/flaky.py)" leas
                                each addition. Additions are lost only if the
                                kernel preempts a process in the middle of one:
                                it says how many and exits 1.
+    python3 flaky.py narrow    The same race, but the addition is quick, and
+                               nearly all of the time goes to other work. No
+                               seed is likely to preempt a process in the
+                               middle of one; a pause fault can.
 
 Which schedule a run gets depends on its boot seed (through addresses, hash
 seeds and so the moments the threads switch, and through the timers that fire
-at a seeded point); a pause comes only from a stall.
+at a seeded point); the lease's pause comes only from a stall, which stops the
+whole guest, and the narrow race's from a pause, which stops one thread.
 """
 
 import mmap
@@ -71,15 +76,26 @@ def lease():
 
 
 def shared():
-    n = 4_000
+    race(4_000, inside=200, outside=0)
+
+
+def narrow():
+    race(500, inside=0, outside=4_000)
+
+
+def race(n, inside, outside):
+    """Two processes make n additions each, with so many turns of an empty
+    loop in the middle of each one, and so many between two."""
     total = memoryview(mmap.mmap(-1, 8)).cast("q")
 
     def add():
         for _ in range(n):
             seen = total[0]
-            for _ in range(200):  # most of the time goes to the addition
+            for _ in range(inside):
                 pass
             total[0] = seen + 1
+            for _ in range(outside):
+                pass
             time.monotonic()
 
     child = os.fork()
@@ -93,4 +109,4 @@ def shared():
     print(f"all {2 * n} additions")
 
 
-{"counter": counter, "lease": lease, "shared": shared}[sys.argv[1]](*map(int, sys.argv[2:]))
+{"counter": counter, "lease": lease, "shared": shared, "narrow": narrow}[sys.argv[1]](*map(int, sys.argv[2:]))

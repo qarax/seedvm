@@ -8,15 +8,20 @@ mod counters;
 mod cpuid;
 mod doctor;
 mod exact;
+mod explain;
 mod explore;
 mod image;
+mod introspect;
 mod machine;
 mod memdiff;
 mod msr;
+mod pause;
 mod pic;
+mod pinpoint;
 mod report;
 mod rng;
 mod run;
+mod runs;
 mod schedule;
 mod snapshot;
 mod symbols;
@@ -32,20 +37,24 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 
 use crate::report::Json;
-use crate::schedule::StallPlan;
+use crate::schedule::{Fault, FaultPlan};
 
 const USAGE: &str = "usage:
   seedvm run [--kernel VMLINUX] [--initramfs CPIO] --seed N [--memory MIB] [--disk IMAGE | --image IMAGE] [--cpu N]
             [--timer-slack DURATION] [--max-virtual-time DURATION] [--max-idle-time DURATION]
-            [--probe-gap BRANCHES] [--snapshot-at BRANCH,...]... [--snapshots DIR] [--stalls SEED:GAP:MAX_NS]
+            [--stalls SEED:GAP:MAX] [--pauses SEED:GAP:MAX] [--faults-until BRANCH] [--explain BRANCH]
+            [--probe-gap BRANCHES] [--snapshot-at BRANCH,...]... [--snapshots DIR]
             [--log FILE] [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
             [--stderr FILE] [--append ARGS] [--env KEY=VALUE]... [--workdir DIR] [-- COMMAND [ARGS...]]
   seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE | --image IMAGE] [--cpu N]
-            [--max-virtual-time DURATION] [--max-idle-time DURATION] [--snapshot-at BRANCH,...]...
-            [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE] [--end-hashes]
+            [--max-virtual-time DURATION] [--max-idle-time DURATION]
+            [--stalls SEED:GAP:MAX] [--pauses SEED:GAP:MAX] [--faults-until BRANCH] [--explain BRANCH]
+            [--snapshot-at BRANCH,...]... [--snapshots DIR] [--log FILE] [--memory-dump FILE] [--end-hashes]
             [--result FILE] [--console FILE] [--stdout FILE] [--stderr FILE]
-  seedvm explore (--seeds SEEDS | --stall-seeds SEEDS --stall-gap BRANCHES --stall-max DURATION)
+  seedvm explore (--seeds SEEDS | --stall-seeds SEEDS --stall-gap BRANCHES --stall-max DURATION |
+            --pause-seeds SEEDS --pause-gap BRANCHES --pause-max DURATION)
             [--snapshot DIR] [--repeat N] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
+  seedvm pinpoint [--snapshot DIR] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
   seedvm image import SOURCE IMAGE [--size MIB] [--add HOST:GUEST]...
   seedvm install-guest VMLINUX INITRAMFS
   seedvm doctor [--kernel VMLINUX] [--initramfs CPIO] [--memory MIB] [--result FILE]
@@ -55,25 +64,33 @@ const USAGE: &str = "usage:
   seedvm console LOG OUTPUT
   seedvm exits LOG
 
-A DURATION is a number of nanoseconds, or a number with ns, us, ms or s. SEEDS is a
-list of numbers and ranges, such as 1..32,40.";
+A DURATION is a number of nanoseconds, or a number with ns, us, ms or s, and so is the
+MAX of --stalls and --pauses; their GAP is in branches. SEEDS is a list of numbers and
+ranges, such as 1..32,40.";
 
 /// The process's exit code for a seedvm error (usage, environment, a
 /// determinism violation); run and resume otherwise exit with their
 /// verdict's (vmm::Verdict::exit_code).
 const ERROR_EXIT: u8 = 2;
 
-fn parse_stalls(value: &str) -> Result<StallPlan> {
+/// --stalls or --pauses SEED:GAP:MAX.
+fn parse_faults(flag: &str, fault: Fault, value: &str) -> Result<FaultPlan> {
     let parts: Vec<&str> = value.split(':').collect();
-    let [seed, gap, max] = parts.as_slice() else { bail!("--stalls takes SEED:GAP:MAX_NS") };
-    let plan = StallPlan { seed: seed.parse()?, mean_gap: parse_gap("--stalls", gap)?, max_ns: max.parse()? };
-    if plan.max_ns == 0 {
-        bail!("--stalls needs a maximum above zero");
-    }
-    Ok(plan)
+    let [seed, gap, max] = parts.as_slice() else { bail!("{flag} takes SEED:GAP:MAX") };
+    let seed = seed.parse().with_context(|| format!("{flag}: {seed:?} is not a seed"))?;
+    Ok(FaultPlan { seed, mean_gap: parse_gap(flag, gap)?, max_ns: parse_longest(flag, fault, max)? })
 }
 
-/// A mean gap in branches, for --probe-gap or --stalls (schedule.rs).
+/// The longest a fault may last, as --stalls, --pauses and explore take it.
+fn parse_longest(flag: &str, fault: Fault, value: &str) -> Result<u64> {
+    let ns = parse_duration(flag, value)?;
+    if ns == 0 || ns > fault.longest() {
+        bail!("{flag} {value}: a {} lasts from 1 to {} ns", fault.name(), fault.longest());
+    }
+    Ok(ns)
+}
+
+/// A mean gap in branches, for --probe-gap or a fault (schedule.rs).
 fn parse_gap(flag: &str, value: &str) -> Result<u64> {
     let gap = value.parse().with_context(|| format!("{flag}: {value:?} is not a number of branches"))?;
     schedule::check_gap(gap).with_context(|| format!("{flag} {value}"))?;
@@ -150,7 +167,9 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
         memory_dump: None,
         snapshot_at: Vec::new(),
         snapshots: None,
-        stalls: None,
+        faults: Vec::new(),
+        faults_until: None,
+        explain: None,
         end_hashes: false,
         max_virtual_time: None,
         max_idle_time: vmm::DEFAULT_MAX_IDLE_TIME,
@@ -173,7 +192,10 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (_, "--log") => run.log = Some(PathBuf::from(value()?)),
             (_, "--memory-dump") => run.memory_dump = Some(PathBuf::from(value()?)),
             (_, "--snapshots") => run.snapshots = Some(PathBuf::from(value()?)),
-            (_, "--stalls") => run.stalls = Some(parse_stalls(&value()?)?),
+            (_, "--stalls") => run.faults.push((Fault::Stall, parse_faults(&flag, Fault::Stall, &value()?)?)),
+            (_, "--pauses") => run.faults.push((Fault::Pause, parse_faults(&flag, Fault::Pause, &value()?)?)),
+            (_, "--faults-until") => run.faults_until = Some(value()?.parse().context("--faults-until")?),
+            (_, "--explain") => run.explain = Some(value()?.parse().context("--explain")?),
             (_, "--end-hashes") => run.end_hashes = true,
             (_, "--max-virtual-time") => run.max_virtual_time = Some(parse_duration(&flag, &value()?)?),
             (_, "--max-idle-time") => run.max_idle_time = parse_duration(&flag, &value()?)?,
@@ -295,6 +317,10 @@ fn real_main() -> Result<ExitCode> {
             // How seedvm was invoked, for the command lines explore writes.
             let program = std::env::args().next().unwrap_or_else(|| "seedvm".to_string());
             explore::explore(program, args.collect())
+        }
+        Some("pinpoint") => {
+            let program = std::env::args().next().unwrap_or_else(|| "seedvm".to_string());
+            pinpoint::pinpoint(program, args.collect())
         }
         Some("image") => {
             let (Some(verb), Some(source), Some(target)) = (args.next(), args.next(), args.next()) else {

@@ -25,8 +25,9 @@ use crate::machine;
 pub const STOP_TIMER: u64 = 1;
 pub const STOP_PROBE: u64 = 2;
 pub const STOP_STALL: u64 = 4;
+pub const STOP_PAUSE: u64 = 8;
 /// The reasons that change what the guest sees.
-pub const VISIBLE: u64 = STOP_TIMER | STOP_STALL;
+pub const VISIBLE: u64 = STOP_TIMER | STOP_STALL | STOP_PAUSE;
 
 const MAGIC: &[u8; 8] = b"SEEDVML1";
 
