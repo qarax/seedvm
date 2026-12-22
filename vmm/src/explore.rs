@@ -32,7 +32,7 @@ const PER_RUN: [&str; 6] = ["--cpu", "--result", "--console", "--stdout", "--std
 /// more (reproduce a run with seedvm run for a snapshot or a memory dump).
 const REFUSED: [&str; 3] = ["--snapshot-at", "--snapshots", "--memory-dump"];
 /// Every verdict a run can end with (vmm::Verdict), success first.
-const VERDICTS: [&str; 6] = ["success", "failed", "error", "timeout", "stuck_idle", "kernel_panic"];
+const VERDICTS: [&str; 7] = ["success", "failed", "error", "timeout", "stuck_idle", "idle_timeout", "kernel_panic"];
 
 /// What changes from run to run.
 #[derive(Clone, Copy)]

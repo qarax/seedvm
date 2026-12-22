@@ -70,6 +70,11 @@ fn cmdline(append: &str, disk: bool) -> String {
 const TSS_ADDR: usize = 0xfffb_d000;
 const RFLAGS_IF: u64 = 1 << 9;
 
+/// How long the guest's programs may all wait unless the run asks for another
+/// limit: an hour of virtual time, which an idle guest gets through in less
+/// than a second.
+pub const DEFAULT_MAX_IDLE_TIME: u64 = 3_600_000_000_000;
+
 /// Where a run starts.
 pub enum Start {
     Boot {
@@ -108,6 +113,9 @@ pub struct RunArgs {
     pub end_hashes: bool,
     /// End the run, with the verdict timeout, when virtual time reaches this.
     pub max_virtual_time: Option<u64>,
+    /// End the run, with the verdict idle_timeout, once no program in the
+    /// guest has run for this much virtual time.
+    pub max_idle_time: u64,
     /// Where the console goes (nowhere without).
     pub console: Option<PathBuf>,
     /// Where the command's standard output and error go (seedvm's own
@@ -128,8 +136,11 @@ pub enum Verdict {
     /// Virtual time reached --max-virtual-time.
     Timeout,
     /// The guest idled with nothing that could ever wake it: no timer armed,
-    /// or interrupts disabled. A deadlock.
+    /// or interrupts disabled.
     StuckIdle,
+    /// No program in the guest ran for --max-idle-time, though the kernel's
+    /// own timers went on waking it. Most often a deadlock.
+    IdleTimeout,
     /// The guest kernel panicked or crashed (a triple fault).
     KernelPanic,
 }
@@ -141,6 +152,7 @@ impl Verdict {
             Verdict::Failed => "failed",
             Verdict::Timeout => "timeout",
             Verdict::StuckIdle => "stuck_idle",
+            Verdict::IdleTimeout => "idle_timeout",
             Verdict::KernelPanic => "kernel_panic",
         }
     }
@@ -152,6 +164,7 @@ impl Verdict {
             Verdict::Timeout => 3,
             Verdict::StuckIdle => 4,
             Verdict::KernelPanic => 5,
+            Verdict::IdleTimeout => 6,
         }
     }
 }
@@ -162,6 +175,7 @@ enum End {
     PowerOff,
     Timeout,
     StuckIdle,
+    IdleTimeout,
     Shutdown,
 }
 
@@ -464,7 +478,20 @@ struct World {
     schedule: Schedule,
     trace: Trace,
     counts: Counts,
+    idle: Idle,
     entry_points: [u64; 4],
+}
+
+/// How long the guest's programs have all been waiting. The kernel's own
+/// timers wake the guest every second or two whatever its programs wait for,
+/// so a deadlock among them never leaves it with no timer armed.
+#[derive(Default)]
+struct Idle {
+    /// Virtual time when the guest first went idle after a program ran.
+    since: u64,
+    /// A program ran since the guest last went idle, as a snapshot in between
+    /// found it.
+    ran: bool,
 }
 
 impl World {
@@ -477,6 +504,8 @@ impl World {
         self.machine.encode(&mut e);
         self.schedule.encode(&mut e);
         self.trace.encode(&mut e);
+        e.u64(self.idle.since);
+        e.bool(self.idle.ran);
         for a in self.entry_points {
             e.u64(a);
         }
@@ -490,9 +519,10 @@ impl World {
         let clock = VirtualClock::with_skipped(d.u64()?);
         let machine = Machine::decode(&mut d, disk, outputs)?;
         let (schedule, trace) = (Schedule::decode(&mut d)?, Trace::decode(&mut d)?);
+        let idle = Idle { since: d.u64()?, ran: d.bool()? };
         let entry_points = [d.u64()?, d.u64()?, d.u64()?, d.u64()?];
         d.finish()?;
-        Ok(World { seed, machine, clock, schedule, trace, counts, entry_points })
+        Ok(World { seed, machine, clock, schedule, trace, counts, idle, entry_points })
     }
 }
 
@@ -572,6 +602,7 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
                 schedule: Schedule::new(rng, *probe_gap, args.stalls),
                 trace: Trace::new(),
                 counts: Counts { branches: 0, instructions: 0 },
+                idle: Idle::default(),
                 entry_points: exact::entry_points(&kernel)?,
             };
             world.schedule.add_snapshots(&args.snapshot_at, 0)?;
@@ -645,7 +676,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     wall.startup_done();
 
     let end = loop {
-        let World { machine, clock, schedule, trace, counts, .. } = &mut world;
+        let World { machine, clock, schedule, trace, counts, idle, .. } = &mut world;
         // The time limit, as a stop like the others; a stall can carry virtual
         // time past it, and then the run ends at once.
         let limit_target = match args.max_virtual_time {
@@ -857,16 +888,24 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         if let Some((Access { kind, addr, size, mut data }, main_effect)) = main {
             effect = main_effect;
             if kind == ExitKind::Hlt && !machine.pic.has_request() {
+                if counters.programs_ran()? || idle.ran {
+                    *idle = Idle { since: now, ran: false };
+                }
+                let idle_limit = idle.since.saturating_add(args.max_idle_time);
+                let (limit, end) = match args.max_virtual_time {
+                    Some(limit) if limit <= idle_limit => (limit, End::Timeout),
+                    _ => (idle_limit, End::IdleTimeout),
+                };
                 // Idle: nothing to deliver, so jump to the next event, or to
-                // the time limit if that comes first. With interrupts disabled
-                // or no timer armed, nothing can ever wake the guest.
-                match (machine.next_deadline().filter(|_| regs.rflags & RFLAGS_IF != 0), args.max_virtual_time) {
-                    (None, _) => ending = Some(End::StuckIdle),
-                    (Some(deadline), Some(limit)) if limit <= deadline => {
+                // the limit if that comes first. With interrupts disabled or
+                // no timer armed, nothing can ever wake the guest.
+                match machine.next_deadline().filter(|_| regs.rflags & RFLAGS_IF != 0) {
+                    None => ending = Some(End::StuckIdle),
+                    Some(deadline) if limit <= deadline => {
                         data = clock.skip_to(counts.branches, limit);
-                        ending = Some(End::Timeout);
+                        ending = Some(end);
                     }
-                    (Some(deadline), _) => {
+                    Some(deadline) => {
                         data = clock.skip_to(counts.branches, deadline);
                         timers.note(Fired::Idle, machine.wake(), clock.now(counts.branches));
                     }
@@ -905,6 +944,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
             wall.charge(tail);
             stats.snapshots += 1;
             counts.instructions = counters.instructions()?;
+            idle.ran |= counters.programs_ran()?;
             let at = counts.branches;
             let overlay = world.machine.block.as_ref().map(|b| {
                 let mut e = Enc::default();
@@ -947,6 +987,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         End::PowerOff => Verdict::Failed,
         End::Timeout => Verdict::Timeout,
         End::StuckIdle => Verdict::StuckIdle,
+        End::IdleTimeout => Verdict::IdleTimeout,
         End::Shutdown => Verdict::KernelPanic,
     };
     let exits = trace.exits();
@@ -986,6 +1027,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                 ("timer_slack_ns", Json::Num(machine.timer_slack())),
                 ("command", Json::opt(machine.command(), Command::to_json)),
                 ("max_virtual_time_ns", Json::opt(args.max_virtual_time, Json::Num)),
+                ("max_idle_time_ns", Json::Num(args.max_idle_time)),
                 ("kernel", path(&args.kernel)),
                 ("initramfs", Json::opt(initramfs, |p| path(p))),
                 ("disk", Json::opt(args.disk.as_deref(), path)),

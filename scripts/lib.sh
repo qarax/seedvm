@@ -154,12 +154,17 @@ allowed_cpus() {
 	done
 }
 
-resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume, checked like a boot
-	local name=$1 snap=$2 status=0
+resume_vmm() { # NAME SNAPSHOT [seedvm resume options...]
+	local name=$1 snap=$2
 	shift 2
 	"$vmm" resume --kernel "$kernel" --snapshot "$snap" --cpu "$cpu" --end-hashes \
-		--console "$out/$name.serial" --stderr "$out/$name.stderr" --result "$out/$name.json" "$@" >"$out/$name.stdout" 2>"$out/$name.err" || status=$?
-	check_boot "$name" "$status"
+		--console "$out/$name.serial" --stderr "$out/$name.stderr" --result "$out/$name.json" "$@" >"$out/$name.stdout" 2>"$out/$name.err"
+}
+
+resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume, checked like a boot
+	local status=0
+	resume_vmm "$@" || status=$?
+	check_boot "$1" "$status"
 }
 
 perturbed_resume() { # NAME SNAPSHOT [seedvm resume options...]: a resume while the VMM is stopped and continued

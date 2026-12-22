@@ -1,7 +1,8 @@
 //! The guest's retired conditional branches, which drive virtual time,
 //! counted by the host PMU in guest mode only (guest ring 0 and ring 3,
 //! nothing of the host). Retired instructions are counted the same way, for
-//! comparison only; they drive nothing.
+//! comparison only; they drive nothing. Those of guest ring 3 are counted
+//! apart, only to tell whether any program ran (vmm.rs, the idle limit).
 //!
 //! The branch event is also the alarm that makes exact stops possible (see
 //! exact.rs): it samples, its overflow sends SIGIO to the vCPU thread, and
@@ -260,6 +261,7 @@ const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 
 // perf_event_attr flag bits.
 const PINNED: u64 = 1 << 2;
+const EXCLUDE_KERNEL: u64 = 1 << 5;
 const EXCLUDE_HV: u64 = 1 << 6;
 const EXCLUDE_HOST: u64 = 1 << 19;
 
@@ -337,8 +339,8 @@ struct Counter {
 
 impl Counter {
     /// Counting from now.
-    fn open(name: &'static str, type_: u32, config: u64) -> Result<Self> {
-        Ok(Counter { file: open_guest_event(name, type_, config, 0, 0)?, name })
+    fn open(name: &'static str, type_: u32, config: u64, extra_flags: u64) -> Result<Self> {
+        Ok(Counter { file: open_guest_event(name, type_, config, 0, extra_flags)?, name })
     }
 
     /// The count so far. A pinned event is never multiplexed: if it cannot
@@ -497,6 +499,10 @@ pub struct GuestCounters {
     branches: Counter,
     branches_user: UserCounter,
     instructions: Counter,
+    /// Instructions of the guest's programs, and how many `programs_ran` last
+    /// saw.
+    programs: Counter,
+    programs_seen: u64,
     /// The branch count at which the armed alarm overflows.
     armed: Option<u64>,
 }
@@ -525,7 +531,14 @@ impl GuestCounters {
             base,
             branches_user,
             branches: Counter { file, name },
-            instructions: Counter::open("retired instructions", PERF_TYPE_HARDWARE, instructions)?,
+            instructions: Counter::open("retired instructions", PERF_TYPE_HARDWARE, instructions, 0)?,
+            programs: Counter::open(
+                "retired user-mode instructions",
+                PERF_TYPE_HARDWARE,
+                instructions,
+                EXCLUDE_KERNEL,
+            )?,
+            programs_seen: 0,
             armed: None,
         })
     }
@@ -539,6 +552,14 @@ impl GuestCounters {
 
     pub fn instructions(&mut self) -> Result<u64> {
         Ok(self.base.instructions + self.instructions.read()?)
+    }
+
+    /// Whether the guest has run any program (anything in ring 3) since this
+    /// was last asked. It compares counts and gives none, so a counter that
+    /// is off by one (see above) cannot change the answer.
+    pub fn programs_ran(&mut self) -> Result<bool> {
+        let count = self.programs.read()?;
+        Ok(std::mem::replace(&mut self.programs_seen, count) != count)
     }
 
     /// The branch count at which the armed alarm overflows.

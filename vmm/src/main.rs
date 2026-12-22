@@ -36,14 +36,14 @@ use crate::schedule::StallPlan;
 
 const USAGE: &str = "usage:
   seedvm run [--kernel VMLINUX] [--initramfs CPIO] --seed N [--memory MIB] [--disk IMAGE | --image IMAGE] [--cpu N]
-            [--timer-slack DURATION] [--max-virtual-time DURATION] [--probe-gap BRANCHES]
-            [--snapshot-at BRANCH,...]... [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
-            [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
+            [--timer-slack DURATION] [--max-virtual-time DURATION] [--max-idle-time DURATION]
+            [--probe-gap BRANCHES] [--snapshot-at BRANCH,...]... [--snapshots DIR] [--stalls SEED:GAP:MAX_NS]
+            [--log FILE] [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
             [--stderr FILE] [--append ARGS] [--env KEY=VALUE]... [--workdir DIR] [-- COMMAND [ARGS...]]
-  seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE | --image IMAGE] [--cpu N] [--max-virtual-time DURATION]
-            [--snapshot-at BRANCH,...]... [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE]
-            [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
-            [--stderr FILE]
+  seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE | --image IMAGE] [--cpu N]
+            [--max-virtual-time DURATION] [--max-idle-time DURATION] [--snapshot-at BRANCH,...]...
+            [--snapshots DIR] [--stalls SEED:GAP:MAX_NS] [--log FILE] [--memory-dump FILE] [--end-hashes]
+            [--result FILE] [--console FILE] [--stdout FILE] [--stderr FILE]
   seedvm explore (--seeds SEEDS | --stall-seeds SEEDS --stall-gap BRANCHES --stall-max DURATION)
             [--snapshot DIR] [--repeat N] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
   seedvm image import SOURCE IMAGE [--size MIB] [--add HOST:GUEST]...
@@ -153,6 +153,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
         stalls: None,
         end_hashes: false,
         max_virtual_time: None,
+        max_idle_time: vmm::DEFAULT_MAX_IDLE_TIME,
         console: None,
         stdout: None,
         stderr: None,
@@ -175,6 +176,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (_, "--stalls") => run.stalls = Some(parse_stalls(&value()?)?),
             (_, "--end-hashes") => run.end_hashes = true,
             (_, "--max-virtual-time") => run.max_virtual_time = Some(parse_duration(&flag, &value()?)?),
+            (_, "--max-idle-time") => run.max_idle_time = parse_duration(&flag, &value()?)?,
             (_, "--result") => result = Some(PathBuf::from(value()?)),
             (_, "--console") => run.console = Some(PathBuf::from(value()?)),
             (_, "--stdout") => run.stdout = Some(PathBuf::from(value()?)),
