@@ -3,7 +3,8 @@
 //! The core invariant: guest-visible state changes only at guest-caused exits
 //! (port I/O, HLT, an interrupt window opening, MSR accesses) and at exact
 //! stops, where the guest's branch count reaches a target from the schedule
-//! (a timer's latest expiry, a probe, a stall or a snapshot). When KVM_RUN returns
+//! (a timer's latest expiry, a probe, a fault or a snapshot), or a set number
+//! of instructions after one (where a pause lands). When KVM_RUN returns
 //! for a host reason (a signal, or a single-step on the way to a stop), the
 //! loop re-enters the guest having changed nothing it can see.
 //!
@@ -32,15 +33,18 @@ use crate::counters::{Counts, GuestCounters};
 use crate::cpuid;
 use crate::doctor;
 use crate::exact::{self, MARGIN, Stepper, translate};
+use crate::explain::Explain;
+use crate::introspect::{self, Held, View};
 use crate::machine::{self, Effect, Machine};
 use crate::msr;
+use crate::pause::{self, Pause};
 use crate::report::Json;
 use crate::rng::Rng;
 use crate::run::Command;
-use crate::schedule::{Due, Schedule, StallPlan};
+use crate::schedule::{Due, Fault, FaultPlan, Schedule};
 use crate::snapshot::{self, Identity, VcpuState};
 use crate::timer::EventTimer;
-use crate::trace::{ExitKind, Record, STOP_PROBE, STOP_STALL, STOP_TIMER, Trace, VISIBLE, regs_array};
+use crate::trace::{ExitKind, Record, STOP_PAUSE, STOP_PROBE, STOP_STALL, STOP_TIMER, Trace, VISIBLE, regs_array};
 use crate::vtime::{NS_PER_BRANCH, VirtualClock};
 use crate::walltime::{ExitClass, Phase, WallTime};
 
@@ -107,8 +111,12 @@ pub struct RunArgs {
     pub snapshot_at: Vec<u64>,
     /// Where snapshot stops save their snapshots (DIR/<branch count>).
     pub snapshots: Option<PathBuf>,
-    /// The stall fault, from here on.
-    pub stalls: Option<StallPlan>,
+    /// The faults to inject, from here on.
+    pub faults: Vec<(Fault, FaultPlan)>,
+    /// No fault comes after this branch count.
+    pub faults_until: Option<u64>,
+    /// Report what happened around the pause at this branch count.
+    pub explain: Option<u64>,
     /// Hash guest memory and the disk overlay at power-off.
     pub end_hashes: bool,
     /// End the run, with the verdict timeout, when virtual time reaches this.
@@ -371,8 +379,37 @@ enum Event {
     /// The interrupt window opened at a step: where the hardware window exit
     /// would have come if the guest had been running freely.
     WindowOpen,
-    /// The guest reached the target branch count.
+    /// The guest reached the target branch count, or where a pause lands.
     Stop,
+}
+
+/// A fault this process injected.
+struct Injected {
+    fault: Fault,
+    branch: u64,
+    /// The instructions from there to where a pause landed.
+    steps: u64,
+    /// Virtual time as it came.
+    vtime: u64,
+    ns: u64,
+    /// The thread a pause holds, once it does.
+    held: Option<Held>,
+}
+
+impl Injected {
+    fn to_json(&self) -> Json {
+        let mut fields = vec![
+            ("fault", Json::str(self.fault.name())),
+            ("branch", Json::Num(self.branch)),
+            ("vtime_ns", Json::Num(self.vtime)),
+            ("ns", Json::Num(self.ns)),
+        ];
+        if self.fault == Fault::Pause {
+            fields.push(("steps", Json::Num(self.steps)));
+            fields.push(("held", Json::opt(self.held.as_ref(), Held::to_json)));
+        }
+        Json::Obj(fields)
+    }
 }
 
 /// Host-side statistics of exact stops (none of it is guest-visible).
@@ -380,7 +417,7 @@ enum Event {
 struct StopStats {
     stops: u64,
     probes: u64,
-    stalls: u64,
+    faults: Vec<Injected>,
     snapshots: u64,
     /// Alarm landings: KVM_RUN returned for the alarm's signal.
     landings: u64,
@@ -389,6 +426,10 @@ struct StopStats {
 }
 
 impl StopStats {
+    fn count(&self, fault: Fault) -> u64 {
+        self.faults.iter().filter(|f| f.fault == fault).count() as u64
+    }
+
     /// A histogram of the skids: bucket 0 counts skids of 0, bucket k > 0
     /// skids in [2^(k-1), 2^k).
     fn skid_histogram(&self) -> [u64; 16] {
@@ -595,17 +636,16 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
             let line = cmdline(append, disk.is_some());
             let entry = boot::load(&vm.memory, &kernel, initramfs, &line, rng_seed)?;
             boot::setup_vcpu(&vm.vcpu, entry)?;
-            let mut world = World {
+            let world = World {
                 seed: *seed,
                 machine: Machine::new(disk.map(VirtioBlk::new), timer, command.clone(), outputs),
                 clock: VirtualClock::default(),
-                schedule: Schedule::new(rng, *probe_gap, args.stalls),
+                schedule: Schedule::new(rng, *probe_gap),
                 trace: Trace::new(),
                 counts: Counts { branches: 0, instructions: 0 },
                 idle: Idle::default(),
                 entry_points: exact::entry_points(&kernel)?,
             };
-            world.schedule.add_snapshots(&args.snapshot_at, 0)?;
             (vm, world)
         }
         Start::Resume { snapshot } => {
@@ -640,20 +680,40 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
                     world.entry_points
                 );
             }
-            if let Some(plan) = args.stalls {
-                world.schedule.replace_stalls(plan, world.counts.branches);
-            }
-            world.schedule.add_snapshots(&args.snapshot_at, world.counts.branches)?;
             (vm, world)
         }
     };
+    let from = world.counts.branches;
+    for (fault, plan) in &args.faults {
+        world.schedule.replace_faults(*fault, *plan, from);
+    }
+    if let Some(until) = args.faults_until {
+        world.schedule.end_faults(until);
+    }
+    if let Some(at) = args.explain
+        && at <= from
+    {
+        bail!("--explain {at} is not after branch {from}, where the run starts");
+    }
+    world.schedule.add_snapshots(&args.snapshot_at, from)?;
     if let Some(path) = &args.log {
         world.trace.log_to(path)?;
     }
-    run_loop(vm, world, args, wall)
+    run_loop(vm, world, introspect::Kernel::new(&kernel)?, args, wall)
 }
 
-fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Result<Finished> {
+/// The guest's kernel as the VMM reads it (introspect.rs), as it runs now.
+fn look<'a>(kernel: &introspect::Kernel, vcpu: &VcpuFd, memory: &'a GuestMemoryMmap) -> Result<Option<View<'a>>> {
+    Ok(kernel.view(memory, vcpu.get_sregs().context("KVM_GET_SREGS")?.cr3))
+}
+
+fn run_loop(
+    vm: Vm,
+    mut world: World,
+    kernel: introspect::Kernel,
+    args: &RunArgs,
+    mut wall: WallTime,
+) -> Result<Finished> {
     // Pinned only now: loading a snapshot hashes its memory on several cores.
     pin_to_cpu(args.cpu)?;
     let Vm { vcpu, memory, identity, .. } = vm;
@@ -671,6 +731,9 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
     let mut timers = TimerStats::default();
     let mut host_exits = 0u64;
     let mut saved = Vec::new();
+    let mut explain = args.explain.map(Explain::new);
+    // An interrupt was injected, and comes before the instruction at RIP.
+    let mut injecting = false;
     // What the host time since the guest last left KVM_RUN goes to.
     let mut tail = Phase::Host;
     wall.startup_done();
@@ -687,20 +750,34 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         // single-stepping once it is within MARGIN. The timer's stop is at its
         // latest expiry; a guest exit may fire it before (timer.rs).
         let timer_target = machine.latest_timer_expiry().map(|d| clock.branch_target(d));
-        let target = [schedule.next(timer_target), limit_target].into_iter().flatten().min();
+        // To explain a pause, every step around it is watched; where that
+        // begins is a stop that does nothing.
+        let watch_from = explain.as_ref().and_then(Explain::steps_from);
+        let watching = watch_from.is_some_and(|from| from <= counts.branches);
+        let watch_target = watch_from.filter(|_| !watching);
+        let target = [schedule.next(timer_target), limit_target, watch_target].into_iter().flatten().min();
         if let Some(t) = target
             && t <= counts.branches
         {
             bail!("the next stop, at branch {t}, is not ahead of the guest (at {})", counts.branches);
         }
-        let stepping = target.is_some_and(|t| t - counts.branches <= MARGIN);
+        let stepping = watching || machine.pause.coming() || target.is_some_and(|t| t - counts.branches <= MARGIN);
         if stepping {
             tail = Phase::Stop;
             counters.disarm()?;
             if !stepper.active() {
                 stepper.start(&vcpu, &regs)?;
             }
-            stepper.before_step(&vcpu, &memory, &regs)?;
+            let user = stepper.before_step(&vcpu, &memory, &regs)?;
+            if watching && let Some(explain) = &mut explain {
+                explain.step(counts.branches);
+                if !injecting
+                    && let Some(user) = user
+                    && let Some(view) = kernel.view(&memory, user.cr3)
+                {
+                    explain.observe(&view, &regs, &user);
+                }
+            }
         } else {
             if stepper.active() {
                 stepper.stop(&vcpu)?;
@@ -736,6 +813,28 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                     vcpu.sync_regs_mut().regs.rdx = now >> 32;
                     vcpu.set_sync_dirty_reg(SyncReg::Register);
                 }
+                match &handled {
+                    // The guest takes the last pause asked for: by this
+                    // process, or by the one that took the snapshot.
+                    Ok((Access { kind: ExitKind::IoIn, addr, data, .. }, _))
+                        if *addr == u64::from(pause::LENGTH) && *data != 0 =>
+                    {
+                        if let Some(pause) = stats.faults.iter_mut().rev().find(|f| f.fault == Fault::Pause) {
+                            pause.held = look(&kernel, &vcpu, &memory)?.and_then(|view| view.interrupted());
+                            if let Some(explain) = &mut explain {
+                                explain.held(pause.branch, pause.held.as_ref().map(|held| held.task));
+                            }
+                        }
+                    }
+                    Ok((Access { kind: ExitKind::IoOut, addr, .. }, _)) if *addr == u64::from(pause::OVER) => {
+                        if let Some(explain) = &mut explain
+                            && let Some(task) = look(&kernel, &vcpu, &memory)?.and_then(|view| view.current())
+                        {
+                            explain.over(task);
+                        }
+                    }
+                    _ => {}
+                }
                 // An event the guest armed for no later than now may be due now.
                 timers.note(Fired::Exit, machine.advance(now), now);
                 Exit::Guest(handled)
@@ -767,6 +866,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         }
 
         let ready = vcpu.get_kvm_run().ready_for_interrupt_injection != 0;
+        injecting &= matches!(exit, Exit::Host);
         let event = match exit {
             Exit::Host => {
                 host_exits += 1;
@@ -778,7 +878,8 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                     bail!("debug exit (dr6 {dr6:#x}) while not stepping, at rip {:#x}", regs.rip);
                 }
                 regs = stepper.after_debug_exit(&vcpu, &memory, dr6, &regs)?;
-                if target == Some(counts.branches) {
+                let landed = machine.pause.step(introspect::in_user(regs.rip));
+                if landed || target == Some(counts.branches) {
                     Event::Stop
                 } else if machine.pic.has_request() && ready {
                     Event::WindowOpen
@@ -832,7 +933,8 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                 let mut reasons = 0;
                 // Only the timer's own stop and a stall may fire the timer: a
                 // probe or snapshot stop between its deadline and its latest
-                // expiry must leave it be, or the stop would be visible.
+                // expiry must leave it be, or the stop would be visible. (A
+                // pause changes no clock.)
                 if timer_target == Some(at) {
                     reasons |= STOP_TIMER;
                     timers.note(Fired::Stop, machine.advance(now), now);
@@ -846,14 +948,24 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                         }
                         Due::Stall(ns) => {
                             reasons |= STOP_STALL;
-                            stats.stalls += 1;
                             clock.stall(ns);
                             stalled += ns;
                             let after = clock.now(at);
                             timers.note(Fired::Stall, machine.advance(after), after);
+                            let fault = Fault::Stall;
+                            stats.faults.push(Injected { fault, branch: at, steps: 0, vtime: now, ns, held: None });
+                        }
+                        Due::Pause { ns, steps } => {
+                            let ns = u32::try_from(ns).context("a pause longer than 32 bits hold")?;
+                            machine.pause = Pause::new(at, steps, ns, introspect::in_user(regs.rip));
                         }
                         Due::Snapshot => snapshot_here = true,
                     }
+                }
+                if let Some(pause::Coming { branch, steps, ns, .. }) = machine.land_pause() {
+                    reasons |= STOP_PAUSE;
+                    let (fault, ns) = (Fault::Pause, ns.into());
+                    stats.faults.push(Injected { fault, branch, steps, vtime: now, ns, held: None });
                 }
                 stats.stops += 1;
                 if reasons & VISIBLE != 0 {
@@ -915,6 +1027,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
             let injected = if effect != Effect::Shutdown && machine.pic.has_request() && ready {
                 let vector = machine.pic.acknowledge();
                 inject(&vcpu, vector)?;
+                injecting = true;
                 0x100 | u64::from(vector)
             } else {
                 0
@@ -1058,12 +1171,15 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         ("stdout", output(args.stdout.as_deref(), Json::str("stdout"), 1)),
         ("stderr", output(args.stderr.as_deref(), Json::str("stderr"), 2)),
         ("snapshots", Json::Arr(saved)),
+        ("faults", Json::Arr(stats.faults.iter().map(Injected::to_json).collect())),
+        ("explain", Json::opt(explain, Explain::report)),
         (
             "stops",
             Json::Obj(vec![
                 ("count", Json::Num(stats.stops)),
                 ("probes", Json::Num(stats.probes)),
-                ("stalls", Json::Num(stats.stalls)),
+                ("stalls", Json::Num(stats.count(Fault::Stall))),
+                ("pauses", Json::Num(stats.count(Fault::Pause))),
                 ("snapshots", Json::Num(stats.snapshots)),
                 ("landings", Json::Num(stats.landings)),
                 ("skid_max", Json::Num(stats.skids.iter().copied().max().unwrap_or(0))),

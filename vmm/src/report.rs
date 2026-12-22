@@ -9,6 +9,8 @@ pub enum Json {
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(&'static str, Json)>),
+    /// A value from another document, as its JSON text.
+    Raw(String),
 }
 
 impl Json {
@@ -32,6 +34,7 @@ impl Json {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Json::Num(n) => out.push_str(&n.to_string()),
+            Json::Raw(text) => out.push_str(text),
             Json::Str(s) => {
                 out.push('"');
                 for c in s.chars() {

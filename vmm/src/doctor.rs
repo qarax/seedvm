@@ -16,10 +16,10 @@ use crate::report::Json;
 use crate::symbols;
 
 /// A function every seedvm guest kernel has (kernel patch 0003), and one the
-/// newest patch the VMM relies on adds (0010, the command's output): a kernel
+/// newest patch the VMM relies on adds (0011, the pause fault): a kernel
 /// without the second was built from older patches.
 const KERNEL_SYMBOL: &str = "seedvm_clock_read";
-const NEWEST_PATCH_SYMBOL: (&str, &str) = ("seedvm_stdout_write", "0010");
+const NEWEST_PATCH_SYMBOL: (&str, &str) = ("seedvm_pause_irq", "0011");
 
 /// Memory a run needs besides guest RAM (the VMM, the disk overlay, buffers).
 pub const OVERHEAD: u64 = 256 << 20;
