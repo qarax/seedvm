@@ -129,14 +129,22 @@ Every run ends with a verdict, which is also seedvm's exit code:
 | `failed` | 1 | The command exited with another status or was killed by a signal (`status` says which), or the guest powered off before the command ended. |
 | `error` | 2 | seedvm failed: a usage error, a missing file, a refused snapshot, or a broken determinism check (such as a missed stop). The run proves nothing about the guest. |
 | `timeout` | 3 | Virtual time reached `--max-virtual-time`. |
-| `stuck_idle` | 4 | The guest went idle with nothing that could ever wake it (no timer armed, or interrupts disabled): a deadlock. |
+| `stuck_idle` | 4 | The guest went idle with nothing that could ever wake it (no timer armed, or interrupts disabled). |
 | `kernel_panic` | 5 | The guest kernel panicked or crashed. |
+| `idle_timeout` | 6 | No program in the guest ran for `--max-idle-time`, an hour of virtual time by default: most often a deadlock. |
+
+A deadlock among the guest's programs ends as `idle_timeout`, not
+`stuck_idle`: the kernel's own timers go on waking the guest. An idle hour
+passes in less than a second of host time. A program that wakes up now and
+then to look (a server's background thread, a retry loop) counts as running,
+so a hang around one needs `--max-virtual-time`; one that means to sleep for
+more than an hour needs a longer `--max-idle-time`.
 
 `--result FILE` writes the run's result as one JSON document. It holds `verdict` and `exit_code`; `status` (`exited` or
 `signaled`, `null` if the command never reported); `run` (`seed`,
 `timer_slack_ns`, `command` with `argv`, `env` and `workdir`,
-`max_virtual_time_ns`, the `kernel`, `initramfs` and `disk` it used, and
-`resumed_from` for a resume); `trace`, `trace_without_stops`, `exits`,
+`max_virtual_time_ns`, `max_idle_time_ns`, the `kernel`, `initramfs` and
+`disk` it used, and `resumed_from` for a resume); `trace`, `trace_without_stops`, `exits`,
 `branches`, `instructions`, `vtime_ns` and `skipped_ns`; `memory` and
 `disk` (with `--end-hashes`); `console` (where its output went, and its
 size), and `stdout` and `stderr` (where the command's went, and their sizes;
@@ -378,6 +386,7 @@ guest given no more memory than it needs lets more run at once.
 | `--workdir DIR` | The command's working directory (default `/`). |
 | `--seed N` | Boot seed. Feeds the guest's random number generator, and draws which timers fire at an exact point, and where (see [How it works](#how-it-works)). |
 | `--max-virtual-time DURATION` | End the run when virtual time reaches this, with the verdict `timeout` (on run or resume). |
+| `--max-idle-time DURATION` | End the run when no program in the guest has run for this much virtual time, with the verdict `idle_timeout` (on run or resume; default `3600s`). |
 | `--result FILE` | Write the run's result as JSON. |
 | `--console FILE` | Write the guest's console (kernel, init and command output, in order) to FILE; without it the console is not kept. |
 | `--stdout FILE`, `--stderr FILE` | Write the command's standard output or error to FILE instead of seedvm's own. |

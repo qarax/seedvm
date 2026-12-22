@@ -38,6 +38,9 @@
 #      16: likewise. The program makes exits far closer together than the timer
 #      slack, so only a timer that fires at an exact point (vmm/src/timer.rs)
 #      can preempt it in the middle of an addition.
+#   8. A program stuck reading a pipe nobody writes to: the run must end after
+#      an idle hour, with the verdict idle_timeout, and a resume of a snapshot
+#      taken in that hour must end as the straight run did.
 set -euo pipefail
 
 runs=${1:-20}
@@ -234,6 +237,27 @@ say "7. its race in shared memory (examples/flaky.py shared), boot seeds 1 to 16
 run_explore shared --initramfs "$initramfs" --seeds 1..16 --memory 512 --disk "$rootfs" -- python3 -c "$flaky" shared
 found shared seeds
 reproduces shared
+
+# 8.
+say ""
+say "8. a program stuck reading a pipe nobody writes to"
+limit=(--max-virtual-time 7200s) # so that the script ends without the idle limit too
+stuck=(--disk "$rootfs" "${limit[@]}" -- sh -c 'mkfifo /tmp/pipe; cat /tmp/pipe')
+run_vmm stuck-ref 1 "${stuck[@]}" || true
+at=$(($(field branches stuck-ref) - 1000000)) # well into the idle hour, which the kernel's timers fill
+run_vmm stuck 1 --snapshot-at "$at" --snapshots "$out/stuck-snaps" "${stuck[@]}" || true
+resume_vmm stuck-resumed "$out/stuck-snaps/$at" --disk "$rootfs" "${limit[@]}" || true
+for name in stuck-ref stuck stuck-resumed; do
+	row "$name" >>"$out/stuck.tsv"
+done
+same "verdict" verdict "$out/stuck.tsv"
+same "trace" trace "$out/stuck.tsv"
+same "virtual time at the end (ns)" vtime_ns "$out/stuck.tsv"
+ends_like stuck-resumed stuck
+say "  the straight run took $(field wall.total_ms stuck-ref) ms of host time"
+if [ "$(field verdict stuck-ref)" != idle_timeout ]; then
+	fail "the stuck program's run ended with the verdict $(field verdict stuck-ref)"
+fi
 
 say ""
 if [ "$failed" -eq 0 ]; then
