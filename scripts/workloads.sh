@@ -34,6 +34,10 @@
 #      from the command line explore gives for it.
 #   6. Its lease (examples/flaky.py lease): a snapshot of a run where the lease
 #      holds, then stall seeds 1 to 16 from it through explore: likewise.
+#   7. Its race in shared memory (examples/flaky.py shared), under seeds 1 to
+#      16: likewise. The program makes exits far closer together than the timer
+#      slack, so only a timer that fires at an exact point (vmm/src/timer.rs)
+#      can preempt it in the middle of an addition.
 set -euo pipefail
 
 runs=${1:-20}
@@ -223,6 +227,13 @@ run_explore lease-stalls --snapshot "$out/lease-snaps/60000000" --disk "$rootfs"
 	--stall-seeds 1..16 --stall-gap 100000000 --stall-max 80ms
 found lease-stalls "stall seeds"
 reproduces lease-stalls
+
+# 7.
+say ""
+say "7. its race in shared memory (examples/flaky.py shared), boot seeds 1 to 16"
+run_explore shared --initramfs "$initramfs" --seeds 1..16 --memory 512 --disk "$rootfs" -- python3 -c "$flaky" shared
+found shared seeds
+reproduces shared
 
 say ""
 if [ "$failed" -eq 0 ]; then

@@ -187,9 +187,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (false, "--workdir") => workdir = Some(value()?),
             (false, "--timer-slack") => {
                 timer_slack = parse_duration(&flag, &value()?)?;
-                if timer_slack > timer::MAX_SLACK {
-                    bail!("--timer-slack is at most {} ns", timer::MAX_SLACK);
-                }
+                timer::check_slack(timer_slack).context("--timer-slack")?;
             }
             (true, "--timer-slack" | "--env" | "--workdir" | "--") => {
                 bail!("{flag} belongs to the run: a resume continues with its snapshot's")

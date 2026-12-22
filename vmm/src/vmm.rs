@@ -39,6 +39,7 @@ use crate::rng::Rng;
 use crate::run::Command;
 use crate::schedule::{Due, Schedule, StallPlan};
 use crate::snapshot::{self, Identity, VcpuState};
+use crate::timer::EventTimer;
 use crate::trace::{ExitKind, Record, STOP_PROBE, STOP_STALL, STOP_TIMER, Trace, VISIBLE, regs_array};
 use crate::vtime::{NS_PER_BRANCH, VirtualClock};
 use crate::walltime::{ExitClass, Phase, WallTime};
@@ -392,7 +393,8 @@ enum Fired {
     Exit,
     /// At the exact stop at its latest expiry.
     Stop,
-    /// The guest was idle, and virtual time skipped to the deadline.
+    /// The guest was idle, and virtual time skipped to the deadline (if it
+    /// had not passed).
     Idle,
     /// A stall carried virtual time past the deadline.
     Stall,
@@ -415,7 +417,7 @@ struct TimerStats {
     /// Counts by `Fired`.
     places: [u64; 4],
     /// How late it fired, in virtual nanoseconds, each time but when idle
-    /// (which is never late).
+    /// (when it has nothing to preempt).
     late: Vec<u64>,
 }
 
@@ -454,8 +456,8 @@ impl TimerStats {
 /// Everything of the VMM's that shapes what the guest does next: what a
 /// snapshot saves besides the vCPU and memory.
 struct World {
-    /// The boot seed (reported; the generators it seeded are in the schedule
-    /// and in guest memory).
+    /// The boot seed (reported; the generators it seeded are in the machine's
+    /// timer, the schedule and guest memory).
     seed: u64,
     machine: Machine,
     clock: VirtualClock,
@@ -559,12 +561,13 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
             let mut rng = Rng::new(*seed);
             let mut rng_seed = [0u8; RNG_SEED_LEN];
             rng.fill(&mut rng_seed);
+            let timer = EventTimer::new(*timer_slack, Rng::new(rng.next_u64()));
             let line = cmdline(append, disk.is_some());
             let entry = boot::load(&vm.memory, &kernel, initramfs, &line, rng_seed)?;
             boot::setup_vcpu(&vm.vcpu, entry)?;
             let mut world = World {
                 seed: *seed,
-                machine: Machine::new(disk.map(VirtioBlk::new), *timer_slack, command.clone(), outputs),
+                machine: Machine::new(disk.map(VirtioBlk::new), timer, command.clone(), outputs),
                 clock: VirtualClock::default(),
                 schedule: Schedule::new(rng, *probe_gap, args.stalls),
                 trace: Trace::new(),
@@ -651,7 +654,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
         };
         // The next stop, and how to get there: freely with the alarm armed, or
         // single-stepping once it is within MARGIN. The timer's stop is at its
-        // latest expiry; a guest exit at or after its deadline fires it before.
+        // latest expiry; a guest exit may fire it before (timer.rs).
         let timer_target = machine.latest_timer_expiry().map(|d| clock.branch_target(d));
         let target = [schedule.next(timer_target), limit_target].into_iter().flatten().min();
         if let Some(t) = target
@@ -702,7 +705,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                     vcpu.sync_regs_mut().regs.rdx = now >> 32;
                     vcpu.set_sync_dirty_reg(SyncReg::Register);
                 }
-                // An event the guest armed for no later than now is due now.
+                // An event the guest armed for no later than now may be due now.
                 timers.note(Fired::Exit, machine.advance(now), now);
                 Exit::Guest(handled)
             }
@@ -865,8 +868,7 @@ fn run_loop(vm: Vm, mut world: World, args: &RunArgs, mut wall: WallTime) -> Res
                     }
                     (Some(deadline), _) => {
                         data = clock.skip_to(counts.branches, deadline);
-                        let after = clock.now(counts.branches);
-                        timers.note(Fired::Idle, machine.advance(after), after);
+                        timers.note(Fired::Idle, machine.wake(), clock.now(counts.branches));
                     }
                 }
             }
