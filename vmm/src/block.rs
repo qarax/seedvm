@@ -245,6 +245,20 @@ impl Disk {
         Ok(b)
     }
 
+    /// The bytes at `offset` as the guest sees them, for someone else.
+    pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.check_range(offset, buf.len())?;
+        let mut done = 0;
+        while done < buf.len() {
+            let at = offset + done as u64;
+            let within = (at % BLOCK as u64) as usize;
+            let n = (BLOCK - within).min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&self.block(at / BLOCK as u64)?[within..within + n]);
+            done += n;
+        }
+        Ok(())
+    }
+
     fn check_range(&self, offset: u64, len: usize) -> Result<()> {
         if offset.checked_add(len as u64).is_none_or(|end| end > self.size) {
             bail!("disk access of {len} bytes at {offset:#x} runs past the {}-byte disk", self.size);

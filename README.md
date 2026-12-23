@@ -40,6 +40,9 @@ loopback).
 - **Causes.** Of a failing run's faults, `seedvm pinpoint` finds the one that
   decides that it fails, and shows what the other threads did meanwhile to the
   memory the held thread was using.
+- **Debugging, in both directions.** `seedvm gdb` opens any run in gdb, where
+  `reverse-continue` finds the write that broke a value or the last time a
+  thread came to a line, as often as it is asked, on the same run.
 
 ## Requirements
 
@@ -74,6 +77,7 @@ loopback).
   or later (its `mke2fs` must be able to read a tarball, which needs
   libarchive); `rootfs/build.sh` also needs curl and GNU tar, and fetching a
   container image needs skopeo.
+- For `seedvm gdb`: gdb (tested with 18.1).
 
 Nothing else needs root. `seedvm doctor` checks the host (see
 [Checking a host](#checking-a-host)).
@@ -557,6 +561,9 @@ compares what the programs did to memory. What it prints is one JSON document:
   the others did so), and the held thread's first one `after` it.
 - `fails` and `passes`: the two runs, with their files and the command line
   that makes each again. `seedvm diff` of their logs shows where they part.
+  `fails` also has `debug`, the command line that opens the run in the
+  debugger, at the held thread's first instruction after the pause (see
+  [Debugging a run](#debugging-a-run)).
 
 | `kind` | What happened |
 |---|---|
@@ -579,6 +586,71 @@ The exit code is 0 when a fault decides, 1 when the run fails without any
 (then `decides` is `null`: the boot seed alone gives the failure), and 2 for
 an error, such as a run that succeeds. `run` and `resume` explain a pause of
 their own with `--explain BRANCH`.
+
+## Debugging a run
+
+`seedvm gdb` takes the options of a run, or with `--snapshot` those of a
+resume, and opens it in gdb. The run has happened already, as far as gdb can
+tell: it can be gone through forwards and backwards, and it is always the same
+one. `examples/race.c` has two threads that add to one `total` without a lock,
+and count in `done` what they added:
+
+    cc -g -O1 -static -pthread -o out/race examples/race.c
+    tar -cf out/race.tar -C out race
+    target/release/seedvm image import out/race.tar out/race.ext4 --size 32
+    target/release/seedvm gdb --seed 1 --disk out/race.ext4 -- /race
+
+Where does the first addition get lost? At the first turn that reads a smaller
+total than there were additions, one is gone, so go there, and then back to the
+last write to the total:
+
+    (gdb) break work if seen < done[0] + done[1]
+    (gdb) continue
+    Thread 2 "race" hit Breakpoint 1, work (seen=76095, turn=turn@entry=76095) at examples/race.c:21
+    (gdb) delete
+    (gdb) watch total
+    (gdb) reverse-continue
+    Thread 2 "race" hit Hardware watchpoint 2: total
+    Old value = 76095
+    New value = 90893
+    30			total = work(seen, turn);
+    (gdb) reverse-continue
+    [Switching to thread 3 (Thread 22.24)]
+    Thread 3 "race" hit Hardware watchpoint 2: total
+    Old value = 90893
+    New value = 90892
+
+(Going back, the old value is the one after the write.) Thread 2 writes 76095
+over 90893: it had read the total, was preempted in `work`, and thread 3 added
+14799 meanwhile. All of it takes gdb a few seconds, the boot included.
+
+It shows one program of the run, the first that init started unless `--pid`
+names another, from its first instruction to its last. `--at BRANCH` begins at a
+branch count, such as a fault's, and `--at end` at the program's last
+instruction, where `reverse-continue` and `reverse-step` go back from a crash.
+`--ex COMMAND` runs a gdb command and `--batch` leaves after the last, for
+scripts. gdb needs nothing from the host but the source code: it reads the
+program and its libraries, with their symbols, from the guest's disk. In gdb:
+
+- Breakpoints, watchpoints, steps, `finish` and the rest work in both
+  directions, across all the program's threads. seedvm checks a breakpoint's
+  condition itself, which costs little even if it is seldom true; gdb checks a
+  watchpoint's, a few milliseconds each time the value changes.
+- A watchpoint covers up to 64 bytes and sees every write that changes them,
+  also the kernel's (a `read` into a buffer) and, in shared memory, that of
+  another program, which it names, if that one has the memory at the same
+  address, as after a fork. A change made through another address shows only
+  with the next write.
+- `monitor when` says where in the run it is, by branch count and virtual time,
+  and `monitor ps` lists the programs that started and ended, with their pids.
+- What the command prints appears as the run comes by it.
+
+Nothing can be changed, neither memory nor registers, and so no function of the
+program's can be called (`print f(x)`). `rwatch` and `awatch` are not supported.
+The floating-point and vector registers are known only for the thread that is on
+the CPU. A file the guest wrote may not have reached its disk yet, where gdb
+looks for it. `seedvm gdbserver` is the server alone, for another front end:
+`target remote | seedvm gdbserver ...`.
 
 ## Cutting the power
 
@@ -772,6 +844,11 @@ Record both runs with `--log`, then:
   seeded number of instructions, up to 63. Which thread it held, and in which
   file, the VMM reads from the kernel's own structures in guest memory
   (`vmm/src/introspect.rs`), so the guest does nothing for it.
+- **The debugger goes back by going on.** One pass over the run keeps a
+  snapshot in memory every 20 million branches (further apart in a long run). To go back is to go on from the
+  last one before and stop sooner, and what happened last before now is found by
+  going through the stretch before (`vmm/src/replay.rs`). The guest runs freely
+  on the way, stopped by the CPU's debug registers, which it cannot see.
 - **No host clock or host randomness.** The guest kernel is patched so it never
   reads the CPU's timestamp counter; when a program reads it (the Go runtime
   does), the kernel answers with virtual time. The CPU's random-number
@@ -803,7 +880,7 @@ which also says why each option is there) and eleven patches:
 | 0008 | Block devices keep no I/O statistics, which read the clock for every request. |
 | 0009 | The init reads the command to run from the VMM and hands back its exit status. |
 | 0010 | The command's standard output and error go to the VMM a buffer per exit, apart from the console. |
-| 0011 | The VMM can hold one thread for a while, and finds in a table where the kernel keeps what it needs to name it. |
+| 0011 | The VMM can hold one thread for a while, and finds in a table where the kernel keeps what it needs to name it, and to show a program to a debugger. |
 
 The build fails if the kernel image still contains a timestamp-counter read, or
 if an exception entry path could escape the VMM's single-stepping.
@@ -850,7 +927,8 @@ hours.
   addition to memory in a single instruction without LOCK (`addq $1, total`)
   loses updates on a real machine with several CPUs, and never here.
 - Debugging inside the guest (ptrace single-step, hardware watchpoints) is not
-  supported and stops the VMM with an error. So does 32-bit guest code.
+  supported and stops the VMM with an error (`seedvm gdb` debugs it from
+  outside). So does 32-bit guest code.
 - Each exact stop costs 5 to 8 ms of host time, and about 50 ms in a VM. A
   guest that computes for long stretches without exits (CPU-bound code) turns
   most timer deadlines into stops, which makes it markedly slower than one
@@ -880,7 +958,7 @@ hours.
 | `kernel/` | Guest kernel config, patches and build script. |
 | `rootfs/` | The root filesystem: package list and lock, build script, workloads. |
 | `scripts/` | Initramfs build and the test scripts. |
-| `examples/` | Programs with bugs on purpose: a flaky one, for explore and pinpoint, and one that a power cut breaks. `workloads.sh` runs both. |
+| `examples/` | Programs with bugs on purpose: a flaky one, for explore and pinpoint, one that a power cut breaks, and a race in C, for gdb. `workloads.sh` runs them all. |
 | `consumers/` | Harnesses that run other projects under seedvm: qarax's test suite, and a qarax cluster. |
 
 ## Licence

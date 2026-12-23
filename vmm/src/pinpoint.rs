@@ -131,10 +131,14 @@ pub fn pinpoint(program: String, args: Vec<String>) -> Result<ExitCode> {
             } else {
                 Json::Null
             };
+            // In the debugger, at that point: what a pause held goes on there.
+            let held = here.iter().find_map(|f| f["held"]["pid"].as_u64());
+            let pid = held.map_or(Vec::new(), |pid| vec!["--pid".to_string(), pid.to_string()]);
+            let debug = options.debug(&[until(at), vec!["--at".to_string(), at.to_string()], pid].concat());
             (
                 Json::Arr(here.into_iter().map(|f| Json::Raw(f.to_string())).collect()),
                 explained,
-                Json::Obj([all.ended(), run(search.fails, &until(at))].concat()),
+                Json::Obj([all.ended(), run(search.fails, &until(at)), vec![("debug", Json::str(debug))]].concat()),
                 Json::Obj([passed.ended(), run(search.passes, &until(at - 1))].concat()),
             )
         }

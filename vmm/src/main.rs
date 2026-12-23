@@ -1,5 +1,6 @@
 //! seedvm: a deterministic VMM for a single-vCPU Linux guest on stock KVM.
 
+mod agent;
 mod block;
 mod boot;
 mod cmos;
@@ -11,6 +12,8 @@ mod doctor;
 mod exact;
 mod explain;
 mod explore;
+mod ext4;
+mod gdb;
 mod image;
 mod introspect;
 mod machine;
@@ -20,6 +23,7 @@ mod pause;
 mod pic;
 mod pinpoint;
 mod powercut;
+mod replay;
 mod report;
 mod rng;
 mod run;
@@ -58,6 +62,9 @@ const USAGE: &str = "usage:
             --pause-seeds SEEDS --pause-gap BRANCHES --pause-max DURATION)
             [--snapshot DIR] [--repeat N] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
   seedvm pinpoint [--snapshot DIR] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
+  seedvm gdb [--at BRANCH | --at end] [--pid PID] [--batch] [--ex GDB_COMMAND]... [--snapshot DIR]
+            [run options...] [-- COMMAND [ARGS...]]
+  seedvm gdbserver [--at BRANCH | --at end] [--pid PID] [--snapshot DIR] [run options...] [-- COMMAND [ARGS...]]
   seedvm powercut --cut-seeds SEEDS --check SCRIPT [--check-time DURATION] [--jobs N] --out DIR
             [run options...] [-- COMMAND [ARGS...]]
   seedvm image import SOURCE IMAGE [--size MIB] [--add HOST:GUEST]...
@@ -337,6 +344,8 @@ fn real_main() -> Result<ExitCode> {
             let program = std::env::args().next().unwrap_or_else(|| "seedvm".to_string());
             powercut::powercut(program, args.collect())
         }
+        Some("gdb") => gdb::gdb(args.collect()),
+        Some("gdbserver") => gdb::gdbserver(args.collect()),
         Some("image") => {
             let (Some(verb), Some(source), Some(target)) = (args.next(), args.next(), args.next()) else {
                 bail!("{USAGE}")

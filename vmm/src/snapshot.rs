@@ -27,8 +27,9 @@
 
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::ops::Range;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -40,7 +41,7 @@ use kvm_bindings::{
 };
 use kvm_ioctls::VcpuFd;
 use vm_memory::mmap::MmapRegionBuilder;
-use vm_memory::{Bytes, FileOffset, GuestAddress, GuestMemoryMmap, GuestRegionMmap};
+use vm_memory::{Bytes, FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestRegionMmap};
 
 use crate::block::BaseImage;
 use crate::boot;
@@ -191,7 +192,8 @@ impl VcpuState {
         })
     }
 
-    /// Onto a fresh vCPU whose CPUID is already set.
+    /// Onto a vCPU whose CPUID is already set, and that is fresh or ran the
+    /// same guest: what is not restored, no guest changes.
     pub fn restore(&self, vcpu: &VcpuFd) -> Result<()> {
         vcpu.set_sregs(&self.sregs).context("KVM_SET_SREGS")?;
         let msrs = Msrs::from_entries(&self.msrs).map_err(|e| anyhow::anyhow!("MSR list: {e:?}"))?;
@@ -404,36 +406,118 @@ pub struct Saved {
     pub state_bytes: usize,
 }
 
-/// Writes a snapshot of everything to `dir`, which must not exist yet:
-/// `overlay` is the disk's, when the run has a disk.
-pub fn save(
-    dir: &Path,
-    identity: &Identity,
-    vcpu: &VcpuState,
-    vmm: &[u8],
-    memory: &GuestMemoryMmap,
-    overlay: Option<&[u8]>,
-) -> Result<Saved> {
-    let started = Instant::now();
-    if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    fs::create_dir(dir).with_context(|| format!("creating snapshot directory {}", dir.display()))?;
-    // A sparse file: pages that are all zero stay holes, which read as zero.
-    let file = File::create(dir.join("memory")).context("creating the snapshot memory file")?;
+/// Everything about a run but its memory.
+pub struct State {
+    pub vcpu: VcpuState,
+    /// The VMM's (encoded by vmm.rs).
+    pub vmm: Vec<u8>,
+    /// The disk's, when the run has a disk.
+    pub overlay: Option<Vec<u8>>,
+}
+
+/// Writes guest memory to `file`, which is empty: pages that are all zero stay
+/// holes, which read as zero. Returns the runs of the others, in bytes.
+fn write_memory(memory: &GuestMemoryMmap, file: &File) -> Result<Vec<Range<u64>>> {
     let size = boot::memory_size(memory);
     file.set_len(size).context("sizing the snapshot memory file")?;
     let mut piece = vec![0u8; 1 << 20];
+    let mut runs: Vec<Range<u64>> = Vec::new();
     for at in (0..size).step_by(piece.len()) {
         let n = piece.len().min((size - at) as usize);
         memory.read_slice(&mut piece[..n], GuestAddress(at)).context("reading guest memory")?;
         for (i, page) in piece[..n].as_chunks::<PAGE>().0.iter().enumerate() {
             if *page != ZERO_PAGE {
-                file.write_all_at(page, at + (i * PAGE) as u64).context("writing the snapshot memory")?;
+                let page_at = at + (i * PAGE) as u64;
+                file.write_all_at(page, page_at).context("writing the snapshot memory")?;
+                match runs.last_mut() {
+                    Some(run) if run.end == page_at => run.end += PAGE as u64,
+                    _ => runs.push(page_at..page_at + PAGE as u64),
+                }
             }
         }
     }
+    Ok(runs)
+}
+
+/// A snapshot this process keeps to itself, in memory, to go on from again
+/// (replay.rs).
+pub struct Kept {
+    pub state: State,
+    memory: File,
+    /// Where `memory` has data: whole pages, runs with little between them
+    /// taken for one.
+    data: Vec<Range<u64>>,
+}
+
+/// Runs of data closer than this are mapped as one.
+const GAP: u64 = 16 * PAGE as u64;
+
+impl Kept {
+    pub fn new(state: State, memory: &GuestMemoryMmap) -> Result<Self> {
+        // SAFETY: a NUL-terminated name; the new descriptor is the File's alone.
+        let file = unsafe {
+            let fd = libc::memfd_create(c"seedvm-kept".as_ptr(), libc::MFD_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error()).context("memfd_create");
+            }
+            File::from_raw_fd(fd)
+        };
+        let mut data: Vec<Range<u64>> = Vec::new();
+        for run in write_memory(memory, &file)? {
+            match data.last_mut() {
+                Some(last) if run.start - last.end < GAP => last.end = run.end,
+                _ => data.push(run),
+            }
+        }
+        Ok(Kept { state, memory: file, data })
+    }
+
+    /// Makes `memory`, the guest's this was taken of, what it was then. The
+    /// guest changes a copy of its own. Only the data is mapped from the file:
+    /// reading a hole of a file in memory would fill it.
+    pub fn restore(&self, memory: &GuestMemoryMmap) -> Result<()> {
+        let map = |run: &Range<u64>, flags: libc::c_int, fd: libc::c_int| {
+            let host = memory.get_host_address(GuestAddress(run.start)).context("guest memory host address")?;
+            // SAFETY: replaces whole pages of guest memory, which this process
+            // allocated and which is unmapped as a whole when it is dropped.
+            // The vCPU is not running, and nothing keeps a reference into it.
+            let mapped = unsafe {
+                libc::mmap(
+                    host.cast(),
+                    (run.end - run.start) as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE | flags,
+                    fd,
+                    run.start as libc::off_t,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error()).context("mapping memory that was kept");
+            }
+            Ok(())
+        };
+        map(&(0..boot::memory_size(memory)), libc::MAP_ANONYMOUS, -1)?;
+        self.data.iter().try_for_each(|run| map(run, 0, self.memory.as_raw_fd()))
+    }
+
+    /// How much of the host's memory it takes.
+    pub fn bytes(&self) -> Result<u64> {
+        let overlay = self.state.overlay.as_ref().map_or(0, Vec::len);
+        Ok(self.memory.metadata()?.blocks() * 512 + (self.state.vmm.len() + overlay) as u64)
+    }
+}
+
+/// Writes a snapshot of everything to `dir`, which must not exist yet.
+pub fn save(dir: &Path, identity: &Identity, state: &State, memory: &GuestMemoryMmap) -> Result<Saved> {
+    let started = Instant::now();
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    fs::create_dir(dir).with_context(|| format!("creating snapshot directory {}", dir.display()))?;
+    let file = File::create(dir.join("memory")).context("creating the snapshot memory file")?;
+    write_memory(memory, &file)?;
     let memory_hash = memory_hash(memory)?;
+    let overlay = state.overlay.as_deref();
     if let Some(overlay) = overlay {
         fs::write(dir.join("disk"), overlay).context("writing the snapshot disk overlay")?;
     }
@@ -443,8 +527,8 @@ pub fn save(
     identity.encode(&mut e);
     e.bytes(&memory_hash);
     e.bytes(&overlay.map_or(Vec::new(), |o| blake3::hash(o).as_bytes().to_vec()));
-    vcpu.encode(&mut e);
-    e.bytes(vmm);
+    state.vcpu.encode(&mut e);
+    e.bytes(&state.vmm);
     fs::write(dir.join("state"), &e.0).context("writing the snapshot state")?;
     Ok(Saved { dir: dir.to_path_buf(), millis: started.elapsed().as_millis(), state_bytes: e.0.len() })
 }

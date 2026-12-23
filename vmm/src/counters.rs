@@ -547,11 +547,24 @@ impl GuestCounters {
     /// return from KVM_RUN. It agreed with read() at every return over the
     /// workloads, probe and perturbed runs when it was introduced.
     pub fn branches(&mut self) -> Result<u64> {
-        Ok(self.base.branches + self.branches_user.read(self.branches.name)?)
+        Ok(self.base.branches.wrapping_add(self.branches_user.read(self.branches.name)?))
     }
 
     pub fn instructions(&mut self) -> Result<u64> {
-        Ok(self.base.instructions + self.instructions.read()?)
+        Ok(self.base.instructions.wrapping_add(self.instructions.read()?))
+    }
+
+    /// Counts on from `counts`, as for a run that goes on from there: fewer,
+    /// too, so what is added to the CPU's counts can be below zero.
+    pub fn rebase(&mut self, counts: Counts) -> Result<()> {
+        self.disarm()?;
+        self.base = Counts {
+            branches: counts.branches.wrapping_sub(self.branches_user.read(self.branches.name)?),
+            instructions: counts.instructions.wrapping_sub(self.instructions.read()?),
+        };
+        // Whatever ran a program until now was not that run.
+        self.programs_ran()?;
+        Ok(())
     }
 
     /// Whether the guest has run any program (anything in ring 3) since this

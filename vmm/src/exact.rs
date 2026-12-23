@@ -65,9 +65,13 @@ use crate::symbols;
 /// costs about 9.4 single-steps, some 70 microseconds, at every stop.
 pub const MARGIN: u64 = 128;
 
-const TF: u64 = 1 << 8;
-const RF: u64 = 1 << 16;
+pub const TF: u64 = 1 << 8;
+pub const RF: u64 = 1 << 16;
 const DR6_BS: u64 = 1 << 14;
+/// Which of the debug registers stopped the guest.
+pub const DR6_TRAPS: u64 = 0xf;
+/// How many of them there are.
+pub const TRAPS: usize = 4;
 
 /// Where exception and interrupt delivery and SYSCALL enter the guest kernel,
 /// with interrupts off: one hardware execute breakpoint each. Exceptions
@@ -96,6 +100,36 @@ const IMAGES: [FlagsImage; 4] = [
 ];
 
 ioctl_iow_nr!(KVM_SET_SIGNAL_MASK, KVMIO, 0x8b, [u8; 4]);
+
+/// What stops a guest that runs freely: a debug register of the CPU's, which
+/// the guest cannot see (stepping needs all of them for itself).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trap {
+    /// Before the instruction at this address runs.
+    Execute(u64),
+    /// After `len` bytes there are written, wherever from: 1, 2, 4 or 8, and
+    /// aligned to that.
+    Write { address: u64, len: u64 },
+}
+
+/// Sets `traps` (at most `TRAPS`) in place of any set before.
+pub fn set_traps(vcpu: &VcpuFd, traps: &[Trap]) -> Result<()> {
+    let mut debug = kvm_guest_debug::default();
+    if !traps.is_empty() {
+        debug.control = KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_HW_BP;
+        let mut dr7 = 0x400;
+        for (i, trap) in traps.iter().enumerate() {
+            let (address, how) = match *trap {
+                Trap::Execute(address) => (address, 0),
+                Trap::Write { address, len } => (address, 0b01 | [0b00, 0b01, 0b11, 0b10][len.ilog2() as usize] << 2),
+            };
+            debug.arch.debugreg[i] = address;
+            dr7 |= 1 << (2 * i) | how << (16 + 4 * i);
+        }
+        debug.arch.debugreg[7] = dr7;
+    }
+    vcpu.set_guest_debug(&debug).context("KVM_SET_GUEST_DEBUG")
+}
 
 /// Blocks SIGIO in this thread except inside KVM_RUN.
 pub fn route_kicks(vcpu: &VcpuFd) -> Result<()> {
@@ -442,6 +476,11 @@ impl Stepper {
             Some(paging) => paging,
             None => *self.paging.insert(Paging::read(vcpu)?),
         })
+    }
+
+    /// Where the guest's page tables are, stepping or not.
+    pub fn cr3(&mut self, vcpu: &VcpuFd) -> Result<u64> {
+        Ok(if self.active { self.paging(vcpu)?.cr3 } else { Paging::read(vcpu)?.cr3 })
     }
 
     pub fn stop(&mut self, vcpu: &VcpuFd) -> Result<()> {
