@@ -63,7 +63,7 @@
 #      writes. In a race in C (examples/race.c, built here with cc), the stops
 #      at more breakpoints than there are debug registers must be the same
 #      backwards as forwards, the write that loses the first additions must
-#      be where the text of README.md finds it, and a session must say the
+#      be where docs/finding-bugs.md finds it, and a session must say the
 #      same when it is held again.
 set -euo pipefail
 
