@@ -8,11 +8,13 @@ space, where a thread holds none of the kernel's locks, so however long the
 pause, only other programs' use of what the thread holds can wait for it.
 
 A table of offsets lets the VMM read from the kernel's memory which thread it
-held and in which file that thread was.
+held and in which file that thread was, and find a program's threads, their
+registers and its memory (what is mapped but not there yet too), for a
+debugger.
 
 --- a/arch/x86/kernel/seedvm.c	2026-12-22 21:52:45.519612741 +0200
 +++ b/arch/x86/kernel/seedvm.c	2026-12-22 22:12:21.341716288 +0200
-@@ -20,16 +20,26 @@
+@@ -20,16 +20,27 @@
   * Port 0xdfc, 32-bit write: the command's wait status.
   * Ports 0xe00 and 0xe04, 32-bit write: the command's standard output and
   *   standard error, a buffer at a time, as for the console.
@@ -34,12 +36,13 @@ held and in which file that thread was.
  #include <linux/notifier.h>
  #include <linux/proc_fs.h>
  #include <linux/reboot.h>
++#include <linux/sched/signal.h>
 +#include <linux/slab.h>
 +#include <linux/task_work.h>
  #include <linux/tty.h>
  #include <linux/tty_driver.h>
  #include <linux/uaccess.h>
-@@ -45,6 +55,10 @@
+@@ -45,6 +56,10 @@
  #define SEEDVM_PORT_STATUS	0xdfc
  #define SEEDVM_PORT_STDOUT	0xe00
  #define SEEDVM_PORT_STDERR	0xe04
@@ -50,7 +53,7 @@ held and in which file that thread was.
  
  static u64 seedvm_clock_read(struct clocksource *cs)
  {
-@@ -326,3 +340,79 @@
+@@ -326,3 +341,107 @@
  	return 0;
  }
  device_initcall(seedvm_run_init);
@@ -108,9 +111,10 @@ held and in which file that thread was.
 +device_initcall(seedvm_pause_init);
 +
 +/*
-+ * Where the VMM finds, in the kernel's memory, which thread is running and
-+ * which file a page belongs to (vmm/src/introspect.rs reads this table in this
-+ * order). The kernel itself does nothing for it.
++ * Where the VMM finds, in the kernel's memory, which thread is running, which
++ * file a page belongs to, and a program's threads, their registers and its
++ * memory (vmm/src/introspect.rs reads this table in this order). The kernel
++ * itself does nothing for it.
 + */
 +const u32 seedvm_layout[] __used = {
 +	offsetof(struct task_struct, flags),
@@ -129,4 +133,31 @@ held and in which file that thread was.
 +	offsetof(struct dentry, d_u.d_alias),
 +	offsetof(struct dentry, d_parent),
 +	offsetof(struct dentry, d_name.name),
++	offsetof(struct task_struct, tasks),
++	offsetof(struct task_struct, mm),
++	offsetof(struct task_struct, stack),
++	THREAD_SIZE,
++	offsetof(struct task_struct, thread.fsbase),
++	offsetof(struct task_struct, thread.gsbase),
++	offsetof(struct task_struct, signal),
++	offsetof(struct task_struct, thread_node),
++	offsetof(struct signal_struct, thread_head),
++	offsetof(struct mm_struct, pgd),
++	offsetof(struct mm_struct, saved_auxv),
++	sizeof_field(struct mm_struct, saved_auxv),
++	offsetof(struct mm_struct, exe_file),
++	offsetof(struct file, f_path.dentry),
++	offsetof(struct mm_struct, mm_mt.ma_root),
++	offsetof(struct vm_area_struct, vm_start),
++	offsetof(struct vm_area_struct, vm_end),
++	offsetof(struct vm_area_struct, vm_flags),
++	offsetof(struct vm_area_struct, vm_ops),
++	offsetof(struct vm_area_struct, vm_pgoff),
++	offsetof(struct vm_area_struct, vm_file),
++	offsetof(struct vm_area_struct, vm_private_data),
++	offsetof(struct file, f_mapping),
++	offsetof(struct address_space, a_ops),
++	offsetof(struct address_space, i_pages.xa_head),
++	offsetof(struct xa_node, shift),
++	offsetof(struct xa_node, slots),
 +};

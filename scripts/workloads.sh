@@ -57,6 +57,14 @@
 #      run at once. A run must not change for being logged, nor its log when
 #      perturbed; a run after a cut must end the same when perturbed, and when
 #      resumed from a snapshot.
+#  11. The debugger (seedvm gdb; skipped on a machine without gdb). From the
+#      command line that pinpoint gave in 9, a watchpoint must show the held
+#      process's write that loses additions, and going back the other's
+#      writes. In a race in C (examples/race.c, built here with cc), the stops
+#      at more breakpoints than there are debug registers must be the same
+#      backwards as forwards, the write that loses the first additions must
+#      be where the text of README.md finds it, and a session must say the
+#      same when it is held again.
 set -euo pipefail
 
 runs=${1:-20}
@@ -395,6 +403,67 @@ if ! cmp "$out/cut.log" "$out/cut-p1.log"; then
 	fail "a perturbed run's disk log differs"
 fi
 say "  a logged run ends as one that is not, and a perturbed one leaves the same log; a run after a cut ends the same perturbed and resumed"
+
+# 11.
+say ""
+# debug NAME COMMAND... -- [seedvm gdb options...]: the gdb commands, each from
+# the shell's word it is; what is said goes to $out/NAME.gdb.
+debug() {
+	local name=$1 ex=()
+	shift
+	while [ "$1" != -- ]; do
+		ex+=(--ex "$1")
+		shift
+	done
+	shift
+	timeout 600 "$vmm" gdb --batch --ex 'set width 0' "${ex[@]}" "$@" &>"$out/$name.gdb" || fail "gdb session $name fails (exit $?): $(tail -3 "$out/$name.gdb")"
+}
+if ! command -v gdb >/dev/null; then
+	say "11. the debugger: skipped, there is no gdb here"
+else
+	say "11. the debugger (seedvm gdb), forwards and backwards"
+	eval "line=($(pinpointed .fails.debug))"
+	counter="*(long *) $(pinpointed '.explain.conflicts[0].memory.address')"
+	debug narrow "watch $counter" continue reverse-continue reverse-continue -- "${line[@]:2}"
+	lost=$(sed -n 's/^Old value = //p; s/^New value = //p' "$out/narrow.gdb" | paste -sd' ')
+	read -r before after back _ last prior <<<"$lost"
+	if [ "$after" -ge "$before" ] || [ "$back" != "$after" ] || [ "$last" != "$before" ] || [ "$prior" != $((before - 1)) ] ||
+		! grep -q 'another program writes this: python3' "$out/narrow.gdb"; then
+		fail "from the pause, gdb does not find the write that loses additions: $lost"
+	fi
+	say "  pinpoint's run: the held process writes $after over $before; before that, the other one wrote $last over $prior"
+
+	mkdir "$out/c"
+	cc -g -O1 -static -pthread -o "$out/c/race" "$repo/examples/race.c"
+	tar -cf "$out/c.tar" -C "$out/c" race
+	"$vmm" image import "$out/c.tar" "$out/c.ext4" --size 32 2>/dev/null
+	race=(--kernel "$kernel" --initramfs "$initramfs" --seed 1 --disk "$out/c.ext4" --cpu "$cpu" -- /race)
+	points=('break main' 'break pthread_create' 'break pthread_join' 'break add' 'break abort' 'break work if turn % 40000 == 123')
+	forward=() backward=()
+	for _ in $(seq 1 20); do
+		forward+=(continue 'monitor when')
+		backward+=(reverse-continue 'monitor when')
+	done
+	debug forward "${points[@]}" "${forward[@]}" -- "${race[@]}"
+	debug backward "${points[@]}" "${backward[@]}" -- --at end "${race[@]}"
+	debug again "${points[@]}" "${backward[@]}" -- --at end "${race[@]}"
+	stops() { grep '^branch .* on the CPU' "$out/$1.gdb" | uniq; }
+	# The last stop is the end of the program's history, or its beginning.
+	if [ "$(stops forward | head -n -1)" != "$(stops backward | head -n -1 | tac)" ]; then
+		fail "the debugger stops elsewhere going back: $(diff <(stops forward) <(stops backward | tac))"
+	fi
+	if ! cmp "$out/backward.gdb" "$out/again.gdb"; then
+		fail "a session in the debugger is not the same again"
+	fi
+	say "  examples/race.c: $(stops forward | head -n -1 | wc -l) stops at ${#points[@]} breakpoints, the same backwards, and the same session again"
+	debug lost 'break work if seen < done[0] + done[1]' continue 'print done[0] + done[1] - total' delete 'watch total' \
+		reverse-continue 'print total' 'print seen' 'info threads' -- "${race[@]}"
+	read -r after before <<<"$(sed -n 's/^Old value = //p; s/^New value = //p' "$out/lost.gdb" | paste -sd' ')"
+	if ! [ "$after" -lt "$before" ] || [ "$(sed -n 's/^\$1 = //p' "$out/lost.gdb")" != $((before + 1 - after)) ]; then
+		fail "gdb does not find the write that loses the first additions: $after over $before"
+	fi
+	say "    the first additions lost: $after written over $before"
+fi
 
 say ""
 if [ "$failed" -eq 0 ]; then

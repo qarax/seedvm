@@ -244,8 +244,17 @@ impl Options {
 
     /// The command line of the run with `own` among its options.
     pub fn reproduce(&self, own: &[String]) -> String {
+        self.line(self.mode(), own)
+    }
+
+    /// The command line that opens that run in the debugger.
+    pub fn debug(&self, own: &[String]) -> String {
+        self.line("gdb", own)
+    }
+
+    fn line(&self, subcommand: &str, own: &[String]) -> String {
         let args = self.run_args(own);
-        let words = [self.program.as_str(), self.mode()].into_iter().chain(args.iter().map(String::as_str));
+        let words = [self.program.as_str(), subcommand].into_iter().chain(args.iter().map(String::as_str));
         words.map(quote).collect::<Vec<_>>().join(" ")
     }
 }
@@ -482,6 +491,7 @@ mod tests {
         assert!(o.given("--disk") && !o.given("--mine"));
         let own = ["--seed".to_string(), "1".to_string()];
         assert_eq!(o.reproduce(&own), "seedvm run --memory 512 --end-hashes --disk d --seed 1 -- sh -c x");
+        assert_eq!(o.debug(&own), "seedvm gdb --memory 512 --end-hashes --disk d --seed 1 -- sh -c x");
         let check = o.check("test -s /a", &["--memory"]);
         assert_eq!(check.reproduce(&own), "seedvm run --end-hashes --disk d --seed 1 -- sh -c 'test -s /a'");
         let parse = |args: &str| {

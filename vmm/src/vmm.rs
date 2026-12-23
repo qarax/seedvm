@@ -19,7 +19,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use kvm_bindings::{
-    KVM_CAP_PMU_CAPABILITY, KVM_EXIT_INTERNAL_ERROR, KVM_PMU_CAP_DISABLE, KVMIO, kvm_enable_cap, kvm_interrupt,
+    KVM_CAP_PMU_CAPABILITY, KVM_EXIT_INTERNAL_ERROR, KVM_PMU_CAP_DISABLE, KVMIO, Msrs, kvm_enable_cap, kvm_interrupt,
+    kvm_msr_entry, kvm_regs,
 };
 use kvm_ioctls::{Kvm, SyncReg, VcpuExit, VcpuFd, VmFd};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -34,10 +35,10 @@ use crate::counters::{Counts, GuestCounters};
 use crate::cpuid;
 use crate::disklog::Header;
 use crate::doctor;
-use crate::exact::{self, MARGIN, Stepper, translate};
+use crate::exact::{self, MARGIN, Stepper, Trap, translate};
 use crate::explain::Explain;
 use crate::introspect::{self, Held, View};
-use crate::machine::{self, Effect, Machine};
+use crate::machine::{self, Effect, Machine, Outputs};
 use crate::msr;
 use crate::pause::{self, Pause};
 use crate::powercut::Cut;
@@ -45,7 +46,7 @@ use crate::report::Json;
 use crate::rng::Rng;
 use crate::run::Command;
 use crate::schedule::{Due, Fault, FaultPlan, Schedule};
-use crate::snapshot::{self, Identity, VcpuState};
+use crate::snapshot::{self, Identity, Kept, VcpuState};
 use crate::timer::EventTimer;
 use crate::trace::{ExitKind, Record, STOP_PAUSE, STOP_PROBE, STOP_STALL, STOP_TIMER, Trace, VISIBLE, regs_array};
 use crate::vtime::{NS_PER_BRANCH, VirtualClock};
@@ -186,9 +187,9 @@ impl Verdict {
     }
 }
 
-/// Why the run loop ended.
+/// Why a run ended.
 #[derive(Clone, Copy, Debug)]
-enum End {
+pub enum End {
     PowerOff,
     Timeout,
     StuckIdle,
@@ -545,6 +546,18 @@ struct Idle {
 }
 
 impl World {
+    /// Everything of the run but the guest's memory, where it is now.
+    fn state(&mut self, vcpu: &VcpuFd, counters: &mut GuestCounters) -> Result<snapshot::State> {
+        self.counts.instructions = counters.instructions()?;
+        self.idle.ran |= counters.programs_ran()?;
+        let overlay = self.machine.block.as_ref().map(|b| {
+            let mut e = Enc::default();
+            b.disk.encode_overlay(&mut e);
+            e.0
+        });
+        Ok(snapshot::State { vcpu: VcpuState::capture(vcpu)?, vmm: self.encode(), overlay })
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut e = Enc::default();
         e.u64(self.seed);
@@ -587,7 +600,11 @@ struct Vm {
 }
 
 /// `kernel` is the vmlinux image.
-fn create_vm(kernel: &[u8], memory: GuestMemoryMmap, disk: Option<block::BaseImage>) -> Result<Vm> {
+fn identity(kernel: &[u8], memory: &GuestMemoryMmap, disk: Option<block::BaseImage>) -> Identity {
+    Identity::new(kernel, &cpuid::guest_cpuid(), boot::memory_size(memory), disk)
+}
+
+fn create_vm(memory: GuestMemoryMmap, identity: Identity) -> Result<Vm> {
     let kvm = Kvm::new().context("opening /dev/kvm")?;
     doctor::kvm_capabilities(&kvm)?;
     // KVM_CREATE_VM fails with EINTR when a signal is pending as it registers
@@ -607,9 +624,7 @@ fn create_vm(kernel: &[u8], memory: GuestMemoryMmap, disk: Option<block::BaseIma
     vm.set_tss_address(TSS_ADDR).context("KVM_SET_TSS_ADDR")?;
     boot::register_memory(&vm, &memory)?;
     let vcpu = vm.create_vcpu(0).context("KVM_CREATE_VCPU")?;
-    let cpuid = cpuid::guest_cpuid();
-    vcpu.set_cpuid2(&cpuid).context("KVM_SET_CPUID2")?;
-    let identity = Identity::new(kernel, &cpuid, boot::memory_size(&memory), disk);
+    vcpu.set_cpuid2(&cpuid::guest_cpuid()).context("KVM_SET_CPUID2")?;
     Ok(Vm { _kvm: kvm, _vm: vm, vcpu, memory, identity })
 }
 
@@ -621,18 +636,28 @@ fn open_disk(path: Option<&Path>, wall: &mut WallTime) -> Result<Option<(Disk, b
 }
 
 pub fn run(args: &RunArgs) -> Result<Finished> {
-    let mut wall = WallTime::new();
-    let kernel = std::fs::read(&args.kernel).with_context(|| format!("reading {}", args.kernel.display()))?;
     let file = |path: &PathBuf| -> Result<Box<dyn Write>> {
         Ok(Box::new(std::io::BufWriter::new(
             File::create(path).with_context(|| format!("creating {}", path.display()))?,
         )))
     };
-    let outputs = machine::Outputs {
+    let outputs = Outputs {
         console: args.console.as_ref().map_or_else(|| Ok(Box::new(std::io::sink()) as Box<dyn Write>), file)?,
         stdout: args.stdout.as_ref().map_or_else(|| Ok(Box::new(std::io::stdout()) as Box<dyn Write>), file)?,
         stderr: args.stderr.as_ref().map_or_else(|| Ok(Box::new(std::io::stderr()) as Box<dyn Write>), file)?,
     };
+    let mut running = start(args, outputs)?;
+    match running.go(args, None)? {
+        Some(end) => running.finish(args, end),
+        None => unreachable!("nothing follows this run, to stop it"),
+    }
+}
+
+/// The guest as `args` start it, about to run. What it prints goes to
+/// `outputs`.
+pub fn start(args: &RunArgs, outputs: Outputs) -> Result<Running> {
+    let mut wall = WallTime::new();
+    let kernel = std::fs::read(&args.kernel).with_context(|| format!("reading {}", args.kernel.display()))?;
     let (vm, mut world) = match &args.start {
         Start::Boot { initramfs, seed, append, probe_gap, memory, timer_slack, command, after, disk_log } => {
             let mut disk = open_disk(args.disk.as_deref(), &mut wall)?;
@@ -651,7 +676,9 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
                 disk.log_to(path, &Header { image: image.clone(), epoch })?;
             }
             let (disk, image) = disk.unzip();
-            let vm = create_vm(&kernel, boot::anonymous_memory(*memory)?, image)?;
+            let memory = boot::anonymous_memory(*memory)?;
+            let identity = identity(&kernel, &memory, image);
+            let vm = create_vm(memory, identity)?;
             let mut rng = Rng::new(*seed);
             let mut rng_seed = [0u8; RNG_SEED_LEN];
             rng.fill(&mut rng_seed);
@@ -677,8 +704,9 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
             wall.snapshot_load = loading.elapsed();
             let disk = open_disk(args.disk.as_deref(), &mut wall)?;
             let (disk, image) = disk.unzip();
-            let vm = create_vm(&kernel, loaded.memory, image)?;
-            loaded.identity.check(&vm.identity)?;
+            let identity = identity(&kernel, &loaded.memory, image);
+            loaded.identity.check(&identity)?;
+            let vm = create_vm(loaded.memory, identity)?;
             loaded.vcpu.restore(&vm.vcpu)?;
             let mut world = World::decode(&loaded.vmm, disk, outputs)?;
             if let Some(limit) = args.max_virtual_time
@@ -722,7 +750,27 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
     if let Some(path) = &args.log {
         world.trace.log_to(path)?;
     }
-    run_loop(vm, world, introspect::Kernel::new(&kernel)?, args, wall)
+    // Pinned only now: loading a snapshot hashes its memory on several cores.
+    pin_to_cpu(args.cpu)?;
+    let explain = args.explain.map(Explain::new);
+    Running::new(vm, world, introspect::Kernel::new(&kernel)?, args.cpu, explain, wall)
+}
+
+/// Whether an interrupt was injected that the guest has not taken yet.
+fn injecting(vcpu: &VcpuFd) -> Result<bool> {
+    Ok(vcpu.get_vcpu_events().context("KVM_GET_VCPU_EVENTS")?.interrupt.injected != 0)
+}
+
+/// The GS base of the program that was running when the guest entered its
+/// kernel.
+pub fn kernel_gs_base(vcpu: &VcpuFd) -> Result<u64> {
+    const KERNEL_GS_BASE: u32 = 0xc000_0102;
+    let entry = kvm_msr_entry { index: KERNEL_GS_BASE, ..Default::default() };
+    let mut msrs = Msrs::from_entries(&[entry]).map_err(|e| anyhow::anyhow!("MSR list: {e:?}"))?;
+    if vcpu.get_msrs(&mut msrs).context("KVM_GET_MSRS")? != 1 {
+        bail!("KVM cannot read MSR {KERNEL_GS_BASE:#x}");
+    }
+    Ok(msrs.as_slice()[0].data)
 }
 
 /// The guest's kernel as the VMM reads it (introspect.rs), as it runs now.
@@ -730,498 +778,695 @@ fn look<'a>(kernel: &introspect::Kernel, vcpu: &VcpuFd, memory: &'a GuestMemoryM
     Ok(kernel.view(memory, vcpu.get_sregs().context("KVM_GET_SREGS")?.cr3))
 }
 
-fn run_loop(
+/// Whether the guest can be looked at where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Not between two instructions: an exit is half done.
+    Unsettled,
+    /// Between two instructions, and no follower has seen it here.
+    Fresh,
+    /// A trap stopped it here, for a follower to see.
+    Trapped,
+    Seen,
+}
+
+/// The guest between two of its instructions, as a follower sees it.
+pub struct Now<'a> {
+    pub branch: u64,
+    pub regs: &'a kvm_regs,
+    pub cr3: u64,
+    pub memory: &'a GuestMemoryMmap,
+    kernel: &'a introspect::Kernel,
+}
+
+impl<'a> Now<'a> {
+    /// The guest's kernel, once it runs.
+    pub fn view(&self) -> Option<View<'a>> {
+        self.kernel.view(self.memory, self.cr3)
+    }
+}
+
+/// What goes along with a run and can stop it at an instruction (replay.rs).
+/// It sees the guest and never touches it, so the run stays the same.
+pub trait Follow {
+    /// From this branch count on it sees every instruction (none: only those
+    /// the run steps itself, and those `traps` stop at).
+    fn steps_from(&self) -> Option<u64>;
+    /// What stops the guest while it runs freely, at most `exact::TRAPS`.
+    fn traps(&self) -> &[Trap];
+    /// The instruction at RIP is what comes next; whether the run stops here.
+    fn see(&mut self, now: &Now) -> Result<bool>;
+}
+
+/// A run: about to start, or stopped by a follower between two instructions.
+pub struct Running {
     vm: Vm,
-    mut world: World,
+    world: World,
     kernel: introspect::Kernel,
-    args: &RunArgs,
-    mut wall: WallTime,
-) -> Result<Finished> {
-    // Pinned only now: loading a snapshot hashes its memory on several cores.
-    pin_to_cpu(args.cpu)?;
-    let Vm { vcpu, memory, identity, .. } = vm;
-    let mut vcpu = vcpu;
-    // The general registers come back with every return from KVM_RUN; the
-    // special ones the stepper reads when it needs them (exact.rs).
-    vcpu.set_sync_valid_reg(SyncReg::Register);
-    exact::route_kicks(&vcpu)?;
-    let mut regs = vcpu.get_regs().context("KVM_GET_REGS")?;
+    stepper: Stepper,
+    counters: GuestCounters,
+    /// The general registers.
+    regs: kvm_regs,
+    place: Place,
+    /// An interrupt was injected, and comes before the instruction at RIP.
+    injecting: bool,
+    /// The traps set.
+    traps: Vec<Trap>,
+    explain: Option<Explain>,
+    stats: StopStats,
+    timers: TimerStats,
+    host_exits: u64,
+    saved: Vec<Json>,
+    /// How much of each output the run had written before this process.
+    outputs_from: [u64; 3],
+    /// What the host time since the guest last left KVM_RUN goes to.
+    tail: Phase,
+    wall: WallTime,
+}
 
-    let outputs_from = world.machine.output_bytes();
-    let mut stepper = Stepper::new(world.entry_points);
-    let mut counters = GuestCounters::open(world.counts, args.cpu)?;
-    let mut stats = StopStats::default();
-    let mut timers = TimerStats::default();
-    let mut host_exits = 0u64;
-    let mut saved = Vec::new();
-    let mut explain = args.explain.map(Explain::new);
-    // An interrupt was injected, and comes before the instruction at RIP.
-    let mut injecting = false;
-    // What the host time since the guest last left KVM_RUN goes to.
-    let mut tail = Phase::Host;
-    wall.startup_done();
+impl Running {
+    fn new(
+        mut vm: Vm,
+        world: World,
+        kernel: introspect::Kernel,
+        cpu: usize,
+        explain: Option<Explain>,
+        mut wall: WallTime,
+    ) -> Result<Self> {
+        // The general registers come back with every return from KVM_RUN; the
+        // special ones the stepper reads when it needs them (exact.rs).
+        vm.vcpu.set_sync_valid_reg(SyncReg::Register);
+        exact::route_kicks(&vm.vcpu)?;
+        wall.startup_done();
+        Ok(Running {
+            regs: vm.vcpu.get_regs().context("KVM_GET_REGS")?,
+            place: Place::Seen,
+            injecting: injecting(&vm.vcpu)?,
+            stepper: Stepper::new(world.entry_points),
+            counters: GuestCounters::open(world.counts, cpu)?,
+            traps: Vec::new(),
+            explain,
+            stats: StopStats::default(),
+            timers: TimerStats::default(),
+            host_exits: 0,
+            saved: Vec::new(),
+            outputs_from: world.machine.output_bytes(),
+            tail: Phase::Host,
+            wall,
+            vm,
+            world,
+            kernel,
+        })
+    }
 
-    let end = loop {
-        let World { machine, clock, schedule, trace, counts, idle, .. } = &mut world;
-        // The time limit, as a stop like the others; a stall can carry virtual
-        // time past it, and then the run ends at once.
-        let limit_target = match args.max_virtual_time {
-            Some(limit) if clock.now(counts.branches) >= limit => break End::Timeout,
-            limit => limit.map(|l| clock.branch_target(l)),
-        };
-        // The next stop, and how to get there: freely with the alarm armed, or
-        // single-stepping once it is within MARGIN. The timer's stop is at its
-        // latest expiry; a guest exit may fire it before (timer.rs).
-        let timer_target = machine.latest_timer_expiry().map(|d| clock.branch_target(d));
-        // To explain a pause, every step around it is watched; where that
-        // begins is a stop that does nothing.
-        let watch_from = explain.as_ref().and_then(Explain::steps_from);
-        let watching = watch_from.is_some_and(|from| from <= counts.branches);
-        let watch_target = watch_from.filter(|_| !watching);
-        let target = [schedule.next(timer_target), limit_target, watch_target].into_iter().flatten().min();
-        if let Some(t) = target
-            && t <= counts.branches
-        {
-            bail!("the next stop, at branch {t}, is not ahead of the guest (at {})", counts.branches);
+    /// Everything about the run where a follower stopped it, to go on from
+    /// there again.
+    pub fn keep(&mut self) -> Result<Kept> {
+        let state = self.world.state(&self.vm.vcpu, &mut self.counters)?;
+        Kept::new(state, &self.vm.memory)
+    }
+
+    /// Makes the run what it was when it was `kept`; what it prints from there
+    /// on it has printed before, and goes nowhere.
+    pub fn back_to(&mut self, kept: &Kept) -> Result<()> {
+        let vcpu = &mut self.vm.vcpu;
+        if self.place == Place::Unsettled {
+            // The run ended in the middle of an exit, and KVM finishes that
+            // the next time it is to run the guest: not in the one to come.
+            vcpu.set_kvm_immediate_exit(1);
+            match vcpu.run() {
+                Err(e) if e.errno() == libc::EINTR => {}
+                Err(e) => return Err(e).context("KVM_RUN to finish an exit"),
+                Ok(exit) => bail!("KVM ran the guest when it was only to finish an exit: {exit:?}"),
+            }
+            vcpu.set_kvm_immediate_exit(0);
         }
-        let stepping = watching || machine.pause.coming() || target.is_some_and(|t| t - counts.branches <= MARGIN);
-        if stepping {
-            tail = Phase::Stop;
-            counters.disarm()?;
-            if !stepper.active() {
-                stepper.start(&vcpu, &regs)?;
-            }
-            let user = stepper.before_step(&vcpu, &memory, &regs)?;
-            if watching && let Some(explain) = &mut explain {
-                explain.step(counts.branches);
-                if !injecting
-                    && let Some(user) = user
-                    && let Some(view) = kernel.view(&memory, user.cr3)
-                {
-                    explain.observe(&view, &regs, &user);
-                }
-            }
-        } else {
-            if stepper.active() {
-                stepper.stop(&vcpu)?;
-            }
-            match target {
-                Some(t) => counters.arm(t - MARGIN, counts.branches)?,
-                None => counters.disarm()?,
-            }
+        exact::set_traps(vcpu, &[])?;
+        self.traps.clear();
+        kept.restore(&self.vm.memory)?;
+        kept.state.vcpu.restore(vcpu)?;
+        let silent = || Box::new(std::io::sink()) as Box<dyn Write>;
+        let outputs = Outputs { console: silent(), stdout: silent(), stderr: silent() };
+        let disk = self.world.machine.block.take().map(|b| b.disk);
+        self.world = World::decode(&kept.state.vmm, disk, outputs)?;
+        if let (Some(block), Some(overlay)) = (&mut self.world.machine.block, &kept.state.overlay) {
+            block.disk.decode_overlay(&mut overlay.as_slice())?;
         }
-        vcpu.get_kvm_run().request_interrupt_window = u8::from(!stepping && machine.pic.has_request());
+        self.counters.rebase(self.world.counts)?;
+        self.stepper = Stepper::new(self.world.entry_points);
+        self.regs = self.vm.vcpu.get_regs().context("KVM_GET_REGS")?;
+        self.place = Place::Seen;
+        self.injecting = injecting(&self.vm.vcpu)?;
+        Ok(())
+    }
 
-        wall.charge(tail);
-        let result = vcpu.run();
-        wall.charge(if stepping { Phase::Stop } else { Phase::Guest });
-        tail = if stepping { Phase::Stop } else { Phase::Host };
-        counts.branches = counters.branches()?;
-        let now = clock.now(counts.branches);
-        let exit = match result {
-            Ok(VcpuExit::Intr) => Exit::Host,
-            Err(e) if e.errno() == libc::EINTR => Exit::Host,
-            Err(e) => return Err(e).with_context(|| format!("KVM_RUN after exit #{}", trace.exits())),
-            Ok(VcpuExit::Debug(debug)) => Exit::Debug(debug.dr6),
-            Ok(exit) => {
-                timers.note(Fired::Exit, machine.advance(now), now);
-                let handled = handle_exit(exit, machine, &memory, now);
-                if let Ok((Access { kind: ExitKind::IoIn, addr, .. }, _)) = &handled
-                    && *addr == u64::from(machine::SEEDVM_CLOCK)
-                {
-                    // The clock is 64 bits, read in one exit: the IN gives the
-                    // guest the low half (machine.rs), and the high half goes
-                    // in EDX through the synced registers, which KVM writes
-                    // back before it completes the IN (kernel patch 0003).
-                    vcpu.sync_regs_mut().regs.rdx = now >> 32;
-                    vcpu.set_sync_dirty_reg(SyncReg::Register);
-                }
-                match &handled {
-                    // The guest takes the last pause asked for: by this
-                    // process, or by the one that took the snapshot.
-                    Ok((Access { kind: ExitKind::IoIn, addr, data, .. }, _))
-                        if *addr == u64::from(pause::LENGTH) && *data != 0 =>
-                    {
-                        if let Some(pause) = stats.faults.iter_mut().rev().find(|f| f.fault == Fault::Pause) {
-                            pause.held = look(&kernel, &vcpu, &memory)?.and_then(|view| view.interrupted());
-                            if let Some(explain) = &mut explain {
-                                explain.held(pause.branch, pause.held.as_ref().map(|held| held.task));
-                            }
-                        }
-                    }
-                    Ok((Access { kind: ExitKind::IoOut, addr, .. }, _)) if *addr == u64::from(pause::OVER) => {
-                        if let Some(explain) = &mut explain
-                            && let Some(task) = look(&kernel, &vcpu, &memory)?.and_then(|view| view.current())
-                        {
-                            explain.over(task);
-                        }
-                    }
-                    _ => {}
-                }
-                if let Some(log) = machine.disk_log().filter(|log| log.waiting()) {
-                    log.stamp(look(&kernel, &vcpu, &memory)?.as_ref(), counts.branches, now)?;
-                }
-                // An event the guest armed for no later than now may be due now.
-                timers.note(Fired::Exit, machine.advance(now), now);
-                Exit::Guest(handled)
-            }
-        };
-        regs = vcpu.sync_regs().regs;
-        let seq = trace.exits();
+    /// The guest where a follower stopped it.
+    pub fn now(&self) -> Result<Now<'_>> {
+        Ok(Now {
+            branch: self.world.counts.branches,
+            regs: &self.regs,
+            cr3: self.vm.vcpu.get_sregs().context("KVM_GET_SREGS")?.cr3,
+            memory: &self.vm.memory,
+            kernel: &self.kernel,
+        })
+    }
 
-        if let Some(t) = target {
-            // Running freely, the guest must stop short of the target; stepping,
-            // it may reach it but never pass it.
-            if counts.branches > t || (!stepping && counts.branches >= t) {
-                bail!(
-                    "missed the stop at branch {t}: the guest is at branch {} (alarm at {:?}, margin {MARGIN}, {}), rip {:#x}\n\
-                     last debug exits: {}",
-                    counts.branches,
-                    counters.armed(),
-                    if stepping { "stepping" } else { "running freely" },
-                    regs.rip,
-                    stepper.recent()
-                );
-            }
-            if let (false, Exit::Host, Some(at)) = (stepping, &exit, counters.armed())
-                && counts.branches >= at
+    /// How much it has printed so far: on the console, and the command on its
+    /// standard output and error.
+    pub fn printed(&self) -> [u64; 3] {
+        self.world.machine.output_bytes()
+    }
+
+    /// Virtual time where a follower stopped it.
+    pub fn vtime(&self) -> u64 {
+        self.world.clock.now(self.world.counts.branches)
+    }
+
+    pub fn vcpu(&self) -> &VcpuFd {
+        &self.vm.vcpu
+    }
+
+    /// The guest's disk, with everything written to it so far.
+    pub fn disk(&mut self) -> Option<&mut Disk> {
+        self.world.machine.block.as_mut().map(|b| &mut b.disk)
+    }
+
+    /// Runs the guest to the end of the run, or to where `follow` stops it
+    /// (none).
+    pub fn go(&mut self, args: &RunArgs, mut follow: Option<&mut dyn Follow>) -> Result<Option<End>> {
+        loop {
+            let Vm { vcpu, memory, identity, .. } = &mut self.vm;
+            let World { machine, clock, schedule, trace, counts, idle, .. } = &mut self.world;
+            let (kernel, stepper, counters) = (&self.kernel, &mut self.stepper, &mut self.counters);
+            let (stats, timers) = (&mut self.stats, &mut self.timers);
+            let vcpu: &mut VcpuFd = vcpu;
+            // The time limit, as a stop like the others; a stall can carry virtual
+            // time past it, and then the run ends at once.
+            let limit_target = match args.max_virtual_time {
+                Some(limit) if clock.now(counts.branches) >= limit => return Ok(Some(End::Timeout)),
+                limit => limit.map(|l| clock.branch_target(l)),
+            };
+            // The next stop, and how to get there: freely with the alarm armed, or
+            // single-stepping once it is within MARGIN. The timer's stop is at its
+            // latest expiry; a guest exit may fire it before (timer.rs).
+            let timer_target = machine.latest_timer_expiry().map(|d| clock.branch_target(d));
+            // To explain a pause, every step around it is watched; where that
+            // begins is a stop that does nothing.
+            let watch_from = self.explain.as_ref().and_then(Explain::steps_from);
+            let watching = watch_from.is_some_and(|from| from <= counts.branches);
+            let watch_target = watch_from.filter(|_| !watching);
+            // A follower may want the same.
+            let follow_from = follow.as_ref().and_then(|f| f.steps_from());
+            let following = follow_from.is_some_and(|from| from <= counts.branches);
+            let follow_target = follow_from.filter(|_| !following);
+            let target =
+                [schedule.next(timer_target), limit_target, watch_target, follow_target].into_iter().flatten().min();
+            if let Some(t) = target
+                && t <= counts.branches
             {
-                stats.landings += 1;
-                stats.skids.push(counts.branches - at);
+                bail!("the next stop, at branch {t}, is not ahead of the guest (at {})", counts.branches);
             }
-        }
-
-        let ready = vcpu.get_kvm_run().ready_for_interrupt_injection != 0;
-        injecting &= matches!(exit, Exit::Host);
-        let event = match exit {
-            Exit::Host => {
-                host_exits += 1;
-                exact::drain_kicks();
+            let stepping = watching
+                || following
+                || machine.pause.coming()
+                || target.is_some_and(|t| t - counts.branches <= MARGIN);
+            // The instruction at RIP is the next thing to happen, unless an
+            // interrupt comes before it.
+            if let Some(follow) = &mut follow
+                && !self.injecting
+                && (self.place == Place::Trapped || (self.place == Place::Fresh && stepping))
+            {
+                self.place = Place::Seen;
+                let cr3 = stepper.cr3(vcpu)?;
+                let now = Now { branch: counts.branches, regs: &self.regs, cr3, memory, kernel };
+                if follow.see(&now)? {
+                    return Ok(None);
+                }
+                // It may want something else from here on.
                 continue;
             }
-            Exit::Debug(dr6) => {
-                if !stepping {
-                    bail!("debug exit (dr6 {dr6:#x}) while not stepping, at rip {:#x}", regs.rip);
+            if stepping {
+                self.tail = Phase::Stop;
+                counters.disarm()?;
+                if !stepper.active() {
+                    stepper.start(vcpu, &self.regs)?;
+                    self.traps.clear();
                 }
-                regs = stepper.after_debug_exit(&vcpu, &memory, dr6, &regs)?;
-                let landed = machine.pause.step(introspect::in_user(regs.rip));
-                if landed || target == Some(counts.branches) {
-                    Event::Stop
-                } else if machine.pic.has_request() && ready {
-                    Event::WindowOpen
-                } else {
+                let user = stepper.before_step(vcpu, memory, &self.regs)?;
+                if watching && let Some(explain) = &mut self.explain {
+                    explain.step(counts.branches);
+                    if !self.injecting
+                        && let Some(user) = user
+                        && let Some(view) = kernel.view(memory, user.cr3)
+                    {
+                        explain.observe(&view, &self.regs, &user);
+                    }
+                }
+            } else {
+                if stepper.active() {
+                    stepper.stop(vcpu)?;
+                }
+                let traps = follow.as_ref().map_or(&[] as &[Trap], |f| f.traps());
+                if self.traps != traps {
+                    exact::set_traps(vcpu, traps)?;
+                    self.traps = traps.to_vec();
+                }
+                // The instruction here has been seen: go on past it. (It runs
+                // next, or faults and is run again, for which the CPU sets RF
+                // itself. If an interrupt is to come first, the window for it
+                // opens before the trap: no RF then, or its frame would show it.)
+                let interrupted = machine.pic.has_request() && vcpu.get_kvm_run().ready_for_interrupt_injection != 0;
+                if self.place == Place::Seen
+                    && !self.injecting
+                    && !interrupted
+                    && traps.contains(&Trap::Execute(self.regs.rip))
+                {
+                    self.regs.rflags |= exact::RF;
+                    vcpu.set_regs(&self.regs).context("KVM_SET_REGS")?;
+                }
+                match target {
+                    Some(t) => counters.arm(t - MARGIN, counts.branches)?,
+                    None => counters.disarm()?,
+                }
+            }
+            vcpu.get_kvm_run().request_interrupt_window = u8::from(!stepping && machine.pic.has_request());
+
+            let from = (counts.branches, regs_array(&self.regs));
+            self.wall.charge(self.tail);
+            let result = vcpu.run();
+            self.wall.charge(if stepping { Phase::Stop } else { Phase::Guest });
+            self.tail = if stepping { Phase::Stop } else { Phase::Host };
+            counts.branches = counters.branches()?;
+            let now = clock.now(counts.branches);
+            let exit = match result {
+                Ok(VcpuExit::Intr) => Exit::Host,
+                Err(e) if e.errno() == libc::EINTR => Exit::Host,
+                Err(e) => return Err(e).with_context(|| format!("KVM_RUN after exit #{}", trace.exits())),
+                Ok(VcpuExit::Debug(debug)) => Exit::Debug(debug.dr6),
+                Ok(exit) => {
+                    timers.note(Fired::Exit, machine.advance(now), now);
+                    let handled = handle_exit(exit, machine, memory, now);
+                    if let Ok((Access { kind: ExitKind::IoIn, addr, .. }, _)) = &handled
+                        && *addr == u64::from(machine::SEEDVM_CLOCK)
+                    {
+                        // The clock is 64 bits, read in one exit: the IN gives the
+                        // guest the low half (machine.rs), and the high half goes
+                        // in EDX through the synced registers, which KVM writes
+                        // back before it completes the IN (kernel patch 0003).
+                        vcpu.sync_regs_mut().regs.rdx = now >> 32;
+                        vcpu.set_sync_dirty_reg(SyncReg::Register);
+                    }
+                    match &handled {
+                        // The guest takes the last pause asked for: by this
+                        // process, or by the one that took the snapshot.
+                        Ok((Access { kind: ExitKind::IoIn, addr, data, .. }, _))
+                            if *addr == u64::from(pause::LENGTH) && *data != 0 =>
+                        {
+                            if let Some(pause) = stats.faults.iter_mut().rev().find(|f| f.fault == Fault::Pause) {
+                                pause.held = look(kernel, vcpu, memory)?.and_then(|view| view.interrupted());
+                                if let Some(explain) = &mut self.explain {
+                                    explain.held(pause.branch, pause.held.as_ref().map(|held| held.task));
+                                }
+                            }
+                        }
+                        Ok((Access { kind: ExitKind::IoOut, addr, .. }, _)) if *addr == u64::from(pause::OVER) => {
+                            if let Some(explain) = &mut self.explain
+                                && let Some(task) = look(kernel, vcpu, memory)?.and_then(|view| view.current())
+                            {
+                                explain.over(task);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(log) = machine.disk_log().filter(|log| log.waiting()) {
+                        log.stamp(look(kernel, vcpu, memory)?.as_ref(), counts.branches, now)?;
+                    }
+                    // An event the guest armed for no later than now may be due now.
+                    timers.note(Fired::Exit, machine.advance(now), now);
+                    Exit::Guest(handled)
+                }
+            };
+            self.regs = vcpu.sync_regs().regs;
+            let seq = trace.exits();
+
+            if let Some(t) = target {
+                // Running freely, the guest must stop short of the target; stepping,
+                // it may reach it but never pass it.
+                if counts.branches > t || (!stepping && counts.branches >= t) {
+                    bail!(
+                        "missed the stop at branch {t}: the guest is at branch {} (alarm at {:?}, margin {MARGIN}, {}), rip {:#x}\n\
+                         last debug exits: {}",
+                        counts.branches,
+                        counters.armed(),
+                        if stepping { "stepping" } else { "running freely" },
+                        self.regs.rip,
+                        stepper.recent()
+                    );
+                }
+                if let (false, Exit::Host, Some(at)) = (stepping, &exit, counters.armed())
+                    && counts.branches >= at
+                {
+                    stats.landings += 1;
+                    stats.skids.push(counts.branches - at);
+                }
+            }
+
+            let ready = vcpu.get_kvm_run().ready_for_interrupt_injection != 0;
+            self.injecting &= matches!(exit, Exit::Host);
+            let event = match exit {
+                Exit::Host => {
+                    if from != (counts.branches, regs_array(&self.regs)) {
+                        self.place = Place::Fresh;
+                    }
+                    self.host_exits += 1;
+                    exact::drain_kicks();
                     continue;
                 }
-            }
-            Exit::Guest(handled) => {
-                let (access, effect) = handled.with_context(|| {
-                    let run = vcpu.get_kvm_run();
-                    let detail = if run.exit_reason == KVM_EXIT_INTERNAL_ERROR {
-                        // SAFETY: the exit reason says `internal` is the live union member.
-                        let internal = unsafe { run.__bindgen_anon_1.internal };
-                        format!(
-                            ", suberror {} data {:x?}",
-                            internal.suberror,
-                            &internal.data[..internal.ndata as usize]
-                        )
+                Exit::Debug(dr6) if !stepping => {
+                    if dr6 & exact::DR6_TRAPS == 0 || self.traps.is_empty() {
+                        bail!("debug exit (dr6 {dr6:#x}) while not stepping, at rip {:#x}", self.regs.rip);
+                    }
+                    self.place = Place::Trapped;
+                    continue;
+                }
+                Exit::Debug(dr6) => {
+                    self.place = Place::Fresh;
+                    self.regs = stepper.after_debug_exit(vcpu, memory, dr6, &self.regs)?;
+                    let landed = machine.pause.step(introspect::in_user(self.regs.rip));
+                    if landed || target == Some(counts.branches) {
+                        Event::Stop
+                    } else if machine.pic.has_request() && ready {
+                        Event::WindowOpen
                     } else {
-                        String::new()
-                    };
-                    let stack = match vcpu.get_sregs() {
-                        Ok(s) => stack_words(&memory, s.cr3, regs.rsp),
-                        Err(e) => format!("unknown (KVM_GET_SREGS: {e})"),
-                    };
-                    format!("at exit #{seq}, rip {:#x}, virtual time {now} ns{detail}\nstack: {stack}", regs.rip)
-                })?;
-                if !stepping {
-                    tail = Phase::Exit(access.class());
-                }
-                Event::Guest(access, effect)
-            }
-        };
-
-        let mut snapshot_here = false;
-        let mut ending = None;
-        let main = match event {
-            Event::Guest(access, effect) => Some((access, effect)),
-            Event::WindowOpen => Some(window_open(machine, &mut timers, now)),
-            Event::Stop if limit_target == Some(counts.branches) => {
-                // The time limit: the run ends here, before anything else
-                // due here happens but a snapshot. Nothing is recorded: the
-                // guest runs no further.
-                snapshot_here = schedule.take(counts.branches).contains(&Due::Snapshot);
-                stats.stops += 1;
-                ending = Some(End::Timeout);
-                None
-            }
-            Event::Stop => {
-                let at = counts.branches;
-                let mut reasons = 0;
-                // Only the timer's own stop and a stall may fire the timer: a
-                // probe or snapshot stop between its deadline and its latest
-                // expiry must leave it be, or the stop would be visible. (A
-                // pause changes no clock.)
-                if timer_target == Some(at) {
-                    reasons |= STOP_TIMER;
-                    timers.note(Fired::Stop, machine.advance(now), now);
-                }
-                let mut stalled = 0;
-                for due in schedule.take(at) {
-                    match due {
-                        Due::Probe => {
-                            reasons |= STOP_PROBE;
-                            stats.probes += 1;
-                        }
-                        Due::Stall(ns) => {
-                            reasons |= STOP_STALL;
-                            clock.stall(ns);
-                            stalled += ns;
-                            let after = clock.now(at);
-                            timers.note(Fired::Stall, machine.advance(after), after);
-                            let fault = Fault::Stall;
-                            stats.faults.push(Injected { fault, branch: at, steps: 0, vtime: now, ns, held: None });
-                        }
-                        Due::Pause { ns, steps } => {
-                            let ns = u32::try_from(ns).context("a pause longer than 32 bits hold")?;
-                            machine.pause = Pause::new(at, steps, ns, introspect::in_user(regs.rip));
-                        }
-                        Due::Snapshot => snapshot_here = true,
+                        continue;
                     }
                 }
-                if let Some(pause::Coming { branch, steps, ns, .. }) = machine.land_pause() {
-                    reasons |= STOP_PAUSE;
-                    let (fault, ns) = (Fault::Pause, ns.into());
-                    stats.faults.push(Injected { fault, branch, steps, vtime: now, ns, held: None });
-                }
-                stats.stops += 1;
-                if reasons & VISIBLE != 0 {
-                    Some((Access { kind: ExitKind::Stop, addr: reasons, size: 0, data: stalled }, Effect::None))
-                } else {
-                    // Invisible to the guest: a probe records the registers
-                    // and a snapshot stop records nothing; then the run does
-                    // what it would have done here without the stop.
-                    if reasons & STOP_PROBE != 0 {
-                        if trace.logging() {
-                            counts.instructions = counters.instructions()?;
-                        }
-                        trace.record(&Record {
-                            seq,
-                            kind: ExitKind::Stop,
-                            addr: reasons,
-                            size: 0,
-                            data: 0,
-                            injected: 0,
-                            regs: regs_array(&regs),
-                            branches: counts.branches,
-                            vtime: now,
-                            instructions: counts.instructions,
-                        })?;
+                Exit::Guest(handled) => {
+                    self.place = Place::Unsettled;
+                    let (access, effect) = handled.with_context(|| {
+                        let run = vcpu.get_kvm_run();
+                        let detail = if run.exit_reason == KVM_EXIT_INTERNAL_ERROR {
+                            // SAFETY: the exit reason says `internal` is the live union member.
+                            let internal = unsafe { run.__bindgen_anon_1.internal };
+                            format!(
+                                ", suberror {} data {:x?}",
+                                internal.suberror,
+                                &internal.data[..internal.ndata as usize]
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let stack = match vcpu.get_sregs() {
+                            Ok(s) => stack_words(memory, s.cr3, self.regs.rsp),
+                            Err(e) => format!("unknown (KVM_GET_SREGS: {e})"),
+                        };
+                        format!(
+                            "at exit #{seq}, rip {:#x}, virtual time {now} ns{detail}\nstack: {stack}",
+                            self.regs.rip
+                        )
+                    })?;
+                    if !stepping {
+                        self.tail = Phase::Exit(access.class());
                     }
-                    (machine.pic.has_request() && ready).then(|| window_open(machine, &mut timers, now))
+                    Event::Guest(access, effect)
                 }
-            }
-        };
-
-        let mut effect = Effect::None;
-        if let Some((Access { kind, addr, size, mut data }, main_effect)) = main {
-            effect = main_effect;
-            if kind == ExitKind::Hlt && !machine.pic.has_request() {
-                if counters.programs_ran()? || idle.ran {
-                    *idle = Idle { since: now, ran: false };
-                }
-                let idle_limit = idle.since.saturating_add(args.max_idle_time);
-                let (limit, end) = match args.max_virtual_time {
-                    Some(limit) if limit <= idle_limit => (limit, End::Timeout),
-                    _ => (idle_limit, End::IdleTimeout),
-                };
-                // Idle: nothing to deliver, so jump to the next event, or to
-                // the limit if that comes first. With interrupts disabled or
-                // no timer armed, nothing can ever wake the guest.
-                match machine.next_deadline().filter(|_| regs.rflags & RFLAGS_IF != 0) {
-                    None => ending = Some(End::StuckIdle),
-                    Some(deadline) if limit <= deadline => {
-                        data = clock.skip_to(counts.branches, limit);
-                        ending = Some(end);
-                    }
-                    Some(deadline) => {
-                        data = clock.skip_to(counts.branches, deadline);
-                        timers.note(Fired::Idle, machine.wake(), clock.now(counts.branches));
-                    }
-                }
-            }
-            // Nothing is delivered to a guest that shut down.
-            let injected = if effect != Effect::Shutdown && machine.pic.has_request() && ready {
-                let vector = machine.pic.acknowledge();
-                inject(&vcpu, vector)?;
-                injecting = true;
-                0x100 | u64::from(vector)
-            } else {
-                0
             };
 
-            // An exit the VMM handled or an injection may have taken TF away.
-            stepper.disturbed();
-            // The instruction count drives nothing; it is read for the log
-            // (to compare with the branch count) and at the end.
-            if trace.logging() {
-                counts.instructions = counters.instructions()?;
+            let mut snapshot_here = false;
+            let mut ending = None;
+            let main = match event {
+                Event::Guest(access, effect) => Some((access, effect)),
+                Event::WindowOpen => Some(window_open(machine, timers, now)),
+                Event::Stop if limit_target == Some(counts.branches) => {
+                    // The time limit: the run ends here, before anything else
+                    // due here happens but a snapshot. Nothing is recorded: the
+                    // guest runs no further.
+                    snapshot_here = schedule.take(counts.branches).contains(&Due::Snapshot);
+                    stats.stops += 1;
+                    ending = Some(End::Timeout);
+                    None
+                }
+                Event::Stop => {
+                    let at = counts.branches;
+                    let mut reasons = 0;
+                    // Only the timer's own stop and a stall may fire the timer: a
+                    // probe or snapshot stop between its deadline and its latest
+                    // expiry must leave it be, or the stop would be visible. (A
+                    // pause changes no clock.)
+                    if timer_target == Some(at) {
+                        reasons |= STOP_TIMER;
+                        timers.note(Fired::Stop, machine.advance(now), now);
+                    }
+                    let mut stalled = 0;
+                    for due in schedule.take(at) {
+                        match due {
+                            Due::Probe => {
+                                reasons |= STOP_PROBE;
+                                stats.probes += 1;
+                            }
+                            Due::Stall(ns) => {
+                                reasons |= STOP_STALL;
+                                clock.stall(ns);
+                                stalled += ns;
+                                let after = clock.now(at);
+                                timers.note(Fired::Stall, machine.advance(after), after);
+                                let fault = Fault::Stall;
+                                stats.faults.push(Injected { fault, branch: at, steps: 0, vtime: now, ns, held: None });
+                            }
+                            Due::Pause { ns, steps } => {
+                                let ns = u32::try_from(ns).context("a pause longer than 32 bits hold")?;
+                                machine.pause = Pause::new(at, steps, ns, introspect::in_user(self.regs.rip));
+                            }
+                            Due::Snapshot => snapshot_here = true,
+                        }
+                    }
+                    if let Some(pause::Coming { branch, steps, ns, .. }) = machine.land_pause() {
+                        reasons |= STOP_PAUSE;
+                        let (fault, ns) = (Fault::Pause, ns.into());
+                        stats.faults.push(Injected { fault, branch, steps, vtime: now, ns, held: None });
+                    }
+                    stats.stops += 1;
+                    if reasons & VISIBLE != 0 {
+                        Some((Access { kind: ExitKind::Stop, addr: reasons, size: 0, data: stalled }, Effect::None))
+                    } else {
+                        // Invisible to the guest: a probe records the registers
+                        // and a snapshot stop records nothing; then the run does
+                        // what it would have done here without the stop.
+                        if reasons & STOP_PROBE != 0 {
+                            if trace.logging() {
+                                counts.instructions = counters.instructions()?;
+                            }
+                            trace.record(&Record {
+                                seq,
+                                kind: ExitKind::Stop,
+                                addr: reasons,
+                                size: 0,
+                                data: 0,
+                                injected: 0,
+                                regs: regs_array(&self.regs),
+                                branches: counts.branches,
+                                vtime: now,
+                                instructions: counts.instructions,
+                            })?;
+                        }
+                        (machine.pic.has_request() && ready).then(|| window_open(machine, timers, now))
+                    }
+                }
+            };
+
+            let mut effect = Effect::None;
+            if let Some((Access { kind, addr, size, mut data }, main_effect)) = main {
+                effect = main_effect;
+                if kind == ExitKind::Hlt && !machine.pic.has_request() {
+                    if counters.programs_ran()? || idle.ran {
+                        *idle = Idle { since: now, ran: false };
+                    }
+                    let idle_limit = idle.since.saturating_add(args.max_idle_time);
+                    let (limit, end) = match args.max_virtual_time {
+                        Some(limit) if limit <= idle_limit => (limit, End::Timeout),
+                        _ => (idle_limit, End::IdleTimeout),
+                    };
+                    // Idle: nothing to deliver, so jump to the next event, or to
+                    // the limit if that comes first. With interrupts disabled or
+                    // no timer armed, nothing can ever wake the guest.
+                    match machine.next_deadline().filter(|_| self.regs.rflags & RFLAGS_IF != 0) {
+                        None => ending = Some(End::StuckIdle),
+                        Some(deadline) if limit <= deadline => {
+                            data = clock.skip_to(counts.branches, limit);
+                            ending = Some(end);
+                        }
+                        Some(deadline) => {
+                            data = clock.skip_to(counts.branches, deadline);
+                            timers.note(Fired::Idle, machine.wake(), clock.now(counts.branches));
+                        }
+                    }
+                }
+                // Nothing is delivered to a guest that shut down.
+                let injected = if effect != Effect::Shutdown && machine.pic.has_request() && ready {
+                    let vector = machine.pic.acknowledge();
+                    inject(vcpu, vector)?;
+                    self.injecting = true;
+                    0x100 | u64::from(vector)
+                } else {
+                    0
+                };
+
+                // An exit the VMM handled or an injection may have taken TF away.
+                stepper.disturbed();
+                // The instruction count drives nothing; it is read for the log
+                // (to compare with the branch count) and at the end.
+                if trace.logging() {
+                    counts.instructions = counters.instructions()?;
+                }
+                trace.record(&Record {
+                    seq: trace.exits(),
+                    kind,
+                    addr,
+                    size,
+                    data,
+                    injected,
+                    regs: regs_array(&self.regs),
+                    branches: counts.branches,
+                    vtime: now,
+                    instructions: counts.instructions,
+                })?;
             }
-            trace.record(&Record {
-                seq: trace.exits(),
-                kind,
-                addr,
-                size,
-                data,
-                injected,
-                regs: regs_array(&regs),
-                branches: counts.branches,
-                vtime: now,
-                instructions: counts.instructions,
-            })?;
+            if snapshot_here && let Some(dir) = &args.snapshots {
+                self.wall.charge(self.tail);
+                stats.snapshots += 1;
+                let at = counts.branches;
+                let state = self.world.state(vcpu, counters)?;
+                let snapshot = snapshot::save(&dir.join(at.to_string()), identity, &state, memory)?;
+                self.saved.push(Json::Obj(vec![
+                    ("path", Json::str(snapshot.dir.display().to_string())),
+                    ("branch", Json::Num(at)),
+                    ("ms", Json::Num(snapshot.millis as u64)),
+                    ("state_bytes", Json::Num(snapshot.state_bytes as u64)),
+                    ("at_ms", Json::Num(self.wall.started().elapsed().as_millis() as u64)),
+                ]));
+                self.wall.charge(Phase::Snapshot);
+            }
+            match (effect, ending) {
+                (Effect::PowerOff, _) => return Ok(Some(End::PowerOff)),
+                (Effect::Shutdown, _) => return Ok(Some(End::Shutdown)),
+                (Effect::None, Some(end)) => return Ok(Some(end)),
+                (Effect::None, None) => {}
+            }
         }
-        if snapshot_here && let Some(dir) = &args.snapshots {
-            wall.charge(tail);
-            stats.snapshots += 1;
-            counts.instructions = counters.instructions()?;
-            idle.ran |= counters.programs_ran()?;
-            let at = counts.branches;
-            let overlay = world.machine.block.as_ref().map(|b| {
-                let mut e = Enc::default();
-                b.disk.encode_overlay(&mut e);
-                e.0
-            });
-            let snapshot = snapshot::save(
-                &dir.join(at.to_string()),
-                &identity,
-                &VcpuState::capture(&vcpu)?,
-                &world.encode(),
-                &memory,
-                overlay.as_deref(),
-            )?;
-            saved.push(Json::Obj(vec![
-                ("path", Json::str(snapshot.dir.display().to_string())),
-                ("branch", Json::Num(world.counts.branches)),
-                ("ms", Json::Num(snapshot.millis as u64)),
-                ("state_bytes", Json::Num(snapshot.state_bytes as u64)),
-                ("at_ms", Json::Num(wall.started().elapsed().as_millis() as u64)),
-            ]));
-            wall.charge(Phase::Snapshot);
-        }
-        match (effect, ending) {
-            (Effect::PowerOff, _) => break End::PowerOff,
-            (Effect::Shutdown, _) => break End::Shutdown,
-            (Effect::None, Some(end)) => break end,
-            (Effect::None, None) => {}
-        }
-    };
-
-    wall.charge(tail);
-    world.counts.instructions = counters.instructions()?;
-    let ending = Instant::now();
-    world.machine.flush_outputs()?;
-    let World { seed, trace, counts, clock, machine, .. } = world;
-    let status = machine.status();
-    let verdict = match end {
-        End::PowerOff if status == Some(0) => Verdict::Success,
-        End::PowerOff => Verdict::Failed,
-        End::Timeout => Verdict::Timeout,
-        End::StuckIdle => Verdict::StuckIdle,
-        End::IdleTimeout => Verdict::IdleTimeout,
-        End::Shutdown => Verdict::KernelPanic,
-    };
-    let exits = trace.exits();
-    let (trace, trace_without_stops) = trace.finish()?;
-    let memory_hash = if args.end_hashes { Some(snapshot::memory_hash(&memory)?) } else { None };
-    if let Some(path) = &args.memory_dump {
-        dump_memory(&memory, path)?;
     }
-    wall.end = ending.elapsed();
 
-    let hex = |h: [u8; 32]| Json::str(blake3::Hash::from(h).to_hex().as_str());
-    let path = |p: &Path| Json::str(p.display().to_string());
-    let (initramfs, after, resumed_from) = match &args.start {
-        Start::Boot { initramfs, after, .. } => (Some(initramfs), after.as_ref(), None),
-        Start::Resume { snapshot } => (None, None, Some(snapshot)),
-    };
-    // Where an output went (`unset` without a file), how much of it the run
-    // had written before this process (a resume's start) and since.
-    let written = machine.output_bytes();
-    let output = |file: Option<&Path>, unset: Json, i: usize| {
-        Json::Obj(vec![
-            ("path", file.map_or(unset, path)),
-            ("from", Json::Num(outputs_from[i])),
-            ("bytes", Json::Num(written[i] - outputs_from[i])),
-        ])
-    };
-    let s = &stepper.stats;
-    let per_stop = |n: u64| Json::Num(n.checked_div(stats.stops).unwrap_or(0));
-    let report = Json::Obj(vec![
-        ("verdict", Json::str(verdict.name())),
-        ("exit_code", Json::Num(verdict.exit_code().into())),
-        ("status", Json::opt(status, status_json)),
-        (
-            "run",
+    /// The result of a run that came to its `end`.
+    pub fn finish(self, args: &RunArgs, end: End) -> Result<Finished> {
+        let Running { vm, mut world, stepper, mut counters, explain, stats, mut timers, mut wall, .. } = self;
+        let memory = vm.memory;
+        wall.charge(self.tail);
+        world.counts.instructions = counters.instructions()?;
+        let ending = Instant::now();
+        world.machine.flush_outputs()?;
+        let World { seed, trace, counts, clock, machine, .. } = world;
+        let status = machine.status();
+        let verdict = match end {
+            End::PowerOff if status == Some(0) => Verdict::Success,
+            End::PowerOff => Verdict::Failed,
+            End::Timeout => Verdict::Timeout,
+            End::StuckIdle => Verdict::StuckIdle,
+            End::IdleTimeout => Verdict::IdleTimeout,
+            End::Shutdown => Verdict::KernelPanic,
+        };
+        let exits = trace.exits();
+        let (trace, trace_without_stops) = trace.finish()?;
+        let memory_hash = if args.end_hashes { Some(snapshot::memory_hash(&memory)?) } else { None };
+        if let Some(path) = &args.memory_dump {
+            dump_memory(&memory, path)?;
+        }
+        wall.end = ending.elapsed();
+
+        let hex = |h: [u8; 32]| Json::str(blake3::Hash::from(h).to_hex().as_str());
+        let path = |p: &Path| Json::str(p.display().to_string());
+        let (initramfs, after, resumed_from) = match &args.start {
+            Start::Boot { initramfs, after, .. } => (Some(initramfs), after.as_ref(), None),
+            Start::Resume { snapshot } => (None, None, Some(snapshot)),
+        };
+        // Where an output went (`unset` without a file), how much of it the run
+        // had written before this process (a resume's start) and since.
+        let written = machine.output_bytes();
+        let output = |file: Option<&Path>, unset: Json, i: usize| {
             Json::Obj(vec![
-                ("seed", Json::Num(seed)),
-                ("timer_slack_ns", Json::Num(machine.timer_slack())),
-                ("command", Json::opt(machine.command(), Command::to_json)),
-                ("max_virtual_time_ns", Json::opt(args.max_virtual_time, Json::Num)),
-                ("max_idle_time_ns", Json::Num(args.max_idle_time)),
-                ("kernel", path(&args.kernel)),
-                ("initramfs", Json::opt(initramfs, |p| path(p))),
-                ("disk", Json::opt(args.disk.as_deref(), path)),
-                ("resumed_from", Json::opt(resumed_from, |p| path(p))),
-                ("after_cut", Json::opt(after, Cut::to_json)),
-            ]),
-        ),
-        ("trace", hex(trace)),
-        ("trace_without_stops", hex(trace_without_stops)),
-        ("exits", Json::Num(exits)),
-        ("host_exits", Json::Num(host_exits)),
-        ("branches", Json::Num(counts.branches)),
-        ("instructions", Json::Num(counts.instructions)),
-        ("vtime_ns", Json::Num(clock.now(counts.branches))),
-        ("skipped_ns", Json::Num(clock.skipped())),
-        ("memory", Json::opt(memory_hash, hex)),
-        (
-            "disk",
-            Json::opt(machine.block.as_ref(), |b| {
-                let (flushed, unflushed) = b.disk.written();
+                ("path", file.map_or(unset, path)),
+                ("from", Json::Num(self.outputs_from[i])),
+                ("bytes", Json::Num(written[i] - self.outputs_from[i])),
+            ])
+        };
+        let s = &stepper.stats;
+        let per_stop = |n: u64| Json::Num(n.checked_div(stats.stops).unwrap_or(0));
+        let report = Json::Obj(vec![
+            ("verdict", Json::str(verdict.name())),
+            ("exit_code", Json::Num(verdict.exit_code().into())),
+            ("status", Json::opt(status, status_json)),
+            (
+                "run",
                 Json::Obj(vec![
-                    ("hash", if args.end_hashes { hex(*b.disk.overlay_hash().as_bytes()) } else { Json::Null }),
-                    ("flushed", Json::Num(flushed as u64)),
-                    ("unflushed", Json::Num(unflushed as u64)),
-                ])
-            }),
-        ),
-        ("console", output(args.console.as_deref(), Json::Null, 0)),
-        ("stdout", output(args.stdout.as_deref(), Json::str("stdout"), 1)),
-        ("stderr", output(args.stderr.as_deref(), Json::str("stderr"), 2)),
-        ("snapshots", Json::Arr(saved)),
-        ("faults", Json::Arr(stats.faults.iter().map(Injected::to_json).collect())),
-        ("explain", Json::opt(explain, Explain::report)),
-        (
-            "stops",
-            Json::Obj(vec![
-                ("count", Json::Num(stats.stops)),
-                ("probes", Json::Num(stats.probes)),
-                ("stalls", Json::Num(stats.count(Fault::Stall))),
-                ("pauses", Json::Num(stats.count(Fault::Pause))),
-                ("snapshots", Json::Num(stats.snapshots)),
-                ("landings", Json::Num(stats.landings)),
-                ("skid_max", Json::Num(stats.skids.iter().copied().max().unwrap_or(0))),
-                ("skid_hist", Json::Arr(stats.skid_histogram().into_iter().map(Json::Num).collect())),
-                ("steps", Json::Num(s.steps)),
-                ("steps_per_stop", per_stop(s.steps)),
-                ("us_per_stop", per_stop(wall.stops().as_micros() as u64)),
-                ("rearms", Json::Num(s.rearms)),
-                ("entry_stops", Json::Num(s.entries)),
-                ("tf_scrubbed", Json::Num(s.scrubbed)),
-                ("pushf_fixed", Json::Num(s.pushf)),
-            ]),
-        ),
-        ("timer", timers.report()),
-        ("wall", wall.report()),
-    ]);
-    Ok(Finished { verdict, report })
+                    ("seed", Json::Num(seed)),
+                    ("timer_slack_ns", Json::Num(machine.timer_slack())),
+                    ("command", Json::opt(machine.command(), Command::to_json)),
+                    ("max_virtual_time_ns", Json::opt(args.max_virtual_time, Json::Num)),
+                    ("max_idle_time_ns", Json::Num(args.max_idle_time)),
+                    ("kernel", path(&args.kernel)),
+                    ("initramfs", Json::opt(initramfs, |p| path(p))),
+                    ("disk", Json::opt(args.disk.as_deref(), path)),
+                    ("resumed_from", Json::opt(resumed_from, |p| path(p))),
+                    ("after_cut", Json::opt(after, Cut::to_json)),
+                ]),
+            ),
+            ("trace", hex(trace)),
+            ("trace_without_stops", hex(trace_without_stops)),
+            ("exits", Json::Num(exits)),
+            ("host_exits", Json::Num(self.host_exits)),
+            ("branches", Json::Num(counts.branches)),
+            ("instructions", Json::Num(counts.instructions)),
+            ("vtime_ns", Json::Num(clock.now(counts.branches))),
+            ("skipped_ns", Json::Num(clock.skipped())),
+            ("memory", Json::opt(memory_hash, hex)),
+            (
+                "disk",
+                Json::opt(machine.block.as_ref(), |b| {
+                    let (flushed, unflushed) = b.disk.written();
+                    Json::Obj(vec![
+                        ("hash", if args.end_hashes { hex(*b.disk.overlay_hash().as_bytes()) } else { Json::Null }),
+                        ("flushed", Json::Num(flushed as u64)),
+                        ("unflushed", Json::Num(unflushed as u64)),
+                    ])
+                }),
+            ),
+            ("console", output(args.console.as_deref(), Json::Null, 0)),
+            ("stdout", output(args.stdout.as_deref(), Json::str("stdout"), 1)),
+            ("stderr", output(args.stderr.as_deref(), Json::str("stderr"), 2)),
+            ("snapshots", Json::Arr(self.saved)),
+            ("faults", Json::Arr(stats.faults.iter().map(Injected::to_json).collect())),
+            ("explain", Json::opt(explain, Explain::report)),
+            (
+                "stops",
+                Json::Obj(vec![
+                    ("count", Json::Num(stats.stops)),
+                    ("probes", Json::Num(stats.probes)),
+                    ("stalls", Json::Num(stats.count(Fault::Stall))),
+                    ("pauses", Json::Num(stats.count(Fault::Pause))),
+                    ("snapshots", Json::Num(stats.snapshots)),
+                    ("landings", Json::Num(stats.landings)),
+                    ("skid_max", Json::Num(stats.skids.iter().copied().max().unwrap_or(0))),
+                    ("skid_hist", Json::Arr(stats.skid_histogram().into_iter().map(Json::Num).collect())),
+                    ("steps", Json::Num(s.steps)),
+                    ("steps_per_stop", per_stop(s.steps)),
+                    ("us_per_stop", per_stop(wall.stops().as_micros() as u64)),
+                    ("rearms", Json::Num(s.rearms)),
+                    ("entry_stops", Json::Num(s.entries)),
+                    ("tf_scrubbed", Json::Num(s.scrubbed)),
+                    ("pushf_fixed", Json::Num(s.pushf)),
+                ]),
+            ),
+            ("timer", timers.report()),
+            ("wall", wall.report()),
+        ]);
+        Ok(Finished { verdict, report })
+    }
 }
