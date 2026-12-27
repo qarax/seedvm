@@ -1,0 +1,94 @@
+x86: seedvm network between nodes
+
+A run with nodes (seedvm run --nodes) gives each a network namespace, joined
+by a veth pair to one bridge; the init sets that up, and puts the bridge's
+port for node n in device group n. Every frame the bridge forwards from one
+node's port to another's asks the VMM whether it passes, with one port read,
+so the VMM can partition the network at a point of its choosing, for as long
+as it chooses, and the guest keeps no state for it. Frames to and from the
+bridge's own address are not forwarded, so whatever started the nodes reaches
+them all whatever the partition. ARP passes too: a partition loses what the
+nodes say to each other, and does not make them look for each other again.
+
+--- a/arch/x86/kernel/seedvm.c	2026-12-27 18:51:54.370831029 +0200
++++ b/arch/x86/kernel/seedvm.c	2026-12-27 19:10:29.816371790 +0200
+@@ -23,6 +23,8 @@
+  * Port 0xe08, 32-bit read: after IRQ6, how long to hold the interrupted
+  *   thread, in nanoseconds (0: not at all).
+  * Port 0xe0c, 8-bit write: the running thread was held, and goes on.
++ * Ports 0xf00 to 0xfff, 8-bit read: may a frame go from node (port >> 4 & 15)
++ *   to node (port & 15)? 0: it goes through; anything else: it is lost.
+  */
+ #include <linux/clockchips.h>
+ #include <linux/clocksource.h>
+@@ -35,6 +37,9 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/mm.h>
++#include <linux/netdevice.h>
++#include <linux/netfilter.h>
++#include <linux/netfilter_bridge.h>
+ #include <linux/notifier.h>
+ #include <linux/proc_fs.h>
+ #include <linux/reboot.h>
+@@ -44,6 +49,7 @@
+ #include <linux/tty.h>
+ #include <linux/tty_driver.h>
+ #include <linux/uaccess.h>
++#include <net/net_namespace.h>
+ #include <asm/time.h>
+ 
+ #define SEEDVM_PORT_CLOCK	0xde0
+@@ -58,6 +64,7 @@
+ #define SEEDVM_PORT_STDERR	0xe04
+ #define SEEDVM_PORT_PAUSE_NS	0xe08
+ #define SEEDVM_PORT_PAUSE_OVER	0xe0c
++#define SEEDVM_PORT_LINKS	0xf00
+ 
+ #define SEEDVM_IRQ_PAUSE	6
+ 
+@@ -395,6 +402,44 @@
+ device_initcall(seedvm_pause_init);
+ 
+ /*
++ * The network between nodes. A node is a network namespace joined to a bridge
++ * in the first one, and the bridge's port for it is in the device group of
++ * the node's number, 1 to 15 (the init sets all of it up). The VMM decides
++ * which frames pass from one node's port to another's, so that it can
++ * partition the network: every such frame asks it. Frames to and from the
++ * bridge's own address are not forwarded, and never ask. Nor does ARP: a
++ * partition loses what the nodes say to each other, not what they know of
++ * where the others are, which on a network that has been up for a while
++ * their caches hold through one.
++ */
++#define SEEDVM_NODES_MAX	15
++
++static unsigned int seedvm_net_forward(void *priv, struct sk_buff *skb,
++				       const struct nf_hook_state *state)
++{
++	int from = state->in->group, to = state->out->group;
++
++	if (from < 1 || from > SEEDVM_NODES_MAX || to < 1 || to > SEEDVM_NODES_MAX)
++		return NF_ACCEPT;
++	if (skb->protocol == htons(ETH_P_ARP))
++		return NF_ACCEPT;
++	return inb(SEEDVM_PORT_LINKS + (from << 4 | to)) ? NF_DROP : NF_ACCEPT;
++}
++
++static const struct nf_hook_ops seedvm_net_ops = {
++	.hook		= seedvm_net_forward,
++	.pf		= NFPROTO_BRIDGE,
++	.hooknum	= NF_BR_FORWARD,
++	.priority	= NF_BR_PRI_FIRST,
++};
++
++static int __init seedvm_net_init(void)
++{
++	return nf_register_net_hook(&init_net, &seedvm_net_ops);
++}
++device_initcall(seedvm_net_init);
++
++/*
+  * Where the VMM finds, in the kernel's memory, which thread is running, which
+  * file a page belongs to, and a program's threads, their registers and its
+  * memory (vmm/src/introspect.rs reads this table in this order). The kernel

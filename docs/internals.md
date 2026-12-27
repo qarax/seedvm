@@ -31,6 +31,14 @@
   seeded number of instructions, up to 63. Which thread it held, and in which
   file, the VMM reads from the kernel's own structures in guest memory
   (`vmm/src/introspect.rs`), so the guest does nothing for it.
+- **A partition is an answer, not a state.** A run's nodes are network
+  namespaces joined by a bridge, and the guest kernel asks the VMM about
+  every frame the bridge forwards from one node to another, with a port read:
+  an exit the guest causes. The VMM answers from the partition in force and
+  the virtual time (`vmm/src/net.rs`). So a partition begins at a seeded
+  branch count like any fault, ends at a virtual time without a stop of its
+  own, changes a run only through the frames it loses, and the guest holds
+  nothing of it that a snapshot would have to carry.
 - **The debugger goes back by going on.** One pass over the run keeps a
   snapshot in memory every 20 million branches (further apart in a long run). To go back is to go on from the
   last one before and stop sooner, and what happened last before now is found by
@@ -53,7 +61,7 @@
 ## Guest kernel
 
 Linux 6.16.9 with a minimal single-CPU configuration (`kernel/seedvm.config`,
-which also says why each option is there) and eleven patches:
+which also says why each option is there) and twelve patches:
 
 | Patch | What it does |
 |---|---|
@@ -68,6 +76,7 @@ which also says why each option is there) and eleven patches:
 | 0009 | The init reads the command to run from the VMM and hands back its exit status. |
 | 0010 | The command's standard output and error go to the VMM a buffer per exit, apart from the console. |
 | 0011 | The VMM can hold one thread for a while, and finds in a table where the kernel keeps what it needs to name it, and to show a program to a debugger. |
+| 0012 | Every frame that goes from one node of a run to another asks the VMM whether it passes. |
 
 The build fails if the kernel image still contains a timestamp-counter read, or
 if an exception entry path could escape the VMM's single-stepping.
@@ -109,7 +118,10 @@ hours.
 
 - One vCPU, Intel only, and two CPUs tested (an i7-8750H and a Xeon 8488C).
 - The guest must run the patched kernel.
-- No network device: programs in the guest talk over loopback only.
+- No network device: programs in the guest talk over loopback and between the
+  nodes of a run (`--nodes`), never to the outside. The network between nodes
+  is IPv4 only, and the one thing that can go wrong on it is a partition in
+  two: frames are not delayed, reordered or lost one way only.
 - With one vCPU, nothing comes between the parts of one instruction. An
   addition to memory in a single instruction without LOCK (`addq $1, total`)
   loses updates on a real machine with several CPUs, and never here.
@@ -145,5 +157,5 @@ hours.
 | `kernel/` | Guest kernel config, patches and build script. |
 | `rootfs/` | The root filesystem: package list and lock, build script, workloads. |
 | `scripts/` | Initramfs build and the test scripts. |
-| `examples/` | Programs with bugs on purpose: a flaky one, for explore and pinpoint, one that a power cut breaks, and a race in C, for gdb. `workloads.sh` runs them all. |
+| `examples/` | Programs with bugs on purpose: a flaky one, for explore and pinpoint, one that a power cut breaks, a race in C, for gdb, and a lock that a partition breaks. `workloads.sh` runs them all. |
 | `consumers/` | Harnesses that run other projects under seedvm: qarax's test suite, and a qarax cluster. |

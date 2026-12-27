@@ -81,10 +81,10 @@ pub fn pinpoint(program: String, args: Vec<String>) -> Result<ExitCode> {
     let result = runs.result("all")?.context("the run left no result")?;
     let mut points = faults(&result)?.iter().map(branch).collect::<Result<Vec<u64>>>()?;
     let injected = points.len() as u64;
-    // A stall and a pause may come at one point; they end together.
+    // Two faults may come at one point; they end together.
     points.dedup();
     if points.is_empty() {
-        bail!("the run has no faults (--pauses, --stalls) that could decide it");
+        bail!("the run has no faults (--stalls, --pauses, --partitions) that could decide it");
     }
 
     let as_before = |o: &Outcome| all.same_end(o);

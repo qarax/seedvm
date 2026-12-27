@@ -19,6 +19,7 @@ mod introspect;
 mod machine;
 mod memdiff;
 mod msr;
+mod net;
 mod pause;
 mod pic;
 mod pinpoint;
@@ -47,19 +48,22 @@ use crate::schedule::{Fault, FaultPlan};
 
 const USAGE: &str = "usage:
   seedvm run [--kernel VMLINUX] [--initramfs CPIO] --seed N [--memory MIB] [--disk IMAGE | --image IMAGE] [--cpu N]
-            [--timer-slack DURATION] [--max-virtual-time DURATION] [--max-idle-time DURATION]
-            [--stalls SEED:GAP:MAX] [--pauses SEED:GAP:MAX] [--faults-until BRANCH] [--explain BRANCH]
+            [--nodes N] [--timer-slack DURATION] [--max-virtual-time DURATION] [--max-idle-time DURATION]
+            [--stalls SEED:GAP:MAX] [--pauses SEED:GAP:MAX] [--partitions SEED:GAP:MAX]
+            [--faults-until BRANCH] [--explain BRANCH]
             [--probe-gap BRANCHES] [--snapshot-at BRANCH,...]... [--snapshots DIR]
             [--log FILE] [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
             [--stderr FILE] [--append ARGS] [--env KEY=VALUE]... [--workdir DIR] [--disk-log FILE]
             [--after-cut CUT] [-- COMMAND [ARGS...]]
   seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE | --image IMAGE] [--cpu N]
             [--max-virtual-time DURATION] [--max-idle-time DURATION]
-            [--stalls SEED:GAP:MAX] [--pauses SEED:GAP:MAX] [--faults-until BRANCH] [--explain BRANCH]
+            [--stalls SEED:GAP:MAX] [--pauses SEED:GAP:MAX] [--partitions SEED:GAP:MAX]
+            [--faults-until BRANCH] [--explain BRANCH]
             [--snapshot-at BRANCH,...]... [--snapshots DIR] [--log FILE] [--memory-dump FILE] [--end-hashes]
             [--result FILE] [--console FILE] [--stdout FILE] [--stderr FILE]
   seedvm explore (--seeds SEEDS | --stall-seeds SEEDS --stall-gap BRANCHES --stall-max DURATION |
-            --pause-seeds SEEDS --pause-gap BRANCHES --pause-max DURATION)
+            --pause-seeds SEEDS --pause-gap BRANCHES --pause-max DURATION |
+            --partition-seeds SEEDS --partition-gap BRANCHES --partition-max DURATION)
             [--snapshot DIR] [--repeat N] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
   seedvm pinpoint [--snapshot DIR] [--jobs N] --out DIR [run options...] [-- COMMAND [ARGS...]]
   seedvm gdb [--at BRANCH | --at end] [--pid PID] [--batch] [--ex GDB_COMMAND]... [--snapshot DIR]
@@ -77,15 +81,15 @@ const USAGE: &str = "usage:
   seedvm exits LOG
 
 A DURATION is a number of nanoseconds, or a number with ns, us, ms or s, and so is the
-MAX of --stalls and --pauses; their GAP is in branches. SEEDS is a list of numbers and
-ranges, such as 1..32,40.";
+MAX of --stalls, --pauses and --partitions; their GAP is in branches. SEEDS is a list of
+numbers and ranges, such as 1..32,40.";
 
 /// The process's exit code for a seedvm error (usage, environment, a
 /// determinism violation); run and resume otherwise exit with their
 /// verdict's (vmm::Verdict::exit_code).
 const ERROR_EXIT: u8 = 2;
 
-/// --stalls or --pauses SEED:GAP:MAX.
+/// --stalls, --pauses or --partitions SEED:GAP:MAX.
 fn parse_faults(flag: &str, fault: Fault, value: &str) -> Result<FaultPlan> {
     let parts: Vec<&str> = value.split(':').collect();
     let [seed, gap, max] = parts.as_slice() else { bail!("{flag} takes SEED:GAP:MAX") };
@@ -93,7 +97,7 @@ fn parse_faults(flag: &str, fault: Fault, value: &str) -> Result<FaultPlan> {
     Ok(FaultPlan { seed, mean_gap: parse_gap(flag, gap)?, max_ns: parse_longest(flag, fault, max)? })
 }
 
-/// The longest a fault may last, as --stalls, --pauses and explore take it.
+/// The longest a fault may last, as a fault's plan and explore take it.
 fn parse_longest(flag: &str, fault: Fault, value: &str) -> Result<u64> {
     let ns = parse_duration(flag, value)?;
     if ns == 0 || ns > fault.longest() {
@@ -170,7 +174,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
     let (mut probe_gap, mut append, mut memory) = (None, String::new(), DEFAULT_MEMORY_MIB << 20);
     let (mut timer_slack, mut result, mut env, mut workdir, mut command) =
         (timer::DEFAULT_SLACK, None, Vec::new(), None, None);
-    let (mut after, mut disk_log) = (None, None);
+    let (mut after, mut disk_log, mut nodes) = (None, None, None);
     let mut run = vmm::RunArgs {
         start: vmm::Start::Resume { snapshot: PathBuf::new() },
         kernel: PathBuf::new(),
@@ -207,6 +211,9 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (_, "--snapshots") => run.snapshots = Some(PathBuf::from(value()?)),
             (_, "--stalls") => run.faults.push((Fault::Stall, parse_faults(&flag, Fault::Stall, &value()?)?)),
             (_, "--pauses") => run.faults.push((Fault::Pause, parse_faults(&flag, Fault::Pause, &value()?)?)),
+            (_, "--partitions") => {
+                run.faults.push((Fault::Partition, parse_faults(&flag, Fault::Partition, &value()?)?))
+            }
             (_, "--faults-until") => run.faults_until = Some(value()?.parse().context("--faults-until")?),
             (_, "--explain") => run.explain = Some(value()?.parse().context("--explain")?),
             (_, "--end-hashes") => run.end_hashes = true,
@@ -222,6 +229,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (false, "--probe-gap") => probe_gap = Some(parse_gap("--probe-gap", &value()?)?),
             (false, "--env") => env.push(value()?),
             (false, "--workdir") => workdir = Some(value()?),
+            (false, "--nodes") => nodes = Some(value()?.parse::<u8>().context("--nodes")?),
             (false, "--timer-slack") => {
                 timer_slack = parse_duration(&flag, &value()?)?;
                 timer::check_slack(timer_slack).context("--timer-slack")?;
@@ -229,7 +237,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (false, "--after-cut") => after = Some(powercut::Cut::load(value()?.as_ref())?),
             (false, "--disk-log") => disk_log = Some(PathBuf::from(value()?)),
             (true, "--disk-log") => bail!("{flag}: a log starts with the run, so a resume cannot have one"),
-            (true, "--timer-slack" | "--env" | "--workdir" | "--") => {
+            (true, "--timer-slack" | "--env" | "--workdir" | "--nodes" | "--") => {
                 bail!("{flag} belongs to the run: a resume continues with its snapshot's")
             }
             // The lists of several add up: one argument holds at most 128 KiB.
@@ -278,6 +286,11 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
                 let workdir = workdir.or(config.workdir).unwrap_or_else(|| "/".to_string());
                 Some(run::Command::new(argv, &config.env, &env, workdir, config.user)?)
             }
+        };
+        let command = match (command, nodes) {
+            (command, None) => command,
+            (Some(command), Some(nodes)) => Some(command.with_nodes(nodes).context("--nodes")?),
+            (None, Some(_)) => bail!("--nodes needs a command to run in them (-- COMMAND) or an image (--image)"),
         };
         vmm::Start::Boot {
             initramfs: initramfs.map_or_else(|| installed(GUEST_FILES[1]), Ok)?,

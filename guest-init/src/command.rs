@@ -5,13 +5,14 @@
 //! sequence of records, each `KIND=VALUE` and a NUL. `arg` records are the
 //! arguments in order (the first names the program), `env` records the
 //! environment (`KEY=VALUE`), one `workdir` record the working directory,
-//! and an optional `user` record (`UID:GID`) whom to run it as. A `stdin`
+//! an optional `user` record (`UID:GID`) whom to run it as, and an optional
+//! `nodes` record how many nodes to make for it (nodes.rs). A `stdin`
 //! record, if there is one, is the last, and everything after its `=` is what
 //! the command reads from its standard input.
 //!
 //! This init stays PID 1: it mounts the root filesystem and the API
-//! filesystems, chroots into it, brings the loopback interface up, runs the
-//! command in a child, reaps everything until that child exits, kills what is
+//! filesystems, chroots into it, brings the loopback interface up and makes
+//! the nodes, runs the command in a child, reaps everything until that child exits, kills what is
 //! left, and remounts the root filesystem read-only so that everything
 //! written reaches the disk before power-off.
 
@@ -19,6 +20,8 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+
+use crate::nodes;
 
 pub struct Command {
     argv: Vec<CString>,
@@ -28,12 +31,14 @@ pub struct Command {
     user: Option<(libc::uid_t, libc::gid_t)>,
     /// What it reads from its standard input (/dev/null without).
     stdin: Option<Vec<u8>>,
+    /// How many nodes it finds (none without).
+    nodes: u8,
 }
 
 /// The command a run description describes.
 pub fn parse(description: &[u8]) -> Command {
     let (mut argv, mut env, mut workdir, mut user) = (Vec::new(), Vec::new(), None, None);
-    let (mut rest, mut stdin) = (description, None);
+    let (mut rest, mut stdin, mut nodes) = (description, None, 0);
     while !rest.is_empty() {
         if let Some(bytes) = rest.strip_prefix(b"stdin=") {
             stdin = Some(bytes.to_vec());
@@ -53,11 +58,12 @@ pub fn parse(description: &[u8]) -> Command {
                 let (uid, gid) = text.split_once(':').expect("a user record is uid:gid");
                 user = Some((uid.parse().expect("a numeric uid"), gid.parse().expect("a numeric gid")));
             }
+            b"nodes" => nodes = value.to_str().ok().and_then(|n| n.parse().ok()).expect("a number of nodes"),
             kind => panic!("unknown run description record {}", String::from_utf8_lossy(kind)),
         }
     }
     assert!(!argv.is_empty(), "the run description has no command");
-    Command { argv, env, workdir: workdir.expect("the run description has no workdir"), user, stdin }
+    Command { argv, env, workdir: workdir.expect("the run description has no workdir"), user, stdin, nodes }
 }
 
 fn check(rc: libc::c_int, what: &str) {
@@ -75,24 +81,6 @@ fn mkdir(path: &CStr) {
     let rc = unsafe { libc::mkdir(path.as_ptr(), 0o755) };
     if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
         check(rc, &format!("mkdir {}", path.to_string_lossy()));
-    }
-}
-
-/// Sets IFF_UP on lo; the kernel then gives it 127.0.0.1/8.
-fn loopback_up() {
-    // SAFETY: a socket used only for the two ioctls below, then closed; the
-    // ifreq is plain data, NUL-terminated name included.
-    unsafe {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
-        let mut req: libc::ifreq = std::mem::zeroed();
-        for (dst, src) in req.ifr_name.iter_mut().zip(b"lo\0") {
-            *dst = *src as libc::c_char;
-        }
-        check(libc::ioctl(fd, libc::SIOCGIFFLAGS as libc::Ioctl, &mut req), "SIOCGIFFLAGS lo");
-        req.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-        check(libc::ioctl(fd, libc::SIOCSIFFLAGS as libc::Ioctl, &req), "SIOCSIFFLAGS lo");
-        libc::close(fd);
     }
 }
 
@@ -145,12 +133,18 @@ pub fn run(command: &Command) -> libc::c_int {
     for dir in [c"/newroot/dev/shm", c"/newroot/tmp", c"/newroot/run"] {
         mount(c"tmpfs", dir, c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
     }
+    if command.nodes > 0 {
+        nodes::install_helper();
+    }
     // SAFETY: NUL-terminated paths.
     unsafe {
         check(libc::chroot(c"/newroot".as_ptr()), "chroot /newroot");
         check(libc::chdir(c"/".as_ptr()), "chdir /");
     }
-    loopback_up();
+    nodes::link_up(c"lo");
+    if command.nodes > 0 {
+        nodes::up(command.nodes);
+    }
 
     let status = spawn_and_reap(command);
     println!("seedvm-init: command exited with {}", describe(status));
