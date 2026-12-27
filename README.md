@@ -12,7 +12,8 @@ deterministic simulation testing needs, in the spirit of Antithesis.
 **Status: experimental.** It boots a patched Linux 6.16 guest and runs
 unmodified programs on it, from a container image or the Alpine root filesystem
 it builds: SQLite, PostgreSQL, a three-member etcd cluster and Python so far.
-The guest has one vCPU and no network device (programs talk over loopback).
+The guest has one vCPU and no network to the outside: programs talk over
+loopback, or between the nodes a run can have.
 
 ## What it does
 
@@ -20,7 +21,8 @@ The guest has one vCPU and no network device (programs talk over loopback).
   once, groups the runs by how they ended, and prints the command line that
   reproduces each.
 - **Injects faults.** A stall jumps time forward while the guest does not run; a
-  pause holds one thread at a seeded instruction while the others run on.
+  pause holds one thread at a seeded instruction while the others run on; a
+  partition splits the network between a run's nodes in two.
 - **Cuts the power.** `seedvm powercut` boots from the disks a power cut could
   have left, checks each, and names the few blocks whose loss is enough to fail.
 - **Finds the cause.** `seedvm pinpoint` finds the one fault that decides a
@@ -73,6 +75,7 @@ Run a failing seed again. It fails the same way every time:
   [searching seeds](docs/finding-bugs.md#searching-seeds),
   [snapshots](docs/finding-bugs.md#snapshots-and-branching),
   [pinpointing a failure](docs/finding-bugs.md#pinpointing-a-failure),
+  [partitioning the network](docs/finding-bugs.md#partitioning-the-network),
   [debugging a run](docs/finding-bugs.md#debugging-a-run),
   [cutting the power](docs/finding-bugs.md#cutting-the-power).
 - [Hosts](docs/hosts.md): supported CPUs, `seedvm doctor`, the CPU the guest

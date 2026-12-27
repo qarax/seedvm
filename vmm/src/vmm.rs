@@ -12,6 +12,7 @@
 //! same, and a resumed run continues exactly as the snapshotted one would
 //! have.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,7 @@ use crate::explain::Explain;
 use crate::introspect::{self, Held, View};
 use crate::machine::{self, Effect, Machine, Outputs};
 use crate::msr;
+use crate::net;
 use crate::pause::{self, Pause};
 use crate::powercut::Cut;
 use crate::report::Json;
@@ -395,28 +397,64 @@ enum Event {
 
 /// A fault this process injected.
 struct Injected {
-    fault: Fault,
     branch: u64,
-    /// The instructions from there to where a pause landed.
-    steps: u64,
     /// Virtual time as it came.
     vtime: u64,
     ns: u64,
-    /// The thread a pause holds, once it does.
-    held: Option<Held>,
+    what: What,
+}
+
+/// Which fault, and what only that one has.
+enum What {
+    Stall,
+    Pause {
+        /// The instructions from its stop to where it landed.
+        steps: u64,
+        /// The thread it holds, once it does.
+        held: Option<Held>,
+    },
+    Partition {
+        /// The nodes of each side, node 1's first.
+        sides: [Vec<u8>; 2],
+        /// The frames lost to it, by the nodes they went from and to.
+        lost: BTreeMap<(u8, u8), u64>,
+    },
 }
 
 impl Injected {
+    fn fault(&self) -> Fault {
+        match self.what {
+            What::Stall => Fault::Stall,
+            What::Pause { .. } => Fault::Pause,
+            What::Partition { .. } => Fault::Partition,
+        }
+    }
+
     fn to_json(&self) -> Json {
         let mut fields = vec![
-            ("fault", Json::str(self.fault.name())),
+            ("fault", Json::str(self.fault().name())),
             ("branch", Json::Num(self.branch)),
             ("vtime_ns", Json::Num(self.vtime)),
             ("ns", Json::Num(self.ns)),
         ];
-        if self.fault == Fault::Pause {
-            fields.push(("steps", Json::Num(self.steps)));
-            fields.push(("held", Json::opt(self.held.as_ref(), Held::to_json)));
+        match &self.what {
+            What::Stall => {}
+            What::Pause { steps, held } => {
+                fields.push(("steps", Json::Num(*steps)));
+                fields.push(("held", Json::opt(held.as_ref(), Held::to_json)));
+            }
+            What::Partition { sides, lost } => {
+                let nodes = |side: &Vec<u8>| Json::Arr(side.iter().map(|n| Json::Num((*n).into())).collect());
+                let lost = lost.iter().map(|((from, to), frames)| {
+                    Json::Obj(vec![
+                        ("from", Json::Num((*from).into())),
+                        ("to", Json::Num((*to).into())),
+                        ("frames", Json::Num(*frames)),
+                    ])
+                });
+                fields.push(("sides", Json::Arr(sides.iter().map(nodes).collect())));
+                fields.push(("lost", Json::Arr(lost.collect())));
+            }
         }
         Json::Obj(fields)
     }
@@ -437,7 +475,24 @@ struct StopStats {
 
 impl StopStats {
     fn count(&self, fault: Fault) -> u64 {
-        self.faults.iter().filter(|f| f.fault == fault).count() as u64
+        self.faults.iter().filter(|f| f.fault() == fault).count() as u64
+    }
+
+    /// The last pause this process asked for: its branch count, and whom it
+    /// holds.
+    fn last_pause(&mut self) -> Option<(u64, &mut Option<Held>)> {
+        self.faults.iter_mut().rev().find_map(|f| match &mut f.what {
+            What::Pause { held, .. } => Some((f.branch, held)),
+            What::Stall | What::Partition { .. } => None,
+        })
+    }
+
+    /// The frames lost to the last partition this process made.
+    fn last_partition(&mut self) -> Option<&mut BTreeMap<(u8, u8), u64>> {
+        self.faults.iter_mut().rev().find_map(|f| match &mut f.what {
+            What::Partition { lost, .. } => Some(lost),
+            What::Stall | What::Pause { .. } => None,
+        })
     }
 
     /// A histogram of the skids: bucket 0 counts skids of 0, bucket k > 0
@@ -449,6 +504,14 @@ impl StopStats {
         }
         buckets
     }
+}
+
+/// The frames that asked to pass from one node to another, and those that did
+/// not (host-side statistics).
+#[derive(Default)]
+struct Frames {
+    asked: u64,
+    lost: u64,
 }
 
 /// Where the timer fired, for the host-side statistics.
@@ -741,6 +804,11 @@ pub fn start(args: &RunArgs, outputs: Outputs) -> Result<Running> {
     if let Some(until) = args.faults_until {
         world.schedule.end_faults(until);
     }
+    // Whether the plan is this invocation's or the snapshot's.
+    let nodes = world.machine.net.nodes();
+    if nodes < 2 && world.schedule.plans(Fault::Partition) {
+        bail!("--partitions needs two nodes or more to come between, and the run has {nodes} (--nodes)");
+    }
     if let Some(at) = args.explain
         && at <= from
     {
@@ -835,6 +903,7 @@ pub struct Running {
     explain: Option<Explain>,
     stats: StopStats,
     timers: TimerStats,
+    frames: Frames,
     host_exits: u64,
     saved: Vec<Json>,
     /// How much of each output the run had written before this process.
@@ -868,6 +937,7 @@ impl Running {
             explain,
             stats: StopStats::default(),
             timers: TimerStats::default(),
+            frames: Frames::default(),
             host_exits: 0,
             saved: Vec::new(),
             outputs_from: world.machine.output_bytes(),
@@ -958,7 +1028,7 @@ impl Running {
             let Vm { vcpu, memory, identity, .. } = &mut self.vm;
             let World { machine, clock, schedule, trace, counts, idle, .. } = &mut self.world;
             let (kernel, stepper, counters) = (&self.kernel, &mut self.stepper, &mut self.counters);
-            let (stats, timers) = (&mut self.stats, &mut self.timers);
+            let (stats, timers, frames) = (&mut self.stats, &mut self.timers, &mut self.frames);
             let vcpu: &mut VcpuFd = vcpu;
             // The time limit, as a stop like the others; a stall can carry virtual
             // time past it, and then the run ends at once.
@@ -1082,10 +1152,10 @@ impl Running {
                         Ok((Access { kind: ExitKind::IoIn, addr, data, .. }, _))
                             if *addr == u64::from(pause::LENGTH) && *data != 0 =>
                         {
-                            if let Some(pause) = stats.faults.iter_mut().rev().find(|f| f.fault == Fault::Pause) {
-                                pause.held = look(kernel, vcpu, memory)?.and_then(|view| view.interrupted());
+                            if let Some((branch, held)) = stats.last_pause() {
+                                *held = look(kernel, vcpu, memory)?.and_then(|view| view.interrupted());
                                 if let Some(explain) = &mut self.explain {
-                                    explain.held(pause.branch, pause.held.as_ref().map(|held| held.task));
+                                    explain.held(branch, held.as_ref().map(|held| held.task));
                                 }
                             }
                         }
@@ -1097,6 +1167,20 @@ impl Running {
                             }
                         }
                         _ => {}
+                    }
+                    // A frame asked whether it passes. One that does not is
+                    // lost to the last partition: this process's, or that of
+                    // the one that took the snapshot.
+                    if let Ok((Access { kind: ExitKind::IoIn, addr, data, .. }, _)) = &handled
+                        && let Some(link) = u16::try_from(*addr).ok().and_then(net::link)
+                    {
+                        frames.asked += 1;
+                        if *data != 0 {
+                            frames.lost += 1;
+                            if let Some(lost) = stats.last_partition() {
+                                *lost.entry(link).or_default() += 1;
+                            }
+                        }
                     }
                     if let Some(log) = machine.disk_log().filter(|log| log.waiting()) {
                         log.stamp(look(kernel, vcpu, memory)?.as_ref(), counts.branches, now)?;
@@ -1230,20 +1314,28 @@ impl Running {
                                 stalled += ns;
                                 let after = clock.now(at);
                                 timers.note(Fired::Stall, machine.advance(after), after);
-                                let fault = Fault::Stall;
-                                stats.faults.push(Injected { fault, branch: at, steps: 0, vtime: now, ns, held: None });
+                                stats.faults.push(Injected { branch: at, vtime: now, ns, what: What::Stall });
                             }
                             Due::Pause { ns, steps } => {
                                 let ns = u32::try_from(ns).context("a pause longer than 32 bits hold")?;
                                 machine.pause = Pause::new(at, steps, ns, introspect::in_user(self.regs.rip));
+                            }
+                            // No reason for the stop: the guest sees a
+                            // partition only in the frames it loses.
+                            Due::Partition { ns, pick } => {
+                                // From now, which a stall at this stop has moved.
+                                let vtime = clock.now(at);
+                                let sides = machine.net.split(pick, vtime.saturating_add(ns));
+                                let what = What::Partition { sides, lost: BTreeMap::new() };
+                                stats.faults.push(Injected { branch: at, vtime, ns, what });
                             }
                             Due::Snapshot => snapshot_here = true,
                         }
                     }
                     if let Some(pause::Coming { branch, steps, ns, .. }) = machine.land_pause() {
                         reasons |= STOP_PAUSE;
-                        let (fault, ns) = (Fault::Pause, ns.into());
-                        stats.faults.push(Injected { fault, branch, steps, vtime: now, ns, held: None });
+                        let what = What::Pause { steps, held: None };
+                        stats.faults.push(Injected { branch, vtime: now, ns: ns.into(), what });
                     }
                     stats.stops += 1;
                     if reasons & VISIBLE != 0 {
@@ -1443,6 +1535,14 @@ impl Running {
             ("stderr", output(args.stderr.as_deref(), Json::str("stderr"), 2)),
             ("snapshots", Json::Arr(self.saved)),
             ("faults", Json::Arr(stats.faults.iter().map(Injected::to_json).collect())),
+            (
+                "net",
+                Json::Obj(vec![
+                    ("nodes", Json::Num(machine.net.nodes().into())),
+                    ("frames", Json::Num(self.frames.asked)),
+                    ("lost", Json::Num(self.frames.lost)),
+                ]),
+            ),
             ("explain", Json::opt(explain, Explain::report)),
             (
                 "stops",
@@ -1451,6 +1551,7 @@ impl Running {
                     ("probes", Json::Num(stats.probes)),
                     ("stalls", Json::Num(stats.count(Fault::Stall))),
                     ("pauses", Json::Num(stats.count(Fault::Pause))),
+                    ("partitions", Json::Num(stats.count(Fault::Partition))),
                     ("snapshots", Json::Num(stats.snapshots)),
                     ("landings", Json::Num(stats.landings)),
                     ("skid_max", Json::Num(stats.skids.iter().copied().max().unwrap_or(0))),

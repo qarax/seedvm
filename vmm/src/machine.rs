@@ -12,6 +12,7 @@ use crate::block::{self, Disk, VirtioBlk};
 use crate::cmos::{self, Cmos};
 use crate::codec::{Dec, Enc};
 use crate::disklog::DiskLog;
+use crate::net::{self, Net};
 use crate::pause::{self, Pause};
 use crate::pic::{self, Pic};
 use crate::run::Command;
@@ -93,6 +94,8 @@ pub struct Machine {
     pub pic: Pic,
     timer: EventTimer,
     pub pause: Pause,
+    /// The network between the command's nodes.
+    pub net: Net,
     cmos: Cmos,
     console: Sink,
     stdout: Sink,
@@ -127,6 +130,7 @@ pub fn port_class(port: u16) -> ExitClass {
         SEEDVM_POWER_OFF => ExitClass::PowerOff,
         SEEDVM_RUN_SIZE | SEEDVM_RUN_PAGE | SEEDVM_STATUS => ExitClass::Run,
         pause::LENGTH | pause::OVER => ExitClass::Pause,
+        _ if net::link(port).is_some() => ExitClass::Net,
         _ => unreachable!("port {port:#x} has no device"),
     }
 }
@@ -145,6 +149,7 @@ impl Machine {
             pic: Pic::new(),
             timer,
             pause: Pause::default(),
+            net: Net::new(command.as_ref().map_or(0, |c| c.nodes)),
             cmos,
             console: Sink::new(outputs.console, 0),
             stdout: Sink::new(outputs.stdout, 0),
@@ -210,6 +215,7 @@ impl Machine {
         if let Some(c) = &self.command {
             c.encode(e);
         }
+        self.net.encode(e);
         e.opt_u64(self.status.map(u64::from));
         e.bool(self.block.is_some());
         if let Some(b) = &self.block {
@@ -226,6 +232,7 @@ impl Machine {
         let stdout = Sink::new(outputs.stdout, d.u64()?);
         let stderr = Sink::new(outputs.stderr, d.u64()?);
         let command = if d.bool()? { Some(Command::decode(d)?) } else { None };
+        let net = Net::decode(d, command.as_ref().map_or(0, |c| c.nodes))?;
         let description = command.as_ref().map_or(Vec::new(), Command::description);
         let status = d.opt_u64()?.map(u32::try_from).transpose()?;
         let block = match (d.bool()?, disk) {
@@ -234,7 +241,7 @@ impl Machine {
             (true, None) => bail!("the snapshot has a disk: resume it with --disk"),
             (false, Some(_)) => bail!("the snapshot has no disk: resume it without --disk"),
         };
-        Ok(Machine { pic, timer, pause, cmos, console, stdout, stderr, command, description, status, block })
+        Ok(Machine { pic, timer, pause, net, cmos, console, stdout, stderr, command, description, status, block })
     }
 
     /// Asks the guest to hold the thread it is running, if a pause lands here.
@@ -316,7 +323,13 @@ impl Machine {
                 4 => data.copy_from_slice(&self.pause.take().to_le_bytes()),
                 n => bail!("{n}-byte read of the seedvm pause port"),
             },
-            _ => bail!("unhandled port read: {}-byte in from {port:#x}", data.len()),
+            _ => match net::link(port) {
+                Some((from, to)) => {
+                    byte(port, data)?;
+                    data[0] = self.net.loses(from, to, now).into();
+                }
+                None => bail!("unhandled port read: {}-byte in from {port:#x}", data.len()),
+            },
         }
         Ok(())
     }

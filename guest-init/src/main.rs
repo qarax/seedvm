@@ -12,6 +12,7 @@
 //! status (/proc/seedvm-status) before powering off.
 
 mod command;
+mod nodes;
 mod preempt;
 mod soak;
 

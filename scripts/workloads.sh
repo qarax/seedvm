@@ -18,7 +18,9 @@
 #      be identical, and the workload must exit with status 0. Boots with
 #      seeds 2 and 3 must change the workload's own output (what it prints
 #      from its randomness). Each workload's cost is reported: virtual
-#      seconds, wall seconds, exits, stops.
+#      seconds, wall seconds, exits, stops. The etcd-nodes workload runs with
+#      three nodes and partitions between them, and succeeds only if every
+#      write the cluster said it made is there at the end.
 #   2. A snapshot in the middle of pgbench resumes, in fresh processes
 #      (quiet and perturbed), to the straight run's end, disk overlay
 #      included; continuations with one stall seed agree, with another they
@@ -65,6 +67,14 @@
 #      backwards as forwards, the write that loses the first additions must
 #      be where docs/finding-bugs.md finds it, and a session must say the
 #      same when it is held again.
+#  12. The network between nodes (examples/lock.py), under partition seeds 1
+#      to 16: the hopeful lock as in 5, and the careful one must lose nothing
+#      under any of them. For a failing seed, seedvm pinpoint must find a
+#      partition that decides it, with the frames it lost, and its two runs
+#      must reproduce. A run with partitions must end the same when
+#      perturbed, and when resumed from snapshots at a partition's stop and
+#      one branch on, where the resume loses frames to a partition it did not
+#      make; and other partition seeds from the snapshot must give other runs.
 set -euo pipefail
 
 runs=${1:-20}
@@ -78,8 +88,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 : >"$report"
 rootfs=$repo/out/rootfs.ext4
 
-# NAME:MEMORY_MIB
-workloads=(sqlite:512 postgres:1024 etcd:1536 python:512)
+# NAME:MEMORY_MIB[:more seedvm run options]
+workloads=(sqlite:512 postgres:1024 etcd:1536 "etcd-nodes:1536:--nodes 3 --partitions 1:20000000:3s" python:512)
 
 say "seedvm workloads, $(date -u +%Y-%m-%dT%H:%M:%SZ), CPU $cpu"
 
@@ -108,8 +118,9 @@ app_output() {
 
 # 1.
 for w in "${workloads[@]}"; do
-	name=${w%%:*}
-	opts=(--memory "${w##*:}" --disk "$rootfs")
+	IFS=: read -r name memory more <<<"$w"
+	read -ra more <<<"$more"
+	opts=(--memory "$memory" --disk "$rootfs" "${more[@]}")
 	cmd=(-- sh "/seedvm/workloads/$name.sh")
 	table=$out/$name.tsv
 	explore_boots "$name-" 1 "$runs" "${opts[@]}" "${cmd[@]}"
@@ -124,7 +135,7 @@ for w in "${workloads[@]}"; do
 	stop_hog
 	explore_boots "$name-seed" 2..3 1 "${opts[@]}" "${cmd[@]}"
 	say ""
-	say "1. $name ($runs runs on CPUs $(explore_cpus "$name-") and $perturbed perturbed, seed 1, ${w##*:} MiB)"
+	say "1. $name ($runs runs on CPUs $(explore_cpus "$name-") and $perturbed perturbed, seed 1, $memory MiB${more[*]:+, ${more[*]}})"
 	if [ "$(field verdict "$name-1")" != success ]; then
 		fail "$name did not succeed: verdict $(field verdict "$name-1"), $(grep 'command exited' "$out/$name-1.serial")"
 	fi
@@ -236,6 +247,21 @@ found() {
 	done < <(jq -r '.groups[] | "\(.verdict) \(.status | tojson): \(.seeds | map(tostring) | join(" "))"' "$out/$1.json")
 }
 
+# pinpoint_ends NAME: the two runs that pinpoint NAME ($out/NAME.json) ended
+# with end the same when made again from their command lines.
+pinpoint_ends() {
+	local end status
+	for end in fails passes; do
+		status=0
+		eval "$(jq -r ".$end.reproduce" "$out/$1.json")" >"$out/$1.$end.stdout" 2>/dev/null || status=$?
+		if [ "$status" != "$(jq -r ".$end.exit_code" "$out/$1.json")" ] ||
+			! cmp -s "$out/$1.$end.stdout" "$(jq -r ".$end.stdout" "$out/$1.json")"; then
+			fail "the run of $1 that $end does not reproduce (exit $status)"
+		fi
+		say "    $end: $(cat "$out/$1.$end.stdout")"
+	done
+}
+
 # 5.
 flaky=$(cat "$repo/examples/flaky.py")
 say ""
@@ -286,7 +312,7 @@ fi
 # 9.
 say ""
 say "9. its race with a narrow window (examples/flaky.py narrow), boot seeds 1 to 32 with pauses"
-opts=(--memory 512 --disk "$rootfs" --pauses 1:1000000:5ms)
+opts=(--memory 512 --disk "$rootfs" --pauses 4:1000000:5ms)
 cmd=(-- python3 -c "$flaky" narrow)
 run_explore narrow --initramfs "$initramfs" --seeds 1..32 "${opts[@]}" "${cmd[@]}"
 found narrow seeds
@@ -316,14 +342,7 @@ if [ "$status" -ne 0 ]; then
 else
 	pinpointed() { jq -r "$1" "$out/pinpoint.json"; }
 	say "  seed $seed fails by $(pinpointed '.decides[0] | "the pause at branch \(.branch), \(.ns / 1000 | round) us of \(.held.comm) (\(.held.tid))"'), found in $(pinpointed .pinpoint.runs) runs of $(pinpointed .pinpoint.faults) faults"
-	for end in fails passes; do
-		status=0
-		eval "$(pinpointed ".$end.reproduce")" >"$out/pinpoint.$end.stdout" 2>/dev/null || status=$?
-		if [ "$status" != "$(pinpointed ".$end.exit_code")" ] || ! cmp -s "$out/pinpoint.$end.stdout" "$(pinpointed ".$end.stdout")"; then
-			fail "the run that $end does not reproduce (exit $status)"
-		fi
-		say "    $end: $(cat "$out/pinpoint.$end.stdout")"
-	done
+	pinpoint_ends pinpoint
 	if [ "$(jq -r .trace "$out/pinpoint/explained/result.json")" != "$(jq -r .trace "$(pinpointed .fails.result)")" ]; then
 		fail "the explained run is not the failing one"
 	fi
@@ -463,6 +482,67 @@ else
 		fail "gdb does not find the write that loses the first additions: $after over $before"
 	fi
 	say "    the first additions lost: $after written over $before"
+fi
+
+# 12.
+lock=$(cat "$repo/examples/lock.py")
+say ""
+say "12. the network between nodes: a lock that a partition breaks (examples/lock.py hopeful), partition seeds 1 to 16"
+opts=(--memory 512 --disk "$rootfs" --nodes 3)
+plan=2000000:200ms
+seeds=(--partition-seeds 1..16 --partition-gap "${plan%:*}" --partition-max "${plan#*:}")
+run_explore lock --initramfs "$initramfs" --seed 1 "${opts[@]}" "${seeds[@]}" -- python3 -c "$lock" hopeful
+found lock "partition seeds"
+reproduces lock
+run_explore lock-careful --initramfs "$initramfs" --seed 1 "${opts[@]}" "${seeds[@]}" -- python3 -c "$lock" careful
+if [ "$explored" -ne 0 ]; then
+	fail "the lock whose worker gives up in time (careful) fails too (exit $explored): $(jq -c .counts "$out/lock-careful.json")"
+else
+	say "  the worker that gives the work up in time (careful) loses nothing under the same 16"
+fi
+seed=$(jq 'first(.runs[] | select(.verdict == "failed")).partition_seed // empty' "$out/lock.json")
+status=0
+"$vmm" pinpoint --kernel "$kernel" --initramfs "$initramfs" --seed 1 "${opts[@]}" --partitions "$seed:$plan" \
+	--out "$out/lock-pinpoint" -- python3 -c "$lock" hopeful >"$out/lock-pinpoint.json" 2>"$out/lock-pinpoint.err" || status=$?
+if [ "$status" -ne 0 ]; then
+	fail "pinpoint did not find what decides partition seed $seed (exit $status): $(cat "$out/lock-pinpoint.err")"
+else
+	pinpointed() { jq -r "$1" "$out/lock-pinpoint.json"; }
+	say "  partition seed $seed fails by $(pinpointed '.decides[0] | "the partition at branch \(.branch), \(.ns / 1000000 | round) ms of \(.sides | map(map(tostring) | join(" and ")) | join(" from ")), which lost \([.lost[] | "\(.frames) from \(.from) to \(.to)"] | join(", "))"'), found in $(pinpointed .pinpoint.runs) runs of $(pinpointed .pinpoint.faults) faults"
+	if [ "$(pinpointed '.decides[0] | "\(.fault) \(.lost | length > 0)"')" != "partition true" ]; then
+		fail "what decides is not a partition that lost frames: $(pinpointed '.decides | tojson')"
+	fi
+	pinpoint_ends lock-pinpoint
+fi
+opts+=(--partitions "$seed:$plan")
+cmd=(-- python3 -c "$lock" careful)
+boot lock-ref 1 "${opts[@]}" "${cmd[@]}"
+at=$(jq '.faults | max_by([.lost[].frames] | add // 0).branch' "$out/lock-ref.json")
+boot lock-straight 1 "${opts[@]}" --snapshot-at "$at,$((at + 1))" --snapshots "$out/lock-snaps" "${cmd[@]}"
+ends_like lock-straight lock-ref
+resume lock-r1 "$out/lock-snaps/$at" --disk "$rootfs"
+ends_like lock-r1 lock-ref
+resume lock-r2 "$out/lock-snaps/$((at + 1))" --disk "$rootfs"
+ends_like lock-r2 lock-ref
+start_hog
+perturbed_boot lock-p1 1 "${opts[@]}" "${cmd[@]}"
+ends_like lock-p1 lock-ref
+perturbed_resume lock-p2 "$out/lock-snaps/$at" --disk "$rootfs"
+ends_like lock-p2 lock-ref
+stop_hog
+# What a resume lost, less what it lost to partitions of its own.
+carried=$(jq '.net.lost - ([.faults[].lost[].frames] | add // 0)' "$out/lock-r2.json")
+if [ "$carried" -eq 0 ]; then
+	fail "the resume lost no frames to the partition its snapshot carried"
+fi
+say "  the careful lock, $(field stops.partitions lock-ref) partitions and $(field net.lost lock-ref) of $(field net.frames lock-ref) frames lost: a perturbed run, and 2 quiet resumes and a perturbed one from a partition's stop and just after, end as the straight run did; a resume lost $carried frames to the partition its snapshot carried"
+run_explore lock-branches --snapshot "$out/lock-snaps/$at" --disk "$rootfs" \
+	--partition-seeds 1..4 --partition-gap 300000 --partition-max 200ms
+traces=$(jq '[.runs[].trace] | unique | length' "$out/lock-branches.json")
+if [ "$explored" -ne 0 ] || [ "$traces" -lt 2 ]; then
+	fail "4 partition seeds from the snapshot: explore exit $explored, $traces distinct runs"
+else
+	say "  4 partition seeds from the snapshot: $traces distinct runs, and the careful lock loses nothing in any"
 fi
 
 say ""

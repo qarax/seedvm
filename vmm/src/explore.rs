@@ -2,9 +2,10 @@
 //! parallel, and one JSON document (on stdout) of what every run did, grouped
 //! by outcome, with the command line that reproduces each run.
 //!
-//! Runs boot (`--seeds`, or `--stall-seeds` or `--pause-seeds` with a fixed
-//! `--seed`) or resume a snapshot (`--snapshot DIR` with either fault's
-//! seeds). How they go in parallel is in runs.rs.
+//! Runs boot (`--seeds`, or `--stall-seeds`, `--pause-seeds` or
+//! `--partition-seeds` with a fixed `--seed`) or resume a snapshot
+//! (`--snapshot DIR` with a fault's seeds). How they go in parallel is in
+//! runs.rs.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -31,6 +32,7 @@ impl Varies {
             Varies::Seed => "seed",
             Varies::FaultSeed { fault: Fault::Stall, .. } => "stall_seed",
             Varies::FaultSeed { fault: Fault::Pause, .. } => "pause_seed",
+            Varies::FaultSeed { fault: Fault::Partition, .. } => "partition_seed",
         }
     }
 
@@ -43,7 +45,7 @@ impl Varies {
     }
 }
 
-/// The run option that gives a fault's plan: --stalls, --pauses.
+/// The run option that gives a fault's plan: --stalls, --pauses, --partitions.
 fn plan_flag(fault: Fault) -> String {
     format!("--{}s", fault.name())
 }
@@ -73,7 +75,7 @@ pub fn parse_seeds(flag: &str, value: &str) -> Result<Vec<u64>> {
 }
 
 /// The options that vary one fault's seed: --stall-seeds, --stall-gap and
-/// --stall-max, and the same for a pause.
+/// --stall-max, and the same for a pause and a partition.
 #[derive(Default)]
 struct FaultSeeds {
     seeds: Option<Vec<u64>>,
@@ -100,7 +102,7 @@ impl FaultSeeds {
 }
 
 /// What varies and its seeds, from the options that say so.
-fn variation(seeds: Option<Vec<u64>>, faults: [(Fault, FaultSeeds); 2]) -> Result<(Varies, Vec<u64>)> {
+fn variation(seeds: Option<Vec<u64>>, faults: [(Fault, FaultSeeds); 3]) -> Result<(Varies, Vec<u64>)> {
     let mut given = faults.into_iter().filter(|(_, f)| f.given());
     match (seeds, given.next(), given.next()) {
         (Some(seeds), None, None) => Ok((Varies::Seed, seeds)),
@@ -111,7 +113,9 @@ fn variation(seeds: Option<Vec<u64>>, faults: [(Fault, FaultSeeds); 2]) -> Resul
             let name = fault.name();
             bail!("give --{name}-seeds, --{name}-gap and --{name}-max together")
         }
-        _ => bail!("give --seeds (boot seeds), --stall-seeds or --pause-seeds, and one of them only"),
+        _ => {
+            bail!("give --seeds (boot seeds), --stall-seeds, --pause-seeds or --partition-seeds, and one of them only")
+        }
     }
 }
 
@@ -149,7 +153,7 @@ pub fn explore(program: String, args: Vec<String>) -> Result<ExitCode> {
     let (varies, seeds) = variation(seeds, faults)?;
     match varies {
         Varies::Seed if options.snapshot.is_some() => {
-            bail!("a snapshot has its seed: explore one with --stall-seeds or --pause-seeds")
+            bail!("a snapshot has its seed: explore one with --stall-seeds, --pause-seeds or --partition-seeds")
         }
         Varies::Seed if options.given("--seed") => bail!("--seed: explore sets it from --seeds"),
         Varies::FaultSeed { fault, .. } if options.given(&plan_flag(fault)) => {
@@ -298,5 +302,10 @@ mod tests {
         assert!(variation(None, given(&[])).is_err());
         assert!(variation(None, given(&pauses[..2])).is_err(), "no maximum");
         assert!(variation(Some(vec![1]), given(&pauses)).is_err(), "two things vary");
+        let partitions = [("--partition-seeds", "5"), ("--partition-gap", "2000"), ("--partition-max", "2s")];
+        let (varies, seeds) = variation(None, given(&partitions)).unwrap();
+        assert_eq!((varies.key(), seeds), ("partition_seed", vec![5]));
+        assert_eq!(varies.options(5), ["--partitions", "5:2000:2000000000"]);
+        assert!(variation(None, given(&[pauses[0], partitions[0]])).is_err(), "two faults vary");
     }
 }

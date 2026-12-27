@@ -267,8 +267,8 @@ const MOST_TRIES: usize = 256;
 const CHECK_TIME: &str = "60s";
 
 /// The run options that are the program's, and not the checks'.
-const NOT_FOR_CHECKS: [&str; 6] =
-    ["--stalls", "--pauses", "--faults-until", "--explain", "--max-virtual-time", "--after-cut"];
+const NOT_FOR_CHECKS: [&str; 7] =
+    ["--stalls", "--pauses", "--partitions", "--faults-until", "--explain", "--max-virtual-time", "--after-cut"];
 
 /// The program's run and its log, and the check of the disk it leaves.
 const WORKLOAD: &str = "workload";
