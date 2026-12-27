@@ -21,8 +21,9 @@
 #
 #   1. The doctor's checks pass in the VM.
 #   2. A boot with seed 1 that takes a snapshot, on the machine and in the
-#      VM: trace, exits, branch and instruction counts, console and memory
-#      must be the same, and the two snapshots byte-identical.
+#      VM: trace, exits, branch count, console and memory must be the same,
+#      and the two snapshots byte-identical. The instruction counts, which a
+#      CPU may get wrong, are reported.
 #   3. Each resumes the other's snapshot, and ends as the straight run did.
 #   4. With RUNS above 0, experiment.sh RUNS and snapshots.sh RUNS run in the
 #      VM too (PERTURBED=1 each) and must pass. That takes about half an
@@ -168,8 +169,8 @@ same "trace" trace "$out/both.tsv"
 same "exit count" exits "$out/both.tsv"
 same "console output" serial "$out/both.tsv"
 same "branch count" branches "$out/both.tsv"
-same "instruction count" instructions "$out/both.tsv"
 same "memory hash" memory "$out/both.tsv"
+spread "instruction count" instructions "$out/both.tsv"
 for part in state memory; do
 	if cmp -s "$out/host-snaps/$at/$part" "$out/vm-snaps/$at/$part"; then
 		say "  the snapshots at branch $at: $part byte-identical"
@@ -185,7 +186,7 @@ say "3. each resumes the other's snapshot"
 ends_like vm-from-host host
 ends_like host-from-vm host
 if [ "$failed" -eq 0 ]; then
-	say "  both end as the straight run did (trace, exits, counts, memory, console)"
+	say "  both end as the straight run did (trace, exits, branches, memory, console)"
 fi
 
 if [ "$runs" -gt 0 ]; then

@@ -88,6 +88,11 @@ CPUs, the i7-8750H and a Xeon Platinum 8488C, were seen to give the same run. Th
 run on the host's CPU, so results the architecture leaves undefined (some
 flags after some instructions) are the host's.
 
+A result's `instructions` is the exception: it is the host CPU's own count,
+which nothing in a run depends on, and Broadwell's is a few off, differently
+each time (Intel's erratum BDF46 on the Xeon E5 v4, which has no fix). The
+test scripts report it and do not compare it, and no snapshot holds it.
+
 ## In a virtual machine
 
 seedvm runs in a KVM guest as it does on the machine under it. Nested

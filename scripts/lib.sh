@@ -189,10 +189,11 @@ field() { # KEY NAME
 }
 
 # ends_like NAME REFERENCE: the continuation NAME ended exactly as the run
-# REFERENCE did, with the console output REFERENCE had left at its start.
+# REFERENCE did, with the console output REFERENCE had left at its start. The
+# instruction count is no part of it: a CPU may miscount it (counters.rs).
 ends_like() {
 	local name=$1 ref=$2 key from
-	for key in trace exits branches instructions memory disk.hash; do
+	for key in trace exits branches memory disk.hash; do
 		if [ "$(field "$key" "$name")" != "$(field "$key" "$ref")" ]; then
 			fail "$name ends with $key $(field "$key" "$name"), $ref with $(field "$key" "$ref")"
 			return

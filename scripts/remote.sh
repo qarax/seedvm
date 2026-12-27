@@ -16,8 +16,9 @@
 #
 #   1. The doctor's checks pass there.
 #   2. A boot with seed 1 that takes a snapshot, here and there: trace, exits,
-#      branch and instruction counts, console and memory must be the same,
-#      and the two snapshots byte-identical.
+#      branch count, console and memory must be the same, and the two
+#      snapshots byte-identical. The instruction counts, which a CPU may get
+#      wrong, are reported.
 #   3. Each resumes the other's snapshot, and ends as the straight run did.
 #   4. Unless quick: experiment.sh 4, snapshots.sh 2 and workloads.sh 3 there
 #      (PERTURBED=1 each, with the root image built here), which must pass.
@@ -125,8 +126,8 @@ same "trace" trace "$out/both.tsv"
 same "exit count" exits "$out/both.tsv"
 same "console output" serial "$out/both.tsv"
 same "branch count" branches "$out/both.tsv"
-same "instruction count" instructions "$out/both.tsv"
 same "memory hash" memory "$out/both.tsv"
+spread "instruction count" instructions "$out/both.tsv"
 for part in state memory; do
 	if cmp -s "$out/here-snaps/$at/$part" "$out/there/there-snaps/$at/$part"; then
 		say "  the snapshots at branch $at: $part byte-identical"
@@ -141,7 +142,7 @@ say "3. each resumes the other's snapshot"
 ends_like there-from-here here
 ends_like here-from-there here
 if [ "$failed" -eq 0 ]; then
-	say "  both end as the straight run did (trace, exits, counts, memory, console)"
+	say "  both end as the straight run did (trace, exits, branches, memory, console)"
 fi
 
 if [ "$mode" = full ]; then

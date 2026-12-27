@@ -1,8 +1,12 @@
 //! The guest's retired conditional branches, which drive virtual time,
 //! counted by the host PMU in guest mode only (guest ring 0 and ring 3,
 //! nothing of the host). Retired instructions are counted the same way, for
-//! comparison only; they drive nothing. Those of guest ring 3 are counted
-//! apart, only to tell whether any program ran (vmm.rs, the idle limit).
+//! comparison only: they drive nothing and are in no snapshot, since the CPU
+//! may miscount them. (Broadwell does, by a few in 2e9 and differently each
+//! time: Intel's erratum BDF46 on the Xeon E5 v4, which has no fix. Its
+//! conditional branches have no such erratum.) Those of guest ring 3 are
+//! counted apart, only to tell whether any program ran (vmm.rs, the idle
+//! limit).
 //!
 //! The branch event is also the alarm that makes exact stops possible (see
 //! exact.rs): it samples, its overflow sends SIGIO to the vCPU thread, and
@@ -364,6 +368,7 @@ impl Counter {
 #[derive(Clone, Copy, Debug)]
 pub struct Counts {
     pub branches: u64,
+    /// Those this process ran: a resume starts at none.
     pub instructions: u64,
 }
 
@@ -496,10 +501,10 @@ impl UserCounter {
     }
 }
 
-/// The counters, offset by the counts a snapshot was taken at, so they
-/// continue where the snapshotted run left off, and the alarm.
+/// The counters, that of the branches offset by the count a snapshot was
+/// taken at, so it continues where the snapshotted run left off, and the alarm.
 pub struct GuestCounters {
-    base: Counts,
+    base: u64,
     branches: Counter,
     branches_user: UserCounter,
     instructions: Counter,
@@ -513,7 +518,7 @@ pub struct GuestCounters {
 
 impl GuestCounters {
     /// On the calling thread, which runs on CPU `cpu` only.
-    pub fn open(base: Counts, cpu: usize) -> Result<Self> {
+    pub fn open(base: u64, cpu: usize) -> Result<Self> {
         let counting = counting_on(cpu).map_err(|(Uncountable::NoCounters(e) | Uncountable::Cpu(e))| e)?;
         let name = "retired conditional branches";
         let file = open_guest_event(name, counting.pmu.type_, counting.core.branch_event, NEVER, 0)?;
@@ -551,29 +556,28 @@ impl GuestCounters {
     /// return from KVM_RUN. It agreed with read() at every return over the
     /// workloads, probe and perturbed runs when it was introduced.
     pub fn branches(&mut self) -> Result<u64> {
-        Ok(self.base.branches.wrapping_add(self.branches_user.read(self.branches.name)?))
+        Ok(self.base.wrapping_add(self.branches_user.read(self.branches.name)?))
     }
 
+    /// Those since the counters were opened.
     pub fn instructions(&mut self) -> Result<u64> {
-        Ok(self.base.instructions.wrapping_add(self.instructions.read()?))
+        self.instructions.read()
     }
 
-    /// Counts on from `counts`, as for a run that goes on from there: fewer,
-    /// too, so what is added to the CPU's counts can be below zero.
-    pub fn rebase(&mut self, counts: Counts) -> Result<()> {
+    /// Counts on from `branches`, as for a run that goes on from there: fewer,
+    /// too, so what is added to the CPU's count can be below zero.
+    pub fn rebase(&mut self, branches: u64) -> Result<()> {
         self.disarm()?;
-        self.base = Counts {
-            branches: counts.branches.wrapping_sub(self.branches_user.read(self.branches.name)?),
-            instructions: counts.instructions.wrapping_sub(self.instructions.read()?),
-        };
+        self.base = branches.wrapping_sub(self.branches_user.read(self.branches.name)?);
         // Whatever ran a program until now was not that run.
         self.programs_ran()?;
         Ok(())
     }
 
     /// Whether the guest has run any program (anything in ring 3) since this
-    /// was last asked. It compares counts and gives none, so a counter that
-    /// is off by one (see above) cannot change the answer.
+    /// was last asked. It compares counts and gives none, so a miscount (see
+    /// above) changes the answer only if the counter moves while no program
+    /// runs, or stands still while one does.
     pub fn programs_ran(&mut self) -> Result<bool> {
         let count = self.programs.read()?;
         Ok(std::mem::replace(&mut self.programs_seen, count) != count)

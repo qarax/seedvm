@@ -177,7 +177,7 @@ start_hog
 perturbed_resume pg-p1 "$snap" --disk "$rootfs"
 ends_like pg-p1 pg-straight
 stop_hog
-say "  3 resumes and 1 perturbed end as the straight run did (trace, exits, branches, instructions, memory, disk overlay, console); resume took $(field wall.startup_ms pg-r1) ms"
+say "  3 resumes and 1 perturbed end as the straight run did (trace, exits, branches, memory, disk overlay, console); resume took $(field wall.startup_ms pg-r1) ms"
 for name in s21-a s21-b s22; do
 	seed=${name%-*}
 	resume "$name" "$snap" --disk "$rootfs" --stalls "${seed#s}:5000000:3000000"
