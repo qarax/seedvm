@@ -37,6 +37,7 @@ pub struct Core {
     branch_event: u64,
 }
 
+const BROADWELL: Core = Core { name: "Broadwell", branch_event: 0x01c4 };
 const SKYLAKE: Core = Core { name: "Skylake", branch_event: 0x01c4 };
 const SUNNY_COVE_ON: Core = Core { name: "Sunny Cove or later", branch_event: 0x11c4 };
 const GRACEMONT_ON: Core = Core { name: "Gracemont or later", branch_event: 0x7ec4 };
@@ -89,6 +90,9 @@ impl Processor {
             return None;
         }
         match self.model {
+            // Broadwell; Broadwell-EP and -EX (Xeon E5 and E7 v4) and
+            // Broadwell-DE (Xeon D-1500).
+            0x3d | 0x47 | 0x4f | 0x56 => Some(Cores::One(&BROADWELL)),
             // Skylake, Kaby Lake, Coffee Lake and Comet Lake; Skylake-SP,
             // Cascade Lake and Cooper Lake.
             0x4e | 0x5e | 0x8e | 0x9e | 0xa5 | 0xa6 | 0x55 => Some(Cores::One(&SKYLAKE)),
@@ -648,6 +652,7 @@ mod tests {
             Some(Cores::One(core)) => Some(core.branch_event),
             _ => None,
         };
+        assert_eq!(one(0x0004_06f1), Some(0x01c4)); // Xeon E5-2609 v4
         assert_eq!(one(0x0009_06ea), Some(0x01c4)); // i7-8750H
         assert_eq!(one(0x0005_0657), Some(0x01c4)); // Cascade Lake
         assert_eq!(one(0x0007_06e5), Some(0x11c4)); // Ice Lake

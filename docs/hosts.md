@@ -2,21 +2,21 @@
 
 ## Requirements
 
-- A Linux host with `/dev/kvm` and an Intel CPU with a Skylake core or a later
-  one: Core from Skylake to Panther Lake (Kaby Lake, Coffee Lake, Comet Lake,
-  Ice Lake, Tiger Lake, Rocket Lake, and the hybrid Alder Lake, Raptor Lake,
-  Meteor Lake, Lunar Lake and Arrow Lake between), and Xeon from Skylake-SP to
-  Granite Rapids. seedvm counts each kind of core's retired conditional
-  branches by the event Intel's event lists give it; on a hybrid CPU, the
-  kind `--cpu` names, performance or efficient core (a run on one kind is not
-  the same run on the other). Two have been tested, an i7-8750H and a Xeon
-  Platinum 8488C (Sapphire Rapids): a seed gives the same run on both, and a
-  snapshot taken on one resumes on the other. `scripts/check.sh` is the test
-  for another, and `scripts/remote.sh` compares it with this one. AMD is not
-  supported yet. Its
-  KVM must offer every feature
-  of the guest's CPU (see [The guest's CPU](#the-guests-cpu)). The host may be
-  a virtual machine on such a CPU, a KubeVirt VM for one (see
+- A Linux host with `/dev/kvm` and an Intel CPU with a Broadwell core or a
+  later one: Core from Broadwell to Panther Lake (Skylake, Kaby Lake, Coffee
+  Lake, Comet Lake, Ice Lake, Tiger Lake, Rocket Lake, and the hybrid Alder
+  Lake, Raptor Lake, Meteor Lake, Lunar Lake and Arrow Lake between), and Xeon
+  from Broadwell (E5 and E7 v4, D-1500) to Granite Rapids. seedvm counts each
+  kind of core's retired conditional branches by the event Intel's event lists
+  give it; on a hybrid CPU, the kind `--cpu` names, performance or efficient
+  core (a run on one kind is not the same run on the other). Two have been
+  tested, an i7-8750H and a Xeon Platinum 8488C (Sapphire Rapids): a seed
+  gives the same run on both, and a snapshot taken on one resumes on the
+  other. No Broadwell has been tried yet. `scripts/check.sh` is the test for
+  another, and `scripts/remote.sh` compares it with this one. AMD is not
+  supported yet. The host's KVM must offer every feature of the guest's CPU
+  (see [The guest's CPU](#the-guests-cpu)). The host may be a virtual machine
+  on such a CPU, a KubeVirt VM for one (see
   [In a virtual machine](#in-a-virtual-machine)).
 - Permission to count guest kernel events (or CAP_PERFMON):
 
@@ -67,11 +67,11 @@ check says so, and what fixes a failure there is the VM's definition.
 The guest sees a CPU of seedvm's own, the same on every host: an Intel CPU
 with the i7-8750H's family, model and stepping (6, 0x9e, 10) and its caches
 and TLBs, with the x86-64-v3 features (AVX2, BMI1 and BMI2, FMA, MOVBE and
-the rest) and those Intel Core processors add from Skylake on (ADX, SMAP,
-CLFLUSHOPT, XSAVES and others); `vmm/src/cpuid.rs` lists every one. It has
-39 physical address bits, no AVX-512, TSX, MPX or speculation controls, and
-nothing that would show the guest host time, host randomness or the host's
-counters (no TSC, RDRAND or PMU).
+the rest) and those Intel processors add from Broadwell on (ADX, SMAP and
+PREFETCHW); `vmm/src/cpuid.rs` lists every one. It has 39 physical address
+bits, nothing Skylake added (CLFLUSHOPT, XSAVEC and XSAVES), no AVX-512,
+TSX, MPX or speculation controls, and nothing that would show the guest host
+time, host randomness or the host's counters (no TSC, RDRAND or PMU).
 
 Programs act on what CPUID says: the kernel patches itself by it, and glibc
 picks its string functions and sizes its copies by it. Each choice changes

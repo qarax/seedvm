@@ -12,7 +12,9 @@
 //!
 //! The model is an Intel CPU with the i7-8750H's signature (family 6, model
 //! 0x9e, stepping 10), caches and TLBs, the CPU seedvm was built on, and the
-//! x86-64-v3 features with what Intel Core processors add from Skylake on.
+//! x86-64-v3 features with what Intel processors add from Broadwell on, so
+//! that a Broadwell host can offer every one of them: nothing Skylake added
+//! (CLFLUSHOPT, XSAVEC, XSAVES).
 //! It has nothing that would let the guest observe host time, host
 //! randomness or host performance counters, or that it would use behind
 //! our back:
@@ -98,15 +100,11 @@ const FEATURES: &[Feature] = &[
     feature("zero_fcs_fds", 0x7, 0, Reg::Ebx, 13),
     feature("adx", 0x7, 0, Reg::Ebx, 19),
     feature("smap", 0x7, 0, Reg::Ebx, 20),
-    feature("clflushopt", 0x7, 0, Reg::Ebx, 23),
     feature("umip", 0x7, 0, Reg::Ecx, 2),
     feature("x87 state", 0xd, 0, Reg::Eax, 0),
     feature("sse state", 0xd, 0, Reg::Eax, 1),
     feature("avx state", 0xd, 0, Reg::Eax, 2),
     feature("xsaveopt", 0xd, 1, Reg::Eax, 0),
-    feature("xsavec", 0xd, 1, Reg::Eax, 1),
-    feature("xgetbv1", 0xd, 1, Reg::Eax, 2),
-    feature("xsaves", 0xd, 1, Reg::Eax, 3),
     feature("lahf_lm", 0x8000_0001, 0, Reg::Ecx, 0),
     feature("abm", 0x8000_0001, 0, Reg::Ecx, 5),
     feature("3dnowprefetch", 0x8000_0001, 0, Reg::Ecx, 8),
@@ -144,10 +142,11 @@ const LEAVES: [(u32, u32, [u32; 4]); 15] = [
     (0x4, 4, [0, 0, 0, 0]),
     // Structured extended features: subleaf 0 is the only one.
     (0x7, 0, [0, 0, 0, 0]),
-    // XSAVE: 832 bytes for x87, SSE and AVX state (KVM keeps the EBXs
-    // current with XCR0 and IA32_XSS), and no supervisor state.
+    // XSAVE: 832 bytes for x87, SSE and AVX state (KVM keeps EBX current
+    // with XCR0). No XSAVEC or XSAVES, so no compacted format and no
+    // supervisor state.
     (0xd, 0, [0, 0x340, 0x340, 0]),
-    (0xd, 1, [0, 0x340, 0, 0]),
+    (0xd, 1, [0, 0, 0, 0]),
     // AVX state: 256 bytes at offset 576.
     (0xd, 2, [0x100, 0x240, 0, 0]),
     (0x8000_0000, 0, [0x8000_0008, 0, 0, 0]),
@@ -239,14 +238,25 @@ mod tests {
     #[test]
     fn the_cpu_seedvm_was_built_on_can_show_the_model() {
         assert!(missing_from(&i7_8750h()).is_empty(), "{:?}", missing_from(&i7_8750h()));
-        // What the guest saw there before the model, less MPX and the
-        // speculation controls.
+        // What the guest saw there before the model, less MPX, the
+        // speculation controls and what Skylake added.
         assert_eq!(model_reg(0x1, 0, Reg::Ecx), 0xb6da_3203);
         assert_eq!(model_reg(0x1, 0, Reg::Edx), 0x0f8b_b96f);
-        assert_eq!(model_reg(0x7, 0, Reg::Ebx), 0x0098_27a9);
+        assert_eq!(model_reg(0x7, 0, Reg::Ebx), 0x0018_27a9);
         assert_eq!(model_reg(0x7, 0, Reg::Edx), 0);
         assert_eq!(model_reg(0xd, 0, Reg::Eax), 0x7);
+        assert_eq!(model_reg(0xd, 1, Reg::Eax), 0x1, "XSAVEOPT alone");
         assert_eq!(model_reg(0x8000_0008, 0, Reg::Eax), 0x3027);
+    }
+
+    #[test]
+    fn a_broadwell_host_can_show_the_model() {
+        // The i7-8750H less what Skylake added: CLFLUSHOPT, and XSAVEC,
+        // XGETBV1 and XSAVES.
+        let mut host = i7_8750h();
+        host[2].ebx &= !(1 << 23);
+        host[4].eax &= !0xe;
+        assert!(missing_from(&host).is_empty(), "{:?}", missing_from(&host));
     }
 
     #[test]

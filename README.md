@@ -32,7 +32,7 @@ The guest has one vCPU and no network device (programs talk over loopback).
 
 ## Requirements
 
-- An Intel CPU, Skylake or later, and `/dev/kvm`. A VM with nested
+- An Intel CPU, Broadwell or later, and `/dev/kvm`. A VM with nested
   virtualization works too; AMD is not supported yet.
 - `sudo sysctl -w kernel.perf_event_paranoid=1`. Nothing else needs root.
 - To build: rustup, gcc, make, flex, bison, bc, libelf headers, binutils, curl
