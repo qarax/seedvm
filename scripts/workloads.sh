@@ -48,7 +48,8 @@
 #      failing seed, seedvm pinpoint must find the pause that decides it: the
 #      runs that end their faults there and just before must fail and pass,
 #      and the explained run must be the failing one, step for step, and name
-#      the other process's write between the held one's read and write.
+#      the other process's write between the held one's read and write (for
+#      the first failing seed with a conflict around that pause).
 #  10. Power cuts (examples/crash.py, and SQLite): seedvm powercut must find
 #      disks that fail the check of a program that writes in place, and of one
 #      that does not wait for its writes, and none for one that does it right
@@ -307,10 +308,19 @@ perturbed_resume narrow-p2 "$out/narrow-snaps/$at" --disk "$rootfs"
 ends_like narrow-p2 narrow-ref
 stop_hog
 say "  seed $seed, $(field stops.pauses narrow-ref) pauses: a perturbed run, and 2 quiet resumes and a perturbed one from a pause's stop and just after, end as the straight run did"
-seed=$(jq 'first(.runs[] | select(.verdict == "failed")).seed // empty' "$out/narrow.json")
-status=0
-"$vmm" pinpoint --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" "${opts[@]}" --out "$out/pinpoint" "${cmd[@]}" \
-	>"$out/pinpoint.json" 2>"$out/pinpoint.err" || status=$?
+# A pause can also decide a run from afar, by moving the timers after it, one of
+# which then comes in the middle of an addition: there is no conflict around
+# such a pause, so the next failing seed is tried.
+for seed in $(jq '.runs[] | select(.verdict == "failed").seed' "$out/narrow.json"); do
+	status=0
+	rm -rf "$out/pinpoint"
+	"$vmm" pinpoint --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" "${opts[@]}" --out "$out/pinpoint" "${cmd[@]}" \
+		>"$out/pinpoint.json" 2>"$out/pinpoint.err" || status=$?
+	if [ "$status" -ne 0 ] || [ "$(jq .explain.found "$out/pinpoint.json")" != 0 ]; then
+		break
+	fi
+	say "  seed $seed fails by the pause at branch $(jq '.decides[0].branch' "$out/pinpoint.json"), with no conflict around it"
+done
 if [ "$status" -ne 0 ]; then
 	fail "pinpoint did not find what decides seed $seed (exit $status): $(cat "$out/pinpoint.err")"
 else
