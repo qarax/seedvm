@@ -76,7 +76,7 @@ Run a failing seed again. It fails the same way every time:
   [debugging a run](docs/finding-bugs.md#debugging-a-run),
   [cutting the power](docs/finding-bugs.md#cutting-the-power).
 - [Hosts](docs/hosts.md): supported CPUs, `seedvm doctor`, the CPU the guest
-  sees, running in a VM.
+  sees, running in a VM, on KubeVirt for one.
 - [Internals](docs/internals.md): how it works, the guest kernel, the tests,
   [limitations](docs/internals.md#limitations).
 - [qarax under seedvm](consumers/qarax/README.md): a whole project's test suite,
