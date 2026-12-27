@@ -49,7 +49,7 @@
 #      runs that end their faults there and just before must fail and pass,
 #      and the explained run must be the failing one, step for step, and name
 #      the other process's write between the held one's read and write (for
-#      the first failing seed with a conflict around that pause).
+#      the first failing seed that a pause decides with a conflict around it).
 #  10. Power cuts (examples/crash.py, and SQLite): seedvm powercut must find
 #      disks that fail the check of a program that writes in place, and of one
 #      that does not wait for its writes, and none for one that does it right
@@ -308,23 +308,32 @@ perturbed_resume narrow-p2 "$out/narrow-snaps/$at" --disk "$rootfs"
 ends_like narrow-p2 narrow-ref
 stop_hog
 say "  seed $seed, $(field stops.pauses narrow-ref) pauses: a perturbed run, and 2 quiet resumes and a perturbed one from a pause's stop and just after, end as the straight run did"
-# A pause can also decide a run from afar, by moving the timers after it, one of
-# which then comes in the middle of an addition: there is no conflict around
-# such a pause, so the next failing seed is tried.
+pinpointed() { jq -r "$1" "$out/pinpoint.json"; }
+# Not every failing seed will do. A timer can come in the middle of an addition
+# too: without any pause, and then no pause decides (pinpoint exits with 1), or
+# moved there by a pause far from it, and then there is no conflict around the
+# pause. The next failing seed is tried.
+explained=no
 for seed in $(jq '.runs[] | select(.verdict == "failed").seed' "$out/narrow.json"); do
 	status=0
 	rm -rf "$out/pinpoint"
 	"$vmm" pinpoint --kernel "$kernel" --initramfs "$initramfs" --seed "$seed" "${opts[@]}" --out "$out/pinpoint" "${cmd[@]}" \
 		>"$out/pinpoint.json" 2>"$out/pinpoint.err" || status=$?
-	if [ "$status" -ne 0 ] || [ "$(jq .explain.found "$out/pinpoint.json")" != 0 ]; then
+	if [ "$status" -eq 1 ]; then
+		say "  seed $seed fails without pauses too"
+	elif [ "$status" -ne 0 ]; then
+		fail "pinpoint fails on seed $seed (exit $status): $(cat "$out/pinpoint.err")"
+		break
+	elif [ "$(pinpointed '.explain.found // 0')" -eq 0 ]; then
+		say "  seed $seed fails by the pause at branch $(pinpointed '.decides[0].branch'), with no conflict around it"
+	else
+		explained=yes
 		break
 	fi
-	say "  seed $seed fails by the pause at branch $(jq '.decides[0].branch' "$out/pinpoint.json"), with no conflict around it"
 done
-if [ "$status" -ne 0 ]; then
-	fail "pinpoint did not find what decides seed $seed (exit $status): $(cat "$out/pinpoint.err")"
+if [ "$explained" = no ]; then
+	fail "pinpoint explained no failing seed"
 else
-	pinpointed() { jq -r "$1" "$out/pinpoint.json"; }
 	say "  seed $seed fails by $(pinpointed '.decides[0] | "the pause at branch \(.branch), \(.ns / 1000 | round) us of \(.held.comm) (\(.held.tid))"'), found in $(pinpointed .pinpoint.runs) runs of $(pinpointed .pinpoint.faults) faults"
 	for end in fails passes; do
 		status=0
