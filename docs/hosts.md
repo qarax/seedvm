@@ -9,12 +9,13 @@
   from Broadwell (E5 and E7 v4, D-1500) to Granite Rapids. seedvm counts each
   kind of core's retired conditional branches by the event Intel's event lists
   give it; on a hybrid CPU, the kind `--cpu` names, performance or efficient
-  core (a run on one kind is not the same run on the other). Two have been
-  tested, an i7-8750H and a Xeon Platinum 8488C (Sapphire Rapids): a seed
-  gives the same run on both, and a snapshot taken on one resumes on the
-  other. No Broadwell has been tried yet. `scripts/check.sh` is the test for
-  another, and `scripts/remote.sh` compares it with this one. AMD is not
-  supported yet. The host's KVM must offer every feature of the guest's CPU
+  core (a run on one kind is not the same run on the other). Four have been
+  tested, in two pairs: an i7-8750H with a Xeon Platinum 8488C (Sapphire
+  Rapids), and, in KubeVirt VMs, a Xeon E5-2609 v4 (Broadwell) with a Xeon
+  Gold 6230 (Cascade Lake). In each pair a seed gives the same run on both,
+  and a snapshot taken on one resumes on the other. `scripts/check.sh` is the
+  test for another, and `scripts/remote.sh` compares it with this one. AMD is
+  not supported yet. The host's KVM must offer every feature of the guest's CPU
   (see [The guest's CPU](#the-guests-cpu)). The host may be a virtual machine
   on such a CPU (see [In a virtual machine](#in-a-virtual-machine)), a
   KubeVirt VM for one (see [On KubeVirt](#on-kubevirt)).
@@ -83,10 +84,10 @@ model, see [In a virtual machine](#in-a-virtual-machine)), a seed gives the
 run it gives on the machine, and their snapshots are byte-identical.
 
 A host whose KVM cannot offer one of these features is refused, and the
-doctor's `kvm` check names each one it lacks. Two different physical
-CPUs, the i7-8750H and a Xeon Platinum 8488C, were seen to give the same run. The guest's instructions still
-run on the host's CPU, so results the architecture leaves undefined (some
-flags after some instructions) are the host's.
+doctor's `kvm` check names each one it lacks. Different physical CPUs were
+seen to give the same run (see [Requirements](#requirements)). The guest's
+instructions still run on the host's CPU, so results the architecture leaves
+undefined (some flags after some instructions) are the host's.
 
 A result's `instructions` is the exception: it is the host CPU's own count,
 which nothing in a run depends on, and Broadwell's is a few off, differently
@@ -124,11 +125,11 @@ seedvm needs what it needs on a machine, and `seedvm doctor` names what is
 missing, the VM's setting included. [On KubeVirt](#on-kubevirt) has a VM
 definition and the steps.
 
-What was tested is a QEMU guest on the i7-8750H with Linux 7.3 at both
-levels, which is what a KubeVirt VM is, once with `-cpu host` and once with
-the named model above (`NESTED_QEMU_CPU` in `scripts/nested.sh`); KubeVirt
-itself was not. The guest's CPU is seedvm's whatever CPU the VM has, so both
-gave the machine's run. seedvm cannot see a counter the host took away from
+What was compared with the machine under it is a QEMU guest on the i7-8750H
+with Linux 7.3 at both levels, once with `-cpu host` and once with the named
+model above (`NESTED_QEMU_CPU` in `scripts/nested.sh`). The guest's CPU is
+seedvm's whatever CPU the VM has, so both gave the machine's run. KubeVirt VMs
+were compared with each other. seedvm cannot see a counter the host took away from
 the VM (on a machine it can, and stops). Runs that disagree show it:
 `explore --repeat 2` lists them as `nondeterministic`.
 
@@ -173,8 +174,8 @@ guest given no more memory than it needs lets more run at once.
 What the cluster must have: nodes with a CPU seedvm supports, whose KVM runs
 nested guests and has its PMU support on (above; both are settings of the
 node, not of the VM), and for the manifest below the Containerized Data
-Importer, which makes the root disk. This has not been run on a KubeVirt
-cluster yet: `seedvm doctor` in the VM says what is missing.
+Importer, which makes the root disk. `seedvm doctor` in the VM says what is
+missing. The manifest was run on KubeVirt 1.9.1.
 
 ```yaml
 apiVersion: kubevirt.io/v1

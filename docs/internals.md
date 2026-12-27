@@ -117,7 +117,8 @@ hours.
 
 ## Limitations
 
-- One vCPU, Intel only, and two CPUs tested (an i7-8750H and a Xeon 8488C).
+- One vCPU, Intel only, and four CPUs tested (see
+  [Requirements](hosts.md#requirements)).
 - The guest must run the patched kernel.
 - No network device: programs in the guest talk over loopback only.
 - With one vCPU, nothing comes between the parts of one instruction. An
