@@ -71,8 +71,9 @@ const DECISIONS: &[Decision] = &[
     kvm(0x1a0, "IA32_MISC_ENABLE"),
     // Memory types.
     kvm(0x277, "IA32_PAT"),
-    // Supervisor XSAVE state components: guest state.
-    kvm(0xda0, "IA32_XSS"),
+    // Supervisor XSAVE state components. The guest's CPU has no XSAVES
+    // (cpuid.rs), so it has no such MSR: #GP, as on a CPU without XSAVES.
+    Decision { index: 0xda0, name: "IA32_XSS", read: Rule::Fault, write: Rule::Fault },
 ];
 
 /// Names of MSRs that must never be accessed, for clearer errors.

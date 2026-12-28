@@ -72,7 +72,9 @@ more than an hour needs a longer `--max-idle-time`.
 `max_virtual_time_ns`, `max_idle_time_ns`, the `kernel`, `initramfs` and
 `disk` it used, `resumed_from` for a resume, and the `after_cut` it started
 from); `trace`, `trace_without_stops`, `exits`,
-`branches`, `instructions`, `vtime_ns` and `skipped_ns`; `memory` and
+`branches`, `vtime_ns` and `skipped_ns`; `instructions` (the host CPU's count,
+of this invocation's part of the run only: some CPUs' is a few off, see
+[The guest's CPU](hosts.md#the-guests-cpu)); `memory` and
 `disk` (with `--end-hashes`); `console` (where its output went, and its
 size), and `stdout` and `stderr` (where the command's went, and their sizes;
 `from` is how much of each the run had written before a resume began);

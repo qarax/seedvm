@@ -2,22 +2,23 @@
 
 ## Requirements
 
-- A Linux host with `/dev/kvm` and an Intel CPU with a Skylake core or a later
-  one: Core from Skylake to Panther Lake (Kaby Lake, Coffee Lake, Comet Lake,
-  Ice Lake, Tiger Lake, Rocket Lake, and the hybrid Alder Lake, Raptor Lake,
-  Meteor Lake, Lunar Lake and Arrow Lake between), and Xeon from Skylake-SP to
-  Granite Rapids. seedvm counts each kind of core's retired conditional
-  branches by the event Intel's event lists give it; on a hybrid CPU, the
-  kind `--cpu` names, performance or efficient core (a run on one kind is not
-  the same run on the other). Two have been tested, an i7-8750H and a Xeon
-  Platinum 8488C (Sapphire Rapids): a seed gives the same run on both, and a
-  snapshot taken on one resumes on the other. `scripts/check.sh` is the test
-  for another, and `scripts/remote.sh` compares it with this one. AMD is not
-  supported yet. Its
-  KVM must offer every feature
-  of the guest's CPU (see [The guest's CPU](#the-guests-cpu)). The host may be
-  a virtual machine on such a CPU, a KubeVirt VM for one (see
-  [In a virtual machine](#in-a-virtual-machine)).
+- A Linux host with `/dev/kvm` and an Intel CPU with a Broadwell core or a
+  later one: Core from Broadwell to Panther Lake (Skylake, Kaby Lake, Coffee
+  Lake, Comet Lake, Ice Lake, Tiger Lake, Rocket Lake, and the hybrid Alder
+  Lake, Raptor Lake, Meteor Lake, Lunar Lake and Arrow Lake between), and Xeon
+  from Broadwell (E5 and E7 v4, D-1500) to Granite Rapids. seedvm counts each
+  kind of core's retired conditional branches by the event Intel's event lists
+  give it; on a hybrid CPU, the kind `--cpu` names, performance or efficient
+  core (a run on one kind is not the same run on the other). Four have been
+  tested, in two pairs: an i7-8750H with a Xeon Platinum 8488C (Sapphire
+  Rapids), and, in KubeVirt VMs, a Xeon E5-2609 v4 (Broadwell) with a Xeon
+  Gold 6230 (Cascade Lake). In each pair a seed gives the same run on both,
+  and a snapshot taken on one resumes on the other. `scripts/check.sh` is the
+  test for another, and `scripts/remote.sh` compares it with this one. AMD is
+  not supported yet. The host's KVM must offer every feature of the guest's CPU
+  (see [The guest's CPU](#the-guests-cpu)). The host may be a virtual machine
+  on such a CPU (see [In a virtual machine](#in-a-virtual-machine)), a
+  KubeVirt VM for one (see [On KubeVirt](#on-kubevirt)).
 - Permission to count guest kernel events (or CAP_PERFMON):
 
       sudo sysctl -w kernel.perf_event_paranoid=1
@@ -67,11 +68,11 @@ check says so, and what fixes a failure there is the VM's definition.
 The guest sees a CPU of seedvm's own, the same on every host: an Intel CPU
 with the i7-8750H's family, model and stepping (6, 0x9e, 10) and its caches
 and TLBs, with the x86-64-v3 features (AVX2, BMI1 and BMI2, FMA, MOVBE and
-the rest) and those Intel Core processors add from Skylake on (ADX, SMAP,
-CLFLUSHOPT, XSAVES and others); `vmm/src/cpuid.rs` lists every one. It has
-39 physical address bits, no AVX-512, TSX, MPX or speculation controls, and
-nothing that would show the guest host time, host randomness or the host's
-counters (no TSC, RDRAND or PMU).
+the rest) and those Intel processors add from Broadwell on (ADX, SMAP and
+PREFETCHW); `vmm/src/cpuid.rs` lists every one. It has 39 physical address
+bits, nothing Skylake added (CLFLUSHOPT, XSAVEC and XSAVES), no AVX-512,
+TSX, MPX or speculation controls, and nothing that would show the guest host
+time, host randomness or the host's counters (no TSC, RDRAND or PMU).
 
 Programs act on what CPUID says: the kernel patches itself by it, and glibc
 picks its string functions and sizes its copies by it. Each choice changes
@@ -83,10 +84,15 @@ model, see [In a virtual machine](#in-a-virtual-machine)), a seed gives the
 run it gives on the machine, and their snapshots are byte-identical.
 
 A host whose KVM cannot offer one of these features is refused, and the
-doctor's `kvm` check names each one it lacks. Two different physical
-CPUs, the i7-8750H and a Xeon Platinum 8488C, were seen to give the same run. The guest's instructions still
-run on the host's CPU, so results the architecture leaves undefined (some
-flags after some instructions) are the host's.
+doctor's `kvm` check names each one it lacks. Different physical CPUs were
+seen to give the same run (see [Requirements](#requirements)). The guest's
+instructions still run on the host's CPU, so results the architecture leaves
+undefined (some flags after some instructions) are the host's.
+
+A result's `instructions` is the exception: it is the host CPU's own count,
+which nothing in a run depends on, and Broadwell's is a few off, differently
+each time (Intel's erratum BDF46 on the Xeon E5 v4, which has no fix). The
+test scripts report it and do not compare it, and no snapshot holds it.
 
 ## In a virtual machine
 
@@ -116,13 +122,14 @@ setting that adds a PMU, and it takes the PMU from a realtime VM
 KVM that runs nested guests (`/sys/module/kvm_intel/parameters/nested` reads
 `Y`) with its PMU support on (`kvm.enable_pmu`, the default). In the VM
 seedvm needs what it needs on a machine, and `seedvm doctor` names what is
-missing, the VM's setting included.
+missing, the VM's setting included. [On KubeVirt](#on-kubevirt) has a VM
+definition and the steps.
 
-What was tested is a QEMU guest on the i7-8750H with Linux 7.3 at both
-levels, which is what a KubeVirt VM is, once with `-cpu host` and once with
-the named model above (`NESTED_QEMU_CPU` in `scripts/nested.sh`); KubeVirt
-itself was not. The guest's CPU is seedvm's whatever CPU the VM has, so both
-gave the machine's run. seedvm cannot see a counter the host took away from
+What was compared with the machine under it is a QEMU guest on the i7-8750H
+with Linux 7.3 at both levels, once with `-cpu host` and once with the named
+model above (`NESTED_QEMU_CPU` in `scripts/nested.sh`). The guest's CPU is
+seedvm's whatever CPU the VM has, so both gave the machine's run. KubeVirt VMs
+were compared with each other. seedvm cannot see a counter the host took away from
 the VM (on a machine it can, and stops). Runs that disagree show it:
 `explore --repeat 2` lists them as `nondeterministic`.
 
@@ -161,3 +168,95 @@ memory its guest touches, but `explore` counts on the whole of `--memory`
 and 256 MiB more for each run at once, within the memory limit of the
 container it is in, and starts fewer runs at once if that does not fit. A
 guest given no more memory than it needs lets more run at once.
+
+### On KubeVirt
+
+What the cluster must have: nodes with a CPU seedvm supports, whose KVM runs
+nested guests and has its PMU support on (above; both are settings of the
+node, not of the VM), and for the manifest below the Containerized Data
+Importer, which makes the root disk. `seedvm doctor` in the VM says what is
+missing. The manifest was run on KubeVirt 1.9.1.
+
+```yaml
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: seedvm
+spec:
+  runStrategy: Always
+  dataVolumeTemplates:
+    - metadata:
+        name: seedvm-root
+      spec:
+        source:
+          registry:
+            url: docker://quay.io/containerdisks/ubuntu:24.04
+        storage:
+          resources:
+            requests:
+              storage: 20Gi
+  template:
+    spec:
+      domain:
+        cpu:
+          model: host-passthrough
+          cores: 4
+        memory:
+          guest: 8Gi
+        devices:
+          disks:
+            - name: root
+              disk:
+                bus: virtio
+            - name: cloud-init
+              disk:
+                bus: virtio
+          interfaces:
+            - name: default
+              masquerade: {}
+      networks:
+        - name: default
+          pod: {}
+      volumes:
+        - name: root
+          dataVolume:
+            name: seedvm-root
+        - name: cloud-init
+          cloudInitNoCloud:
+            userData: |
+              #cloud-config
+              ssh_authorized_keys:
+                - YOUR_SSH_PUBLIC_KEY
+              packages: [jq]
+              write_files:
+                - path: /etc/sysctl.d/60-seedvm.conf
+                  content: |
+                    kernel.perf_event_paranoid=1
+              runcmd:
+                - sysctl -p /etc/sysctl.d/60-seedvm.conf
+                - usermod -aG kvm ubuntu
+```
+
+The test scripts pin their runs to CPU 2, so the VM needs three CPUs or more.
+With less memory `explore` runs fewer guests at once; 4 GiB is enough for one
+of the largest the scripts start. seedvm is built elsewhere and copied in, so
+the VM's glibc must be 2.39 or later: Ubuntu 24.04 has it, RHEL 9 and its kin
+do not.
+
+`virtctl` (of the cluster's version) reaches the VM without an address of its
+own. In `~/.ssh/config`, with the VM's namespace:
+
+    Host seedvm-vm
+        User ubuntu
+        StrictHostKeyChecking accept-new
+        ProxyCommand virtctl port-forward --stdio=true vm/seedvm/NAMESPACE 22
+
+Then, with the VMM, the guest and the root image built here (see
+[the quick start](../README.md#quick-start), and `rootfs/build.sh`):
+
+    ssh seedvm-vm cloud-init status --wait    # the packages and settings above are in place
+    scripts/remote.sh seedvm-vm quick         # the doctor, and one seed here and there
+    scripts/remote.sh seedvm-vm               # the acceptance scripts there too
+
+`quick` does without the root image. The verdicts are in
+`out/remote/report.txt`. For the soak, see [Tests](internals.md#tests).

@@ -34,7 +34,7 @@ loopback, or between the nodes a run can have.
 
 ## Requirements
 
-- An Intel CPU, Skylake or later, and `/dev/kvm`. A VM with nested
+- An Intel CPU, Broadwell or later, and `/dev/kvm`. A VM with nested
   virtualization works too; AMD is not supported yet.
 - `sudo sysctl -w kernel.perf_event_paranoid=1`. Nothing else needs root.
 - To build: rustup, gcc, make, flex, bison, bc, libelf headers, binutils, curl
@@ -79,7 +79,7 @@ Run a failing seed again. It fails the same way every time:
   [debugging a run](docs/finding-bugs.md#debugging-a-run),
   [cutting the power](docs/finding-bugs.md#cutting-the-power).
 - [Hosts](docs/hosts.md): supported CPUs, `seedvm doctor`, the CPU the guest
-  sees, running in a VM.
+  sees, running in a VM, on KubeVirt for one.
 - [Internals](docs/internals.md): how it works, the guest kernel, the tests,
   [limitations](docs/internals.md#limitations).
 - [qarax under seedvm](consumers/qarax/README.md): a whole project's test suite,

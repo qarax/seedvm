@@ -96,7 +96,7 @@ pub fn kvm_capabilities(kvm: &Kvm) -> Result<(), Problem> {
             match hypervisor() {
                 // A named CPU model offers less than the host has.
                 Some(_) => HOST_CPU.to_string(),
-                None => "run on an Intel processor from Skylake on".to_string(),
+                None => "run on an Intel processor from Broadwell on".to_string(),
             },
         ));
     }
@@ -166,8 +166,8 @@ fn cpu(run_on: usize) -> Outcome {
         None => processor.to_string(),
     };
     if processor.cores().is_none() {
-        let supported = "an Intel CPU with a Skylake core or a later one (Core from Skylake to Panther Lake, Xeon \
-                         from Skylake-SP to Granite Rapids); AMD is not supported yet";
+        let supported = "an Intel CPU with a Broadwell core or a later one (Core from Broadwell to Panther Lake, \
+                         Xeon from Broadwell (E5 and E7 v4, D-1500) to Granite Rapids); AMD is not supported yet";
         return Err(problem(
             format!("this CPU ({found}) is not one seedvm supports"),
             match hypervisor {

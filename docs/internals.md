@@ -99,6 +99,16 @@ acceptance scripts there, resumes each machine's snapshot on the other, and
 removes its copy again (`quick` as a second argument skips the acceptance
 scripts).
 
+The soak can run on HOST too, from a copy that stays there. HOST needs jq,
+`/dev/kvm` writable and `kernel.perf_event_paranoid` at 1 (`remote.sh` sees
+to the last two):
+
+    tar -czf - target/release/seedvm out/vmlinux out/initramfs.cpio scripts |
+        ssh HOST 'mkdir -p seedvm && tar -C seedvm -xzf -'
+    ssh HOST 'cd seedvm && setsid -f scripts/soak.sh >soak.log 2>&1 </dev/null'
+
+Its verdict is the last line of `seedvm/out/soak/report.txt` there.
+
 Run `scripts/check.sh` after every change; it takes about six minutes on a
 six-core laptop. Run the three scripts at their defaults (about 25 minutes)
 and the soak before a release, and after a change to the VMM's run loop, the
@@ -116,7 +126,8 @@ hours.
 
 ## Limitations
 
-- One vCPU, Intel only, and two CPUs tested (an i7-8750H and a Xeon 8488C).
+- One vCPU, Intel only, and four CPUs tested (see
+  [Requirements](hosts.md#requirements)).
 - The guest must run the patched kernel.
 - No network device: programs in the guest talk over loopback and between the
   nodes of a run (`--nodes`), never to the outside. The network between nodes

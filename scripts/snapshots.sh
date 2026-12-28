@@ -14,12 +14,12 @@
 #      and FPU/AVX state live across preemptions.
 #   2. The straight run takes the five snapshots and runs on to power-off.
 #      Snapshot stops leave no trace, so it must match the reference run in
-#      everything (trace, exits, console, branch and instruction counts,
-#      memory).
+#      everything (trace, exits, console, branch count, memory). The
+#      instruction counts, which a CPU may get wrong, are reported.
 #   3. RESUMES fresh resumes of each snapshot, and PERTURBED more while a busy
 #      loop shares the core and the VMM is stopped and continued, must each end
-#      exactly as the straight run did (trace, exits, branches, instructions,
-#      memory) with exactly the console output it had left.
+#      exactly as the straight run did (trace, exits, branches, memory) with
+#      exactly the console output it had left.
 #   4. A chain: resuming the first snapshot with the later points as its own
 #      snapshot points takes them again; they must be byte-identical to the
 #      straight run's, and resuming one of them must end as the straight run
@@ -81,8 +81,8 @@ same "trace" trace "$out/invisible.tsv"
 same "exit count" exits "$out/invisible.tsv"
 same "console output" serial "$out/invisible.tsv"
 same "branch count" branches "$out/invisible.tsv"
-same "instruction count" instructions "$out/invisible.tsv"
 same "memory hash" memory "$out/invisible.tsv"
+spread "instruction count" instructions "$out/invisible.tsv"
 # Each snapshot in the result: taken at branch B in T ms, A ms after start;
 # the boot reached B after A ms less the time the earlier snapshots took.
 while read -r b took cold; do

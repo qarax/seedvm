@@ -611,7 +611,6 @@ struct Idle {
 impl World {
     /// Everything of the run but the guest's memory, where it is now.
     fn state(&mut self, vcpu: &VcpuFd, counters: &mut GuestCounters) -> Result<snapshot::State> {
-        self.counts.instructions = counters.instructions()?;
         self.idle.ran |= counters.programs_ran()?;
         let overlay = self.machine.block.as_ref().map(|b| {
             let mut e = Enc::default();
@@ -625,7 +624,6 @@ impl World {
         let mut e = Enc::default();
         e.u64(self.seed);
         e.u64(self.counts.branches);
-        e.u64(self.counts.instructions);
         e.u64(self.clock.skipped());
         self.machine.encode(&mut e);
         self.schedule.encode(&mut e);
@@ -641,7 +639,7 @@ impl World {
     fn decode(bytes: &[u8], disk: Option<Disk>, outputs: machine::Outputs) -> Result<Self> {
         let mut d = Dec::new(bytes);
         let seed = d.u64()?;
-        let counts = Counts { branches: d.u64()?, instructions: d.u64()? };
+        let counts = Counts { branches: d.u64()?, instructions: 0 };
         let clock = VirtualClock::with_skipped(d.u64()?);
         let machine = Machine::decode(&mut d, disk, outputs)?;
         let (schedule, trace) = (Schedule::decode(&mut d)?, Trace::decode(&mut d)?);
@@ -932,7 +930,7 @@ impl Running {
             place: Place::Seen,
             injecting: injecting(&vm.vcpu)?,
             stepper: Stepper::new(world.entry_points),
-            counters: GuestCounters::open(world.counts, cpu)?,
+            counters: GuestCounters::open(world.counts.branches, cpu)?,
             traps: Vec::new(),
             explain,
             stats: StopStats::default(),
@@ -982,7 +980,7 @@ impl Running {
         if let (Some(block), Some(overlay)) = (&mut self.world.machine.block, &kept.state.overlay) {
             block.disk.decode_overlay(&mut overlay.as_slice())?;
         }
-        self.counters.rebase(self.world.counts)?;
+        self.counters.rebase(self.world.counts.branches)?;
         self.stepper = Stepper::new(self.world.entry_points);
         self.regs = self.vm.vcpu.get_regs().context("KVM_GET_REGS")?;
         self.place = Place::Seen;
