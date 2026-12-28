@@ -80,10 +80,13 @@ size), and `stdout` and `stderr` (where the command's went, and their sizes;
 `from` is how much of each the run had written before a resume began);
 `snapshots` (what this invocation saved: each one's `path`, the `branch` it
 was taken at, `ms` it took, `state_bytes` and `at_ms` after start); `faults`
-(those this invocation injected: each one's `fault`, `stall` or `pause`, the
-`branch` and virtual time it came at, and how many `ns` it lasts; for a pause
-the `steps` from there to the instruction it landed on, and the thread it
-`held`, `null` if it found none); `explain` (with `--explain`, see
+(those this invocation injected: each one's `fault`, `stall`, `pause` or
+`partition`, the `branch` and virtual time it came at, and how many `ns` it
+lasts; for a pause the `steps` from there to the instruction it landed on,
+and the thread it `held`, `null` if it found none; for a partition its two
+`sides` and the frames `lost` to it); `net` (the `nodes` of the run, the
+`frames` that went from one to another and how many were `lost`, see
+[Partitioning the network](finding-bugs.md#partitioning-the-network)); `explain` (with `--explain`, see
 [Pinpointing a failure](finding-bugs.md#pinpointing-a-failure)); and the statistics above. When seedvm fails once it has read its options, `--result`
 gets `{"verdict":"error","exit_code":2,"error":"..."}`; a usage error is
 only reported on stderr.
@@ -117,7 +120,8 @@ reports how it ended, and powers off:
         -- sh /seedvm/workloads/postgres.sh
 
 The image's workloads (`rootfs/files/seedvm/workloads/`) are `sqlite`,
-`postgres` (pgbench), `etcd` (a three-member cluster) and `python`. The
+`postgres` (pgbench), `etcd` (a three-member cluster), `etcd-nodes` (the
+cluster with a member on each of three nodes, for `--nodes 3`) and `python`. The
 command reaches the guest through the VMM, not the kernel command line, so
 any arguments work; it is part of the run, and a snapshot carries it. The
 result gains `disk.flushed` and `disk.unflushed`, the blocks the guest
@@ -184,7 +188,7 @@ working directory and its user:
 
 A command after `--` replaces both the image's entrypoint and command (unlike
 `docker run`, which keeps the entrypoint), and `--env` and `--workdir`
-override the image's. A run has no network, so the image must hold
+override the image's. A run has no network to the outside, so the image must hold
 everything the command needs. Layers compressed with zstd are not read yet.
 
 ## Options
@@ -209,8 +213,10 @@ everything the command needs. Layers compressed with zstd are not read yet.
 | `--timer-slack DURATION` | How late a timer interrupt may come, in virtual time (default 1 ms, at most 1 s). 0 makes every timer deadline an exact stop. Part of the run: a resume continues with its snapshot's. |
 | `--snapshot-at B,...` | Stop at these branch counts (on run or resume: a snapshot carries none); given more than once, at all of them. |
 | `--snapshots DIR` | Save a snapshot at each of those stops, in `DIR/<branch count>`. |
+| `--nodes N` | Give the command N nodes (1 to 15), each with a network of its own and the address 10.0.0.N, and `/run/seedvm/node N COMMAND` to run a program in one (see [Partitioning the network](finding-bugs.md#partitioning-the-network)). Part of the run: a resume continues with its snapshot's. |
 | `--stalls SEED:GAP:MAX` | Inject stalls about every `GAP` branches, each up to `MAX` (a DURATION) of virtual time, chosen by `SEED`. |
 | `--pauses SEED:GAP:MAX` | Likewise pauses: each holds the thread that is running then, for up to `MAX` (at most 4.29 s), while the others run. |
+| `--partitions SEED:GAP:MAX` | Likewise partitions: each splits the nodes in two for up to `MAX`, and what one side sends the other is lost (needs `--nodes` 2 or more). |
 | `--faults-until BRANCH` | No fault comes after this branch count. Up to there the run is the one it is without this option. |
 | `--explain BRANCH` | Report what the other threads did to the held one's memory during the pause at this branch count (see [Pinpointing a failure](finding-bugs.md#pinpointing-a-failure)). |
 | `--disk-log FILE` | Log every block the guest writes, every flush, and what the command prints, in order (on run only). The guest cannot tell. |

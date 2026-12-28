@@ -20,15 +20,18 @@ pub enum Fault {
     Stall,
     /// One thread stops where it is, and the others run on (pause.rs).
     Pause,
+    /// The network between the nodes splits in two (net.rs).
+    Partition,
 }
 
 impl Fault {
-    pub const ALL: [Fault; 2] = [Fault::Stall, Fault::Pause];
+    pub const ALL: [Fault; 3] = [Fault::Stall, Fault::Pause, Fault::Partition];
 
     pub fn name(self) -> &'static str {
         match self {
             Fault::Stall => "stall",
             Fault::Pause => "pause",
+            Fault::Partition => "partition",
         }
     }
 
@@ -36,17 +39,18 @@ impl Fault {
     /// guest in 32 bits.
     pub fn longest(self) -> u64 {
         match self {
-            Fault::Stall => u64::MAX,
+            Fault::Stall | Fault::Partition => u64::MAX,
             Fault::Pause => u32::MAX.into(),
         }
     }
 
     /// The generator of this fault's plan with `seed`: another for each fault,
-    /// or a stall and a pause with one seed would always come together.
+    /// or two faults with one seed would always come together.
     fn rng(self, seed: u64) -> Rng {
         match self {
             Fault::Stall => Rng::new(seed),
             Fault::Pause => Rng::new(seed ^ u64::from_le_bytes(*b"seedpaus")),
+            Fault::Partition => Rng::new(seed ^ u64::from_le_bytes(*b"seedpart")),
         }
     }
 }
@@ -71,6 +75,11 @@ pub enum Due {
     Pause {
         ns: u64,
         steps: u64,
+    },
+    /// And what chooses its two sides (net.rs).
+    Partition {
+        ns: u64,
+        pick: u64,
     },
     Snapshot,
 }
@@ -175,6 +184,11 @@ impl Schedule {
         self.faults.push(Faults { fault, generator, max_ns: plan.max_ns, until: u64::MAX });
     }
 
+    /// Whether the run has a plan for this kind of fault.
+    pub fn plans(&self, fault: Fault) -> bool {
+        self.faults.iter().any(|f| f.fault == fault)
+    }
+
     /// No fault comes after branch count `until`. Up to there the run is the
     /// one it would have been: a stop that does nothing is invisible.
     pub fn end_faults(&mut self, until: u64) {
@@ -210,6 +224,7 @@ impl Schedule {
                     let due = match fault {
                         Fault::Stall => Due::Stall(ns),
                         Fault::Pause => Due::Pause { ns, steps: steps(faults.generator.rng.next_u64()) },
+                        Fault::Partition => Due::Partition { ns, pick: faults.generator.rng.next_u64() },
                     };
                     let next = faults.generator.after(at);
                     if next <= faults.until {
@@ -291,7 +306,7 @@ mod tests {
         FaultPlan { seed, mean_gap: 500, max_ns: 1_000_000 }
     }
 
-    /// Probes, stalls and pauses, the two faults with one seed.
+    /// Probes and every fault, the faults with one seed.
     fn busy() -> Schedule {
         let mut s = Schedule::new(Rng::new(7), Some(100));
         for fault in Fault::ALL {
@@ -306,6 +321,7 @@ mod tests {
         due.filter_map(|(at, d)| match d {
             Due::Stall(ns) => Some((at, Fault::Stall, ns)),
             Due::Pause { ns, .. } => Some((at, Fault::Pause, ns)),
+            Due::Partition { ns, .. } => Some((at, Fault::Partition, ns)),
             Due::Probe | Due::Snapshot => None,
         })
         .collect()
@@ -359,9 +375,13 @@ mod tests {
         let faults = faults(&stops);
         assert!(faults.iter().all(|(_, _, ns)| (1..=1_000_000).contains(ns)));
         let of = |fault| faults.iter().filter(|f| f.1 == fault).map(|f| f.0).collect::<Vec<_>>();
-        let (stalls, pauses) = (of(Fault::Stall), of(Fault::Pause));
-        assert!(!stalls.is_empty() && !pauses.is_empty());
-        assert!(stalls.iter().all(|at| !pauses.contains(at)), "one seed gives each fault its own points");
+        let [stalls, pauses, partitions] = Fault::ALL.map(of);
+        assert!(!stalls.is_empty() && !pauses.is_empty() && !partitions.is_empty());
+        let shared = |a: &[u64], b: &[u64]| a.iter().any(|at| b.contains(at));
+        assert!(
+            !shared(&stalls, &pauses) && !shared(&stalls, &partitions) && !shared(&pauses, &partitions),
+            "one seed gives each fault its own points"
+        );
     }
 
     #[test]
@@ -390,7 +410,9 @@ mod tests {
 
     #[test]
     fn replacing_one_faults_plan_changes_nothing_else() {
+        assert!(!Schedule::new(Rng::new(7), Some(100)).plans(Fault::Stall));
         let mut other = busy();
+        assert!(other.plans(Fault::Stall));
         other.replace_faults(Fault::Stall, plan(4), 0);
         let (a, b) = (walk(busy(), 20_000), walk(other, 20_000));
         let probes = |w: &[(u64, bool, Vec<Due>)]| {

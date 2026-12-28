@@ -1,10 +1,12 @@
 //! What a run asks the guest init to run: a command, its environment, working
-//! directory and standard input (the guest side is kernel patch 0009 and the init's
-//! command.rs). It belongs to the run: a snapshot carries it.
+//! directory and standard input, and how many nodes to make for it (the guest
+//! side is kernel patch 0009 and the init's command.rs). It belongs to the
+//! run: a snapshot carries it.
 
 use anyhow::{Result, bail};
 
 use crate::codec::{Dec, Enc};
+use crate::net::MAX_NODES;
 use crate::report::Json;
 
 /// The PATH a command gets when nothing gives one (the same as docker's).
@@ -27,6 +29,9 @@ pub struct Command {
     pub user: Option<(u32, u32)>,
     /// What it reads from its standard input.
     pub stdin: Vec<u8>,
+    /// How many nodes it finds, each with a network stack of its own on one
+    /// network (net.rs); 0: it has the guest's loopback only.
+    pub nodes: u8,
 }
 
 /// DEFAULT_ENV as `KEY=VALUE` entries.
@@ -65,7 +70,15 @@ impl Command {
             }
         }
         let env = merged.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
-        Command { argv, env, workdir, user, stdin: Vec::new() }.checked()
+        Command { argv, env, workdir, user, stdin: Vec::new(), nodes: 0 }.checked()
+    }
+
+    /// The command with `nodes` nodes to run its programs in.
+    pub fn with_nodes(self, nodes: u8) -> Result<Self> {
+        if !(1..=MAX_NODES).contains(&nodes) {
+            bail!("a run has from 1 to {MAX_NODES} nodes, not {nodes}");
+        }
+        Ok(Command { nodes, ..self })
     }
 
     /// The command with `stdin` to read.
@@ -81,13 +94,15 @@ impl Command {
     }
 
     /// What the guest reads from /proc/seedvm-run: records `KIND=VALUE`,
-    /// each ended by a NUL, and last the standard input, if there is any, as
-    /// `stdin=` and everything after it.
+    /// each ended by a NUL (`nodes` only if there are any), and last the
+    /// standard input, if there is any, as `stdin=` and everything after it.
     pub fn description(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let records = self.argv.iter().map(|a| ("arg", a)).chain(self.env.iter().map(|e| ("env", e)));
         let user = self.user.map(|(uid, gid)| format!("{uid}:{gid}"));
-        for (kind, value) in records.chain([("workdir", &self.workdir)]).chain(user.iter().map(|u| ("user", u))) {
+        let nodes = (self.nodes > 0).then(|| self.nodes.to_string());
+        let optional = user.iter().map(|u| ("user", u)).chain(nodes.iter().map(|n| ("nodes", n)));
+        for (kind, value) in records.chain([("workdir", &self.workdir)]).chain(optional) {
             out.extend_from_slice(kind.as_bytes());
             out.push(b'=');
             out.extend_from_slice(value.as_bytes());
@@ -113,6 +128,7 @@ impl Command {
                 }),
             ),
             ("stdin_bytes", Json::Num(self.stdin.len() as u64)),
+            ("nodes", Json::Num(self.nodes.into())),
         ])
     }
 
@@ -126,6 +142,7 @@ impl Command {
         e.bytes(self.workdir.as_bytes());
         e.opt_u64(self.user.map(|(uid, gid)| u64::from(uid) << 32 | u64::from(gid)));
         e.bytes(&self.stdin);
+        e.u8(self.nodes);
     }
 
     pub fn decode(d: &mut Dec) -> Result<Self> {
@@ -134,7 +151,7 @@ impl Command {
         let (argv, env) = (list(d)?, list(d)?);
         let workdir = String::from_utf8(d.bytes()?.to_vec())?;
         let user = d.opt_u64()?.map(|v| ((v >> 32) as u32, v as u32));
-        Ok(Command { argv, env, workdir, user, stdin: d.bytes()?.to_vec() })
+        Ok(Command { argv, env, workdir, user, stdin: d.bytes()?.to_vec(), nodes: d.u8()? })
     }
 }
 
@@ -159,11 +176,15 @@ mod tests {
             workdir: "/w".into(),
             user: Some((65532, 7)),
             stdin: Vec::new(),
+            nodes: 0,
         };
         let records = b"arg=sh\0arg=-c\0arg=echo hi\0env=A=1\0workdir=/w\0user=65532:7\0";
         assert_eq!(c.description(), records);
         let c = c.with_stdin(b"a\0b".to_vec()).unwrap();
         assert_eq!(c.description(), [records.as_slice(), b"stdin=a\0b"].concat());
+        let nodes = c.clone().with_nodes(3).unwrap();
+        assert_eq!(nodes.description(), [records.as_slice(), b"nodes=3\0stdin=a\0b"].concat());
+        assert!(c.clone().with_nodes(0).is_err() && c.clone().with_nodes(16).is_err());
         assert!(c.with_stdin(vec![0; MAX_DESCRIPTION]).is_err());
     }
 
@@ -182,6 +203,7 @@ mod tests {
         let c =
             Command::new(vec!["sh".into(), "x y".into()], &default_env(), &["A=1".into()], "/srv".into(), Some((1, 2)))
                 .and_then(|c| c.with_stdin(vec![0, 255]))
+                .and_then(|c| c.with_nodes(15))
                 .unwrap();
         let mut e = Enc::default();
         c.encode(&mut e);

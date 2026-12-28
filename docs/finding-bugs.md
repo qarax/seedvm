@@ -69,9 +69,10 @@ explore branches on stall seeds instead, each run a resume:
     target/release/seedvm explore --snapshot out/snaps/120000000 --kernel out/vmlinux \
         --stall-seeds 1..64 --stall-gap 5000000 --stall-max 3ms --out out/branches >out/branches.json
 
-(`--stall-seeds` with a `--seed` does the same from a boot, and
-`--pause-seeds`, `--pause-gap` and `--pause-max` do it with pauses.) A
-snapshot is
+(`--stall-seeds` with a `--seed` does the same from a boot;
+`--pause-seeds`, `--pause-gap` and `--pause-max` do it with pauses, and
+`--partition-seeds`, `--partition-gap` and `--partition-max` with
+partitions.) A snapshot is
 only read: explore saves no snapshots and no memory dumps (`--snapshot-at`,
 `--snapshots` and `--memory-dump` are refused), so no run reads a snapshot
 that another is writing; reproduce a run with `seedvm run` to get those.
@@ -84,7 +85,7 @@ What explore prints on stdout is one JSON document:
 - `groups`: the runs by outcome (verdict and status), failures first, each with
   its seeds and `reproduce`, the `seedvm run` (or `resume`) command line that
   reproduces the run of its first seed.
-- `runs`: for each run its `name`, `seed` (or `stall_seed`, `pause_seed`) and `repeat`; the
+- `runs`: for each run its `name`, `seed` (or `stall_seed`, `pause_seed`, `partition_seed`) and `repeat`; the
   `cpu`, `verdict`, `exit_code`, `status`, `trace`, `vtime_ns` and `wall_ms`;
   the `error` of a run that failed to run; `reproduce`; and the files under
   `out` with its `result` (the JSON `run --result` writes), the command's
@@ -147,12 +148,12 @@ disk, it takes as long as reading the pages it stores.
 
 Some races have a window of a few instructions, and no boot seed is likely to
 switch threads inside it. Pauses find them: `examples/flaky.py narrow` passes
-under each of the seeds 1 to 96, and with pauses it fails under 6 of the first
+under each of the seeds 1 to 96, and with pauses it fails under 5 of the first
 32:
 
     flaky=$(cat examples/flaky.py)
     target/release/seedvm explore --seeds 1..32 --memory 512 --disk out/rootfs.ext4 \
-        --pauses 1:1000000:5ms --out out/narrow -- python3 -c "$flaky" narrow >out/narrow.json
+        --pauses 4:1000000:5ms --out out/narrow -- python3 -c "$flaky" narrow >out/narrow.json
 
 A failing run has many pauses (this one about a hundred), and nearly all of
 them do not matter. `seedvm pinpoint` takes the options of a run that fails
@@ -160,7 +161,7 @@ them do not matter. `seedvm pinpoint` takes the options of a run that fails
 
     seed=$(jq 'first(.runs[] | select(.verdict == "failed")).seed' out/narrow.json)
     target/release/seedvm pinpoint --seed $seed --memory 512 --disk out/rootfs.ext4 \
-        --pauses 1:1000000:5ms --out out/pinpoint -- python3 -c "$flaky" narrow >out/pinpoint.json
+        --pauses 4:1000000:5ms --out out/pinpoint -- python3 -c "$flaky" narrow >out/pinpoint.json
 
 It ends the run's faults ever closer around the one that decides. Without the
 faults after a point a run is still the same run up to there, so it ends with
@@ -171,8 +172,8 @@ binary digits, or fewer, since each tries as many points at once as there are
 shortly before it until shortly after, which the guest cannot tell, and
 compares what the programs did to memory. What it prints is one JSON document:
 
-- `decides`: the fault, as in a run's `faults` (two, if a stall and a pause
-  come at one branch count).
+- `decides`: the fault, as in a run's `faults` (more than one, if faults of
+  different kinds come at one branch count).
 - `explain`: the `conflicts` between the held thread and the others, the
   likeliest first, at most ten of those `found`. Each has a `kind`, the
   `memory` it is over, and the accesses, each with its instruction and where
@@ -207,6 +208,86 @@ The exit code is 0 when a fault decides, 1 when the run fails without any
 an error, such as a run that succeeds. `run` and `resume` explain a pause of
 their own with `--explain BRANCH`.
 
+## Partitioning the network
+
+A run can have several nodes, and the network between them can fail.
+`--nodes 3` gives the command three: each has a network of its own (a
+network namespace, with its own loopback and ports) and an address, 10.0.0.1
+to 10.0.0.3, on the one network that joins them. The nodes share everything
+else: the files, the processes, the clock. The command starts outside them,
+at 10.0.0.254, from where it reaches them all, and puts a program in a node
+with `/run/seedvm/node`:
+
+    target/release/seedvm run --seed 1 --disk out/rootfs.ext4 --nodes 3 -- sh -c '
+        /run/seedvm/node 1 nc -l -p 7000 &
+        sleep 0.1
+        echo hello | /run/seedvm/node 2 nc 10.0.0.1 7000'
+
+A node is also `/run/netns/nodeN`, for `nsenter --net=` and for a program
+that moves itself (`setns`).
+
+`--partitions SEED:GAP:MAX` splits the nodes in two, about every `GAP`
+branches and for up to `MAX` of virtual time each. The seed chooses the
+moment, the length and the two sides, any of the ways to divide the nodes
+being as likely as another. While a partition lasts, what a node on one side
+sends to a node on the other is lost; the nodes of one side still hear each
+other, and the command, outside, still reaches every node. A partition that
+comes while another lasts takes its place, and one that no frame runs into
+leaves the run as it is without it.
+
+`examples/lock.py` is a lock that this breaks. A server on node 1 lends the
+lock for 50 ms at a time, and workers on nodes 2 and 3 add to a counter under
+it, asking to keep it as they go. A worker the network cuts off from the
+server is not answered, so the server lends the lock to the other one, and a
+worker that goes on regardless (`hopeful`) writes over what the other
+added. It never fails without partitions, and with them it does under
+3 of the first 16 seeds:
+
+    lock=$(cat examples/lock.py)
+    target/release/seedvm explore --seed 1 --memory 512 --disk out/rootfs.ext4 --nodes 3 \
+        --partition-seeds 1..16 --partition-gap 2000000 --partition-max 200ms \
+        --out out/lock -- python3 -c "$lock" hopeful >out/lock.json
+    jq -c '.counts, (.groups[] | {verdict, status, seeds})' out/lock.json
+
+A failing run has some thirty partitions, and `seedvm pinpoint` finds the
+one that decides:
+
+    seed=$(jq 'first(.runs[] | select(.verdict == "failed")).partition_seed' out/lock.json)
+    target/release/seedvm pinpoint --seed 1 --memory 512 --disk out/rootfs.ext4 --nodes 3 \
+        --partitions $seed:2000000:200ms --out out/lock-pinpoint \
+        -- python3 -c "$lock" hopeful >out/lock-pinpoint.json
+    jq -c '.decides[]' out/lock-pinpoint.json
+
+    {"branch":49172509,"fault":"partition","lost":[{"frames":13,"from":2,"to":1}],"ns":173935061,"sides":[[1,3],[2]],"vtime_ns":1322643358}
+
+Node 2 was cut off from the other two for 174 ms. Its worker asked thirteen
+times to keep the lock and was not heard, the server lent the lock to the
+worker on node 3, and the two added to the counter at once. (`lock.py
+careful`, whose worker gives its work up when it has not been answered for a
+while, loses nothing under any of the seeds.)
+
+In a run's result, a partition among the `faults` has its two `sides` and
+the frames `lost` to it, by the node they came from and the one they were
+for, and `net` has the number of `nodes`, the `frames` that went from one
+node to another, and how many of them were `lost`.
+
+Like every fault's, a partition's gap is in branches, and a guest that waits
+makes few: partitions come where the nodes are at work, not at even
+intervals of time. Programs that take long to start get most of them before
+they have said a word to each other, so take a snapshot once they are up and
+search partition seeds from there, as with the lease above. The network is
+IPv4, and only what the nodes say to each other is lost: ARP passes a
+partition, as a network that has been up for a while has no need of it.
+Nothing goes to or comes from outside the guest.
+
+The root image's `etcd-nodes` workload is etcd with a member on each of three
+nodes. Under partitions the cluster loses and elects leaders over and over,
+and the workload succeeds only if every write it was told was made is there
+at the end, read back through each member:
+
+    target/release/seedvm run --seed 1 --memory 1536 --disk out/rootfs.ext4 --nodes 3 \
+        --partitions 1:20000000:3s -- sh /seedvm/workloads/etcd-nodes.sh
+
 ## Debugging a run
 
 `seedvm gdb` takes the options of a run, or with `--snapshot` those of a
@@ -226,23 +307,23 @@ last write to the total:
 
     (gdb) break work if seen < done[0] + done[1]
     (gdb) continue
-    Thread 2 "race" hit Breakpoint 1, work (seen=76095, turn=turn@entry=76095) at examples/race.c:21
+    Thread 2 "race" hit Breakpoint 1, work (seen=75275, turn=turn@entry=75275) at examples/race.c:21
     (gdb) delete
     (gdb) watch total
     (gdb) reverse-continue
     Thread 2 "race" hit Hardware watchpoint 2: total
-    Old value = 76095
-    New value = 90893
+    Old value = 75275
+    New value = 90042
     30			total = work(seen, turn);
     (gdb) reverse-continue
-    [Switching to thread 3 (Thread 22.24)]
+    [Switching to thread 3 (Thread 23.25)]
     Thread 3 "race" hit Hardware watchpoint 2: total
-    Old value = 90893
-    New value = 90892
+    Old value = 90042
+    New value = 90041
 
-(Going back, the old value is the one after the write.) Thread 2 writes 76095
-over 90893: it had read the total, was preempted in `work`, and thread 3 added
-14799 meanwhile. All of it takes gdb a few seconds, the boot included.
+(Going back, the old value is the one after the write.) Thread 2 writes 75275
+over 90042: it had read the total, was preempted in `work`, and thread 3 added
+14768 meanwhile. All of it takes gdb a few seconds, the boot included.
 
 It shows one program of the run, the first that init started unless `--pid`
 names another, from its first instruction to its last. `--at BRANCH` begins at a

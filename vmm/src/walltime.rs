@@ -30,6 +30,8 @@ pub enum ExitClass {
     Run,
     /// Taking a pause, reporting that it is over.
     Pause,
+    /// A frame asking whether it passes from one node to another.
+    Net,
     /// The disk's virtio-mmio registers.
     Virtio,
     Hlt,
@@ -38,7 +40,7 @@ pub enum ExitClass {
     Msr,
 }
 
-const CLASSES: [(ExitClass, &str); 13] = [
+const CLASSES: [(ExitClass, &str); 14] = [
     (ExitClass::Clock, "clock"),
     (ExitClass::Timer, "timer"),
     (ExitClass::Pic, "pic"),
@@ -48,6 +50,7 @@ const CLASSES: [(ExitClass, &str); 13] = [
     (ExitClass::PowerOff, "power_off"),
     (ExitClass::Run, "run"),
     (ExitClass::Pause, "pause"),
+    (ExitClass::Net, "net"),
     (ExitClass::Virtio, "virtio"),
     (ExitClass::Hlt, "hlt"),
     (ExitClass::Window, "window"),
