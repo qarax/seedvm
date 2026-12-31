@@ -18,7 +18,8 @@
 #      from each other and from seed 1.
 #   C. PERTURBED boots with seed 1 while a busy loop shares the vCPU's core
 #      and the VMM is stopped and continued every few milliseconds (each stop
-#      makes KVM_RUN return EINTR): results must equal A's.
+#      makes KVM_RUN return EINTR): results must equal A's. The log of a boot
+#      that disagrees is kept.
 #   D. Memory: if A's memory hashes disagree, dump two disagreeing runs and
 #      list the pages that differ.
 #   E. The per-exit logs of two seed-1 boots must be identical, and the
@@ -105,7 +106,7 @@ fi
 table_c=$out/c.tsv
 start_hog
 for i in $(seq 1 "$perturbed"); do
-	perturbed_boot "c$i" 1 "${workload[@]}"
+	perturbed_boot "c$i" 1 --log "$out/c$i.log" "${workload[@]}"
 	row "c$i" >>"$table_c"
 done
 stop_hog
@@ -120,6 +121,9 @@ spread "instruction count, C" instructions "$table_c"
 spread "memory hash, A and C" memory "$out/ac.tsv"
 spread "host-caused exits, C" host_exits "$table_c"
 spread "wall time (ms), C" wall.total_ms "$table_c"
+for i in $(seq 1 "$perturbed"); do
+	settle_log "c$i" a1 1 "${workload[@]}"
+done
 
 # D.
 say ""
