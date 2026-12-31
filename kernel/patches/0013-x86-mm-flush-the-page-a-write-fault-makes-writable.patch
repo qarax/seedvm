@@ -1,0 +1,35 @@
+x86/mm: flush the page a write fault makes writable
+
+A write to a write-protected page that needs no copy (after a fork whose
+child has ended, say) faults, and the fault makes the page writable without
+flushing its TLB entry: x86 drops the entry as it raises the fault, and where
+the CPU has the write-protected translation back before the page table
+changes, the write only faults once more, which Linux accepts. seedvm cannot:
+the second fault runs about 100 conditional branches, which virtual time
+counts, so the rest of the run differs. It was seen on a Granite Rapids VM in
+one run of about 500, in a write by the kernel. Flush the page, so that the
+write cannot find the old translation.
+
+Transparent huge pages are off, so ptep_set_access_flags is the only place
+that loosens a user page's protection without a flush (mprotect flushes,
+pte_flags_need_flush).
+
+--- a/arch/x86/mm/pgtable.c
++++ b/arch/x86/mm/pgtable.c
+@@ -394,8 +394,15 @@
+ {
+ 	int changed = !pte_same(*ptep, entry);
+ 
+-	if (changed && dirty)
++	if (changed && dirty) {
+ 		set_pte(ptep, entry);
++		/*
++		 * seedvm: a stale write-protected translation would make the
++		 * write fault again, at the whim of the CPU, and the branches
++		 * of that fault would move virtual time.
++		 */
++		flush_tlb_page(vma, address);
++	}
+ 
+ 	return changed;
+ }

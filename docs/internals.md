@@ -61,7 +61,7 @@
 ## Guest kernel
 
 Linux 6.16.9 with a minimal single-CPU configuration (`kernel/seedvm.config`,
-which also says why each option is there) and twelve patches:
+which also says why each option is there) and thirteen patches:
 
 | Patch | What it does |
 |---|---|
@@ -77,6 +77,7 @@ which also says why each option is there) and twelve patches:
 | 0010 | The command's standard output and error go to the VMM a buffer per exit, apart from the console. |
 | 0011 | The VMM can hold one thread for a while, and finds in a table where the kernel keeps what it needs to name it, and to show a program to a debugger. |
 | 0012 | Every frame that goes from one node of a run to another asks the VMM whether it passes. |
+| 0013 | A page that a write fault makes writable is flushed from the TLB, so the write never faults a second time, which it otherwise may at the CPU's whim. |
 
 The build fails if the kernel image still contains a timestamp-counter read, or
 if an exception entry path could escape the VMM's single-stepping.
