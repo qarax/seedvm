@@ -31,7 +31,10 @@
 //! - KVM hides TF from KVM_GET_REGS while stepping, but sets it only at the
 //!   RIP it was last told about. The VMM arms single-step again whenever TF
 //!   may be gone: after IRET or POPF (it decodes each instruction before
-//!   stepping it), after an entry breakpoint, and after any exit it handled.
+//!   stepping it), after an entry breakpoint, and after any exit it handled:
+//!   both before the step that follows and after it. For a read of a device's
+//!   memory, that step is where KVM completes the instruction, and it leaves
+//!   TF out of the RFLAGS it sets then, as RIP is past where it was armed.
 //!   SYSRET is different: it traps on the TF it loads from R11, not on the TF
 //!   it starts with, so the VMM puts TF in R11 for the step and takes it out
 //!   again after. If the VMM ever missed a case, the guest would run
@@ -384,6 +387,9 @@ pub struct Stepper {
     /// Whether TF may be gone from the guest's RFLAGS, so single-step must be
     /// armed again before the next step.
     rearm: bool,
+    /// The next step may complete the instruction of an exit the VMM handled,
+    /// and lose TF by that.
+    completes_exit: bool,
     /// The RIP after a PUSHF being stepped.
     pushf_next: Option<u64>,
     /// TF was put in R11 for a SYSRET being stepped; take it out again.
@@ -407,6 +413,7 @@ impl Stepper {
             armed_now: false,
             active: false,
             rearm: true,
+            completes_exit: false,
             pushf_next: None,
             sysret_r11: false,
             paging: None,
@@ -462,10 +469,12 @@ impl Stepper {
     }
 
     /// Something other than a step happened (an exit the VMM handled, an
-    /// interrupt it injected): TF may be gone, arm it again, and the
-    /// interrupt's delivery loads CS.
+    /// interrupt it injected): TF may be gone, arm it again, now and after
+    /// the step that completes the exit, and the interrupt's delivery loads
+    /// CS.
     pub fn disturbed(&mut self) {
         self.rearm = true;
+        self.completes_exit = true;
         self.paging = None;
     }
 
@@ -537,8 +546,9 @@ impl Stepper {
             self.set_debug(vcpu, true)?;
             self.stats.rearms += 1;
         }
-        // After this instruction runs, TF must be put back if it loads RFLAGS.
-        self.rearm = flags == FlagsUse::Load;
+        // After this instruction runs, TF must be put back if it loads RFLAGS,
+        // or if KVM completes it for an exit.
+        self.rearm = flags == FlagsUse::Load || std::mem::take(&mut self.completes_exit);
         Ok(paging.user)
     }
 

@@ -32,10 +32,13 @@
 #      stepped (exceptions through the early IDT's stubs included, like the
 #      #GP the VMM injects for the guest's read of IA32_APIC_BASE), must
 #      match the same boot without those stops.
+#   H. A stop one branch after every read of a device's memory (KVM completes
+#      such an instruction itself, in the middle of the stepping): a boot
+#      (scale 0) with a blank disk must match the same boot without them.
 #
-# Every boot but F's and G's has probe stops every PROBE_GAP branches on average
-# (default 300000, about 500 a boot), so A alone stops the guest at a seeded
-# branch count about 1e5 times, recording its registers each time.
+# Every boot but F's, G's and H's has probe stops every PROBE_GAP branches on
+# average (default 300000, about 500 a boot), so A alone stops the guest at a
+# seeded branch count about 1e5 times, recording its registers each time.
 set -euo pipefail
 
 runs=${1:-200}
@@ -199,6 +202,25 @@ same "trace without stops" trace_without_stops "$out/g.tsv"
 same "serial output" serial "$out/g.tsv"
 same "branch count" branches "$out/g.tsv"
 same "memory hash" memory "$out/g.tsv"
+
+# H.
+truncate -s 1M "$out/blank.ext4"
+"$vmm" index "$out/blank.ext4" 2>/dev/null
+blank=(--append seedvm.scale=0 --disk "$out/blank.ext4")
+boot h0 1 "${blank[@]}" --log "$out/h0.log"
+"$vmm" exits "$out/h0.log" >"$out/h0.exits"
+rm -f "$out/h0.log"
+reads=$(awk -F'\t' '$3 == "MmioRead" { print $1 + 1 }' "$out/h0.exits" | sort -nu | paste -sd,)
+boot h1 1 "${blank[@]}" --snapshot-at "$reads"
+row h0 >"$out/h.tsv"
+row h1 >>"$out/h.tsv"
+say ""
+say "H. a stop one branch after every read of the disk's registers"
+say "  stops: $(values stops.count "$out/h.tsv" | tr '\n' ' '), single-steps: $(values stops.steps "$out/h.tsv" | tail -1)"
+same "trace without stops" trace_without_stops "$out/h.tsv"
+same "serial output" serial "$out/h.tsv"
+same "branch count" branches "$out/h.tsv"
+same "memory hash" memory "$out/h.tsv"
 
 say ""
 if [ "$failed" -eq 0 ]; then
