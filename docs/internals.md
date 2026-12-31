@@ -98,7 +98,8 @@ built VMM, guest and root image to HOST (any ssh destination with bash, jq and
 python3; nothing is built there), runs the doctor, a seed and the quick
 acceptance scripts there, resumes each machine's snapshot on the other, and
 removes its copy again (`quick` as a second argument skips the acceptance
-scripts).
+scripts). When one of the scripts fails there, all their files come back first,
+to `out/remote/there/`, the logs of perturbed runs that disagreed among them.
 
 The soak can run on HOST too, from a copy that stays there. HOST needs jq,
 `/dev/kvm` writable and `kernel.perf_event_paranoid` at 1 (`remote.sh` sees

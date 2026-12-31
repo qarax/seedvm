@@ -15,12 +15,13 @@
 #      explore, as experiment.sh's quiet boots), and PERTURBED more while a
 #      busy loop shares the core and the VMM is stopped and continued: the
 #      trace, console output, guest memory and disk overlay at power-off must
-#      be identical, and the workload must exit with status 0. Boots with
-#      seeds 2 and 3 must change the workload's own output (what it prints
-#      from its randomness). Each workload's cost is reported: virtual
-#      seconds, wall seconds, exits, stops. The etcd-nodes workload runs with
-#      three nodes and partitions between them, and succeeds only if every
-#      write the cluster said it made is there at the end.
+#      be identical, and the workload must exit with status 0. The log of a
+#      perturbed boot that disagrees is kept. Boots with seeds 2 and 3 must
+#      change the workload's own output (what it prints from its randomness).
+#      Each workload's cost is reported: virtual seconds, wall seconds, exits,
+#      stops. The etcd-nodes workload runs with three nodes and partitions
+#      between them, and succeeds only if every write the cluster said it made
+#      is there at the end.
 #   2. A snapshot in the middle of pgbench resumes, in fresh processes
 #      (quiet and perturbed), to the straight run's end, disk overlay
 #      included; continuations with one stall seed agree, with another they
@@ -130,7 +131,7 @@ for w in "${workloads[@]}"; do
 	done
 	start_hog
 	for i in $(seq 1 "$perturbed"); do
-		perturbed_boot "$name-p$i" 1 "${opts[@]}" "${cmd[@]}"
+		perturbed_boot "$name-p$i" 1 --log "$out/$name-p$i.log" "${opts[@]}" "${cmd[@]}"
 		row "$name-p$i" >>"$table"
 	done
 	stop_hog
@@ -146,6 +147,9 @@ for w in "${workloads[@]}"; do
 	same "disk overlay at power-off" disk.hash "$table"
 	same "exits" exits "$table"
 	same "branches" branches "$table"
+	for i in $(seq 1 "$perturbed"); do
+		settle_log "$name-p$i" "$name-1" 1 "${opts[@]}" "${cmd[@]}"
+	done
 	outputs=$(for r in "$name-1" "$name-seed2" "$name-seed3"; do app_output "$name" "$r" | sha256sum; done | sort -u | wc -l)
 	say "  seeds 1, 2, 3: $outputs distinct workload outputs"
 	if [ "$outputs" -ne 3 ]; then

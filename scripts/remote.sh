@@ -21,7 +21,10 @@
 #      wrong, are reported.
 #   3. Each resumes the other's snapshot, and ends as the straight run did.
 #   4. Unless quick: experiment.sh 4, snapshots.sh 2 and workloads.sh 3 there
-#      (PERTURBED=1 each, with the root image built here), which must pass.
+#      (PERTURBED=1 each, with the root image built here), which must pass. If
+#      one fails, everything the three left comes back too, in
+#      out/remote/there/{experiment,snapshots,workloads}: a rare disagreement
+#      may not show itself again.
 set -euo pipefail
 
 host=${1:?usage: scripts/remote.sh HOST [quick]}
@@ -87,6 +90,9 @@ if [ $mode = full ]; then
 	for script in experiment snapshots workloads; do
 		cp "out/\$script/report.txt" "\$out/\$script-report.txt" || true
 	done
+	if [ \$status -ne 0 ]; then
+		mv out/experiment out/snapshots out/workloads "\$out/"
+	fi
 	exit \$status
 fi
 EOF
@@ -97,7 +103,7 @@ on_host 'rm -rf ~/seedvm-remote && mkdir ~/seedvm-remote && tar -C ~/seedvm-remo
 status=0
 on_host 'bash ~/seedvm-remote/job.sh' >"$out/job.log" 2>&1 || status=$?
 mkdir -p "$out/there"
-on_host 'tar -C ~/seedvm-remote/out/remote -czf - .' | tar -C "$out/there" -xzf -
+on_host 'tar -C ~/seedvm-remote/out/remote --sparse -czf - .' | tar -C "$out/there" -xzf -
 on_host 'rm -rf ~/seedvm-remote'
 for f in "$out/there"/there*; do
 	ln -s "$f" "$out/"
@@ -152,7 +158,7 @@ if [ "$mode" = full ]; then
 		say "  $script: $(grep -h '^VERDICT' "$out/there/$script-report.txt" 2>/dev/null || echo "no verdict: see $out/there/$script.log")"
 	done
 	if [ "$status" -ne 0 ]; then
-		fail "an acceptance script failed there: see $out/there/*.log"
+		fail "an acceptance script failed there: see $out/there/*.log, and what the scripts left in $out/there/*/"
 	fi
 fi
 

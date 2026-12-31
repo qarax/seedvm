@@ -64,6 +64,23 @@ perturbed_boot() {
 	check_boot "$name" "$status"
 }
 
+# settle_log NAME REFERENCE SEED [seedvm run options...]: what to do with the
+# log ($out/NAME.log) of a boot that should have ended as REFERENCE did, both
+# with this seed and these options. If it did, the log is deleted. If not, it is
+# the only record of what went wrong, and stays: REFERENCE is made again with a
+# log, and the report says where the two part.
+settle_log() {
+	local name=$1 ref=$2 seed=$3
+	shift 3
+	if [ "$(field trace "$name")" = "$(field trace "$ref")" ]; then
+		rm "$out/$name.log"
+		return
+	fi
+	boot "$name-ref" "$seed" --log "$out/$name-ref.log" "$@"
+	say "  $name DIVERGES from $ref (logs kept: $name.log, and $name-ref.log of $ref made again):"
+	"$vmm" diff "$out/$name-ref.log" "$out/$name.log" 2>&1 | tee -a "$report" || true
+}
+
 start_hog() {
 	taskset -c "$cpu" bash -c 'while :; do :; done' &
 	hog=$!
@@ -114,10 +131,11 @@ explore_boots() {
 	fi
 	local name result console stdout stderr
 	while IFS=$'\t' read -r name result console stdout stderr; do
-		ln -s "$result" "$out/$name.json"
-		ln -s "$console" "$out/$name.serial"
-		ln -s "$stdout" "$out/$name.stdout"
-		ln -s "$stderr" "$out/$name.stderr"
+		# Relative, so they still lead there when remote.sh brings $out back.
+		ln -sr "$result" "$out/$name.json"
+		ln -sr "$console" "$out/$name.serial"
+		ln -sr "$stdout" "$out/$name.stdout"
+		ln -sr "$stderr" "$out/$name.stderr"
 	done < <(jq -r --arg p "$prefix" --argjson r "$repeat" \
 		'.runs[] | [$p + (if $r > 1 then .repeat else .seed end | tostring), .result, .console, .stdout, .stderr] | @tsv' \
 		"$out/$prefix.json")
