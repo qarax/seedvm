@@ -148,7 +148,7 @@ disk, it takes as long as reading the pages it stores.
 
 Some races have a window of a few instructions, and no boot seed is likely to
 switch threads inside it. Pauses find them: `examples/flaky.py narrow` passes
-under each of the seeds 1 to 96, and with pauses it fails under 5 of the first
+under each of the seeds 1 to 96, and with pauses it fails under 3 of the first
 32:
 
     flaky=$(cat examples/flaky.py)
@@ -258,7 +258,7 @@ one that decides:
         -- python3 -c "$lock" hopeful >out/lock-pinpoint.json
     jq -c '.decides[]' out/lock-pinpoint.json
 
-    {"branch":49172509,"fault":"partition","lost":[{"frames":13,"from":2,"to":1}],"ns":173935061,"sides":[[1,3],[2]],"vtime_ns":1322643358}
+    {"branch":49172509,"fault":"partition","lost":[{"frames":13,"from":2,"to":1}],"ns":173935061,"sides":[[1,3],[2]],"vtime_ns":1322549388}
 
 Node 2 was cut off from the other two for 174 ms. Its worker asked thirteen
 times to keep the lock and was not heard, the server lent the lock to the
@@ -307,22 +307,22 @@ last write to the total:
 
     (gdb) break work if seen < done[0] + done[1]
     (gdb) continue
-    Thread 2 "race" hit Breakpoint 1, work (seen=75275, turn=turn@entry=75275) at examples/race.c:21
+    Thread 2 "race" hit Breakpoint 1, work (seen=75250, turn=turn@entry=75250) at examples/race.c:21
     (gdb) delete
     (gdb) watch total
     (gdb) reverse-continue
     Thread 2 "race" hit Hardware watchpoint 2: total
-    Old value = 75275
-    New value = 90042
+    Old value = 75250
+    New value = 90017
     30			total = work(seen, turn);
     (gdb) reverse-continue
     [Switching to thread 3 (Thread 23.25)]
     Thread 3 "race" hit Hardware watchpoint 2: total
-    Old value = 90042
-    New value = 90041
+    Old value = 90017
+    New value = 90016
 
-(Going back, the old value is the one after the write.) Thread 2 writes 75275
-over 90042: it had read the total, was preempted in `work`, and thread 3 added
+(Going back, the old value is the one after the write.) Thread 2 writes 75250
+over 90017: it had read the total, was preempted in `work`, and thread 3 added
 14768 meanwhile. All of it takes gdb a few seconds, the boot included.
 
 It shows one program of the run, the first that init started unless `--pid`

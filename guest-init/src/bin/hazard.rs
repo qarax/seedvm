@@ -15,6 +15,9 @@
 //!                instruction) before PUSHF, POPF and SYSCALL, in a loop
 //!   rdtsc        RDTSC in a loop: each read is a #GP the guest kernel
 //!                emulates with virtual time; the values must increase
+//!   upgrade      the kernel writes to pages a fork left write-protected, ten
+//!                million times: each takes one page fault, never a second
+//!                (kernel patch 0013)
 
 use std::arch::asm;
 
@@ -85,6 +88,58 @@ fn mov_ss() {
     }
 }
 
+/// Page faults this process has taken.
+fn faults() -> i64 {
+    // SAFETY: rusage is plain data, which getrusage fills in.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+        usage.ru_minflt
+    }
+}
+
+/// A fork whose child has ended leaves this process's pages its own again but
+/// write-protected, and the first write to each takes a page fault that makes
+/// it writable. The CPU may then still hold the write-protected translation
+/// and fault once more. Linux on the i7-8750H itself did for about one write in
+/// two million, only of those the kernel makes (here clear_user, for
+/// /dev/zero). In a guest it is far rarer: about one in a billion there.
+fn upgrade() {
+    const PAGES: usize = 2048;
+    const ROUNDS: usize = 5000;
+    const PAGE: usize = 4096;
+    let zero = std::fs::File::open("/dev/zero").expect("opening /dev/zero");
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&zero);
+    let mut extra = 0;
+    // SAFETY: anonymous memory of our own, which only the reads below write to;
+    // the child only leaves.
+    unsafe {
+        let protection = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let pages = libc::mmap(std::ptr::null_mut(), PAGES * PAGE, protection, flags, -1, 0).cast::<u8>();
+        assert_ne!(pages.cast(), libc::MAP_FAILED, "mmap");
+        pages.write_bytes(1, PAGES * PAGE);
+        for _ in 0..ROUNDS {
+            let pid = libc::fork();
+            assert!(pid >= 0, "fork");
+            if pid == 0 {
+                libc::_exit(0);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            // The first of these makes the stack's page writable again.
+            faults();
+            let before = faults();
+            for page in 0..PAGES {
+                assert_eq!(libc::read(fd, pages.add(page * PAGE + 256).cast(), 2048), 2048);
+            }
+            extra += faults() - before - PAGES as i64;
+        }
+    }
+    println!("hazard: {} writes to write-protected pages, {extra} page faults too many", PAGES * ROUNDS);
+    assert_eq!(extra, 0, "a page fault was taken twice");
+}
+
 fn main() {
     let test = std::env::args().nth(1).expect("usage: rdinit=/hazard TEST");
     println!("hazard: {test}");
@@ -92,6 +147,7 @@ fn main() {
         "tf" => set_tf(),
         "movss" => mov_ss(),
         "rdtsc" => rdtsc_loop(),
+        "upgrade" => upgrade(),
         "ptrace-step" => traced_child(
             || {
                 std::hint::black_box(1 + 1);
