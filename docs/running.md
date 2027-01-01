@@ -36,7 +36,8 @@ Run it again and `trace` is the same. Change `--seed` and it differs.
 
 The rest of the result is host-side statistics, which never affect the guest:
 `stops` (how many exact stops, how far the alarm skidded, single-steps per
-stop), `timer` (where timer interrupts fired: at a guest exit, at an exact
+stop, and `missed`, the stop that made the run start over because its alarm
+came too late, `null` if none did), `timer` (where timer interrupts fired: at a guest exit, at an exact
 stop, when the guest idled, at a stall; and how late they came) and `wall`,
 where the wall time went: `startup_ms`, of which `image_index_ms` reading
 the disk image's index and, on a resume, `snapshot_load_ms` checking the
@@ -222,6 +223,7 @@ everything the command needs. Layers compressed with zstd are not read yet.
 | `--disk-log FILE` | Log every block the guest writes, every flush, and what the command prints, in order (on run only). The guest cannot tell. |
 | `--after-cut CUT` | Start from the disk a power cut left (on run only): CUT is a JSON file as `seedvm powercut` writes them. |
 | `--probe-gap N` | Stop about every `N` branches and record the registers. Injects nothing; used to test exact stops. |
+| `--margin N` | How many branches before an exact stop its alarm is set (default 64, at most 128). Changes only how long a run takes: with fewer a stop is quicker, but an alarm that comes too late for it makes the run start over, with 128. A very small one tests that. |
 | `--log FILE` | Write a record of every exit. |
 | `--memory-dump FILE` | Write guest RAM at power-off. |
 | `--end-hashes` | Hash guest RAM and the disk overlay at power-off (`memory` and `disk.hash` in the result). Costs a pass over guest RAM, so it is off unless asked for; the test scripts ask. |

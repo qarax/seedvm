@@ -485,7 +485,7 @@ impl Replay {
             stdout: Box::new(printed.clone()),
             stderr: Box::new(printed.clone()),
         };
-        let mut running = vmm::start(&args, outputs)?;
+        let mut running = vmm::start(&args, outputs, exact::WIDE_MARGIN)?;
         let at = Moment::of(&running.now()?);
         let events = found(&running.now()?);
         let [_, stdout, stderr] = running.printed();

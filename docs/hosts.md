@@ -136,14 +136,14 @@ the VM (on a machine it can, and stops). Runs that disagree show it:
 A run costs more in a VM. Every return from the guest to seedvm passes
 through the hypervisor below, and on a CPU without VMCS shadowing (the
 tested one) so does every field of guest state KVM reads. Measured on the
-i7-8750H, the built-in experiment (`seedvm.scale=1`: 44,485 exits and 59
+i7-8750H, the built-in experiment (`seedvm.scale=1`: 44,497 exits and 63
 exact stops in 0.6 virtual seconds):
 
 | | On the machine | In a VM on it |
 |---|---|---|
 | A guest exit | about 6 µs | about 45 µs |
-| An exact stop (1,100 single-steps) | 7 ms | 53 ms |
-| The whole run | 1.3 s | 6.8 s |
+| An exact stop (530 single-steps) | 3.4 ms | 29 ms |
+| The whole run | 1.1 s | 6.1 s |
 
 So what costs time in a VM is exits and, above all, stops: a guest that
 computes for long stretches without exits stops at most of its timer

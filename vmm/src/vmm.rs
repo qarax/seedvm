@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use kvm_bindings::{
@@ -36,10 +36,10 @@ use crate::counters::{Counts, GuestCounters};
 use crate::cpuid;
 use crate::disklog::Header;
 use crate::doctor;
-use crate::exact::{self, MARGIN, Stepper, Trap, translate};
+use crate::exact::{self, Stepper, Trap, WIDE_MARGIN, translate};
 use crate::explain::Explain;
 use crate::introspect::{self, Held, View};
-use crate::machine::{self, Effect, Machine, Outputs};
+use crate::machine::{self, Effect, Machine, Outputs, Skip};
 use crate::msr;
 use crate::net;
 use crate::pause::{self, Pause};
@@ -117,6 +117,9 @@ pub struct RunArgs {
     /// The disk's base image (a resume must name the snapshot's).
     pub disk: Option<PathBuf>,
     pub cpu: usize,
+    /// Branches between the alarm and an exact stop (exact.rs), until one
+    /// comes too late for that.
+    pub margin: u64,
     pub log: Option<PathBuf>,
     pub memory_dump: Option<PathBuf>,
     /// Branch counts at which this invocation stops for a snapshot.
@@ -506,6 +509,54 @@ impl StopStats {
     }
 }
 
+/// An alarm that came too late: the guest ran freely up to a stop or past it.
+/// Nothing can take it back, but the run can start over (`run`).
+#[derive(Debug)]
+struct Missed {
+    stop: u64,
+    /// Where the guest was when it left KVM_RUN.
+    branches: u64,
+    margin: u64,
+    rip: u64,
+}
+
+impl Missed {
+    fn alarm(&self) -> u64 {
+        self.stop - self.margin
+    }
+}
+
+impl std::fmt::Display for Missed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let Missed { stop, branches, margin, rip } = self;
+        let alarm = self.alarm();
+        write!(
+            f,
+            "missed the stop at branch {stop}: the guest is at branch {branches} (alarm at {alarm}, margin {margin}, \
+             running freely), rip {rip:#x}"
+        )
+    }
+}
+
+impl std::error::Error for Missed {}
+
+/// An attempt at the run that `missed` a stop, and was dropped for another.
+struct Attempt {
+    missed: Missed,
+    took: Duration,
+}
+
+impl Attempt {
+    fn to_json(&self) -> Json {
+        Json::Obj(vec![
+            ("branch", Json::Num(self.missed.stop)),
+            ("margin", Json::Num(self.missed.margin)),
+            ("skid", Json::Num(self.missed.branches - self.missed.alarm())),
+            ("ms", Json::Num(self.took.as_millis() as u64)),
+        ])
+    }
+}
+
 /// The frames that asked to pass from one node to another, and those that did
 /// not (host-side statistics).
 #[derive(Default)]
@@ -696,6 +747,9 @@ fn open_disk(path: Option<&Path>, wall: &mut WallTime) -> Result<Option<(Disk, b
     Ok(disk)
 }
 
+/// Runs the guest to its end. If an alarm comes too late for the margin asked
+/// for, the run starts over with the widest: it is deterministic, so it comes
+/// by the same way to where it was, and this time stops there.
 pub fn run(args: &RunArgs) -> Result<Finished> {
     let file = |path: &PathBuf| -> Result<Box<dyn Write>> {
         Ok(Box::new(std::io::BufWriter::new(
@@ -707,16 +761,25 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
         stdout: args.stdout.as_ref().map_or_else(|| Ok(Box::new(std::io::stdout()) as Box<dyn Write>), file)?,
         stderr: args.stderr.as_ref().map_or_else(|| Ok(Box::new(std::io::stderr()) as Box<dyn Write>), file)?,
     };
-    let mut running = start(args, outputs)?;
-    match running.go(args, None)? {
+    let mut running = start(args, outputs, args.margin)?;
+    let end = match running.go(args, None) {
+        Err(e) if args.margin < WIDE_MARGIN && e.is::<Missed>() => {
+            let missed = Attempt { missed: e.downcast()?, took: running.wall.started().elapsed() };
+            running = start(args, running.abandon()?, WIDE_MARGIN)?;
+            running.missed = Some(missed);
+            running.go(args, None)?
+        }
+        ended => ended?,
+    };
+    match end {
         Some(end) => running.finish(args, end),
         None => unreachable!("nothing follows this run, to stop it"),
     }
 }
 
 /// The guest as `args` start it, about to run. What it prints goes to
-/// `outputs`.
-pub fn start(args: &RunArgs, outputs: Outputs) -> Result<Running> {
+/// `outputs`, and its alarms come `margin` branches before its stops.
+pub fn start(args: &RunArgs, outputs: Outputs, margin: u64) -> Result<Running> {
     let mut wall = WallTime::new();
     let kernel = std::fs::read(&args.kernel).with_context(|| format!("reading {}", args.kernel.display()))?;
     let (vm, mut world) = match &args.start {
@@ -819,7 +882,7 @@ pub fn start(args: &RunArgs, outputs: Outputs) -> Result<Running> {
     // Pinned only now: loading a snapshot hashes its memory on several cores.
     pin_to_cpu(args.cpu)?;
     let explain = args.explain.map(Explain::new);
-    Running::new(vm, world, introspect::Kernel::new(&kernel)?, args.cpu, explain, wall)
+    Running::new(vm, world, introspect::Kernel::new(&kernel)?, args.cpu, margin, explain, wall)
 }
 
 /// Whether an interrupt was injected that the guest has not taken yet.
@@ -903,7 +966,12 @@ pub struct Running {
     timers: TimerStats,
     frames: Frames,
     host_exits: u64,
-    saved: Vec<Json>,
+    margin: u64,
+    /// The attempt before this one, if that missed a stop.
+    missed: Option<Attempt>,
+    /// The snapshots saved: each one's directory, and how the result tells of
+    /// it.
+    saved: Vec<(PathBuf, Json)>,
     /// How much of each output the run had written before this process.
     outputs_from: [u64; 3],
     /// What the host time since the guest last left KVM_RUN goes to.
@@ -917,6 +985,7 @@ impl Running {
         world: World,
         kernel: introspect::Kernel,
         cpu: usize,
+        margin: u64,
         explain: Option<Explain>,
         mut wall: WallTime,
     ) -> Result<Self> {
@@ -937,6 +1006,8 @@ impl Running {
             timers: TimerStats::default(),
             frames: Frames::default(),
             host_exits: 0,
+            margin,
+            missed: None,
             saved: Vec::new(),
             outputs_from: world.machine.output_bytes(),
             tail: Phase::Host,
@@ -945,6 +1016,19 @@ impl Running {
             world,
             kernel,
         })
+    }
+
+    /// Drops the run, for the same one to start over. What it saved the other
+    /// saves again, so that goes; what it printed stays, and is left out of
+    /// the outputs that the other gets.
+    fn abandon(self) -> Result<Outputs> {
+        for (dir, _) in &self.saved {
+            std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))?;
+        }
+        let printed = self.printed();
+        let rest = |out, i: usize| Box::new(Skip { out, left: printed[i] - self.outputs_from[i] });
+        let Outputs { console, stdout, stderr } = self.world.machine.into_outputs();
+        Ok(Outputs { console: rest(console, 0), stdout: rest(stdout, 1), stderr: rest(stderr, 2) })
     }
 
     /// Everything about the run where a follower stopped it, to go on from
@@ -1035,7 +1119,7 @@ impl Running {
                 limit => limit.map(|l| clock.branch_target(l)),
             };
             // The next stop, and how to get there: freely with the alarm armed, or
-            // single-stepping once it is within MARGIN. The timer's stop is at its
+            // single-stepping once it is within the margin. The timer's stop is at its
             // latest expiry; a guest exit may fire it before (timer.rs).
             let timer_target = machine.latest_timer_expiry().map(|d| clock.branch_target(d));
             // To explain a pause, every step around it is watched; where that
@@ -1057,7 +1141,7 @@ impl Running {
             let stepping = watching
                 || following
                 || machine.pause.coming()
-                || target.is_some_and(|t| t - counts.branches <= MARGIN);
+                || target.is_some_and(|t| t - counts.branches <= self.margin);
             // The instruction at RIP is the next thing to happen, unless an
             // interrupt comes before it.
             if let Some(follow) = &mut follow
@@ -1113,7 +1197,7 @@ impl Running {
                     vcpu.set_regs(&self.regs).context("KVM_SET_REGS")?;
                 }
                 match target {
-                    Some(t) => counters.arm(t - MARGIN, counts.branches)?,
+                    Some(t) => counters.arm(t - self.margin, counts.branches)?,
                     None => counters.disarm()?,
                 }
             }
@@ -1192,15 +1276,18 @@ impl Running {
             let seq = trace.exits();
 
             if let Some(t) = target {
-                // Running freely, the guest must stop short of the target; stepping,
-                // it may reach it but never pass it.
-                if counts.branches > t || (!stepping && counts.branches >= t) {
+                // Running freely, the guest must stop short of the target: a late
+                // alarm is no fault of the run's. Stepping, it may reach it but
+                // never pass it, and if it does the stepper is wrong.
+                if !stepping && counts.branches >= t {
+                    let (branches, margin, rip) = (counts.branches, self.margin, self.regs.rip);
+                    return Err(Missed { stop: t, branches, margin, rip }.into());
+                }
+                if counts.branches > t {
                     bail!(
-                        "missed the stop at branch {t}: the guest is at branch {} (alarm at {:?}, margin {MARGIN}, {}), rip {:#x}\n\
+                        "missed the stop at branch {t}: the guest is at branch {} (stepping), rip {:#x}\n\
                          last debug exits: {}",
                         counts.branches,
-                        counters.armed(),
-                        if stepping { "stepping" } else { "running freely" },
                         self.regs.rip,
                         stepper.recent()
                     );
@@ -1427,13 +1514,14 @@ impl Running {
                 let at = counts.branches;
                 let state = self.world.state(vcpu, counters)?;
                 let snapshot = snapshot::save(&dir.join(at.to_string()), identity, &state, memory)?;
-                self.saved.push(Json::Obj(vec![
+                let told = Json::Obj(vec![
                     ("path", Json::str(snapshot.dir.display().to_string())),
                     ("branch", Json::Num(at)),
                     ("ms", Json::Num(snapshot.millis as u64)),
                     ("state_bytes", Json::Num(snapshot.state_bytes as u64)),
                     ("at_ms", Json::Num(self.wall.started().elapsed().as_millis() as u64)),
-                ]));
+                ]);
+                self.saved.push((snapshot.dir, told));
                 self.wall.charge(Phase::Snapshot);
             }
             match (effect, ending) {
@@ -1531,7 +1619,7 @@ impl Running {
             ("console", output(args.console.as_deref(), Json::Null, 0)),
             ("stdout", output(args.stdout.as_deref(), Json::str("stdout"), 1)),
             ("stderr", output(args.stderr.as_deref(), Json::str("stderr"), 2)),
-            ("snapshots", Json::Arr(self.saved)),
+            ("snapshots", Json::Arr(self.saved.into_iter().map(|(_, told)| told).collect())),
             ("faults", Json::Arr(stats.faults.iter().map(Injected::to_json).collect())),
             (
                 "net",
@@ -1551,6 +1639,8 @@ impl Running {
                     ("pauses", Json::Num(stats.count(Fault::Pause))),
                     ("partitions", Json::Num(stats.count(Fault::Partition))),
                     ("snapshots", Json::Num(stats.snapshots)),
+                    ("margin", Json::Num(self.margin)),
+                    ("missed", Json::opt(self.missed.as_ref(), Attempt::to_json)),
                     ("landings", Json::Num(stats.landings)),
                     ("skid_max", Json::Num(stats.skids.iter().copied().max().unwrap_or(0))),
                     ("skid_hist", Json::Arr(stats.skid_histogram().into_iter().map(Json::Num).collect())),

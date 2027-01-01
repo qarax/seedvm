@@ -2,10 +2,12 @@
 //! target T, i.e. to the first instruction boundary at which the counting
 //! counter reads T.
 //!
-//! The branch alarm (counters.rs) overflows MARGIN branches before T; its
-//! SIGIO makes KVM_RUN return somewhere short of T (the PMI skid is always
-//! less than MARGIN, or the VMM stops). From there the vCPU single-steps
-//! (KVM_GUESTDBG_SINGLESTEP, the trap flag) until the counter reads T.
+//! The branch alarm (counters.rs) overflows a margin of branches before T; its
+//! SIGIO makes KVM_RUN return somewhere short of T. From there the vCPU
+//! single-steps (KVM_GUESTDBG_SINGLESTEP, the trap flag) until the counter
+//! reads T. An alarm that comes later than the margin allows (the PMI's skid)
+//! has let the guest past T, and there is no way back: the run starts over
+//! with WIDE_MARGIN, and is the same run up to there and beyond.
 //!
 //! The kick is race-free: SIGIO is blocked in the VMM and unblocked only
 //! inside KVM_RUN (KVM_SET_SIGNAL_MASK), so an overflow that lands while the
@@ -60,13 +62,18 @@ use vmm_sys_util::ioctl_iow_nr;
 
 use crate::symbols;
 
-/// Branches between the alarm's overflow and the target. It must exceed the
-/// largest PMI skid by a wide margin: a landing at or past the target stops
-/// the VMM. On the i7-8750H this was built on, the skid was at most 34
-/// branches over the first 8,700 landings, and at most 33 over the 192,200 of
-/// the 200-boot experiment (every run reports its own). Each branch of margin
-/// costs about 9.4 single-steps, some 70 microseconds, at every stop.
-pub const MARGIN: u64 = 128;
+/// Branches between the alarm's overflow and the target, unless a run asks for
+/// another number. Each costs some seven single-steps, about 45 microseconds,
+/// at every stop; too few, and a run starts over. What decides is the PMI's
+/// skid: on the i7-8750H this was built on it was at most 54 branches over
+/// 16,600 landings in etcd, and 45 where a division holds up a burst of
+/// branches, the worst a program written for it did (every run reports its
+/// own).
+pub const MARGIN: u64 = 64;
+
+/// The margin of a run that starts over, and the largest there is. A landing
+/// past the target ends the run then.
+pub const WIDE_MARGIN: u64 = 128;
 
 pub const TF: u64 = 1 << 8;
 pub const RF: u64 = 1 << 16;
