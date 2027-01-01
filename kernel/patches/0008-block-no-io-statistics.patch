@@ -4,7 +4,8 @@ Under the seedvm VMM every clock read is a VM exit, and the per-request I/O
 statistics read the clock when a request is submitted and when it ends: a
 third of PostgreSQL's clock reads under pgbench. Nothing in a seedvm guest
 reads the statistics (there is no sysfs), so blk-mq queues no longer keep
-them.
+them. Flushes are counted whatever a queue keeps, each with a clock read, and
+now only with the rest.
 
 --- a/block/blk-mq.c	2026-11-28 00:34:03.310292348 +0200
 +++ b/block/blk-mq.c	2026-11-28 00:34:03.348292448 +0200
@@ -20,3 +21,17 @@ them.
 +	lim->features |= BLK_FEAT_NOWAIT;
  	if (set->nr_maps > HCTX_TYPE_POLL)
  		lim->features |= BLK_FEAT_POLL;
+ 
+--- a/block/blk-flush.c
++++ b/block/blk-flush.c
+@@ -125,6 +125,10 @@
+ {
+ 	struct block_device *part = rq->q->disk->part0;
+ 
++	/* seedvm: only with the other statistics, which set its start time. */
++	if (!blk_queue_io_stat(rq->q))
++		return;
++
+ 	part_stat_lock();
+ 	part_stat_inc(part, ios[STAT_FLUSH]);
+ 	part_stat_add(part, nsecs[STAT_FLUSH],

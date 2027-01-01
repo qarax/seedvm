@@ -49,7 +49,7 @@ use crate::codec::{Dec, Enc};
 use crate::msr;
 use crate::vtime::NS_PER_BRANCH;
 
-pub const FORMAT_VERSION: u32 = 15;
+pub const FORMAT_VERSION: u32 = 16;
 const MAGIC: &[u8; 8] = b"SEEDVMSN";
 
 /// What a snapshot is only valid in.

@@ -147,9 +147,8 @@ disk, it takes as long as reading the pages it stores.
 ## Pinpointing a failure
 
 Some races have a window of a few instructions, and no boot seed is likely to
-switch threads inside it. Pauses find them: `examples/flaky.py narrow` passes
-under each of the seeds 1 to 96, and with pauses it fails under 3 of the first
-32:
+switch threads inside it. Pauses find them: `examples/flaky.py narrow` fails
+under one of the seeds 1 to 96, and with pauses under 5 of the first 32:
 
     flaky=$(cat examples/flaky.py)
     target/release/seedvm explore --seeds 1..32 --memory 512 --disk out/rootfs.ext4 \
@@ -241,7 +240,7 @@ it, asking to keep it as they go. A worker the network cuts off from the
 server is not answered, so the server lends the lock to the other one, and a
 worker that goes on regardless (`hopeful`) writes over what the other
 added. It never fails without partitions, and with them it does under
-3 of the first 16 seeds:
+5 of the first 16 seeds:
 
     lock=$(cat examples/lock.py)
     target/release/seedvm explore --seed 1 --memory 512 --disk out/rootfs.ext4 --nodes 3 \
@@ -249,7 +248,7 @@ added. It never fails without partitions, and with them it does under
         --out out/lock -- python3 -c "$lock" hopeful >out/lock.json
     jq -c '.counts, (.groups[] | {verdict, status, seeds})' out/lock.json
 
-A failing run has some thirty partitions, and `seedvm pinpoint` finds the
+A failing run has some twenty partitions, and `seedvm pinpoint` finds the
 one that decides:
 
     seed=$(jq 'first(.runs[] | select(.verdict == "failed")).partition_seed' out/lock.json)
@@ -258,11 +257,12 @@ one that decides:
         -- python3 -c "$lock" hopeful >out/lock-pinpoint.json
     jq -c '.decides[]' out/lock-pinpoint.json
 
-    {"branch":49172509,"fault":"partition","lost":[{"frames":13,"from":2,"to":1}],"ns":173935061,"sides":[[1,3],[2]],"vtime_ns":1322549388}
+    {"branch":47042911,"fault":"partition","lost":[{"frames":1,"from":1,"to":2},{"frames":8,"from":2,"to":1}],"ns":155042322,"sides":[[1,3],[2]],"vtime_ns":525414680}
 
-Node 2 was cut off from the other two for 174 ms. Its worker asked thirteen
-times to keep the lock and was not heard, the server lent the lock to the
-worker on node 3, and the two added to the counter at once. (`lock.py
+Node 2 was cut off from the other two for 155 ms. Its worker missed an answer
+from the server and then asked eight times to keep the lock and was not heard,
+the server lent the lock to the worker on node 3, and the two added to the
+counter at once. (`lock.py
 careful`, whose worker gives its work up when it has not been answered for a
 while, loses nothing under any of the seeds.)
 
@@ -307,22 +307,22 @@ last write to the total:
 
     (gdb) break work if seen < done[0] + done[1]
     (gdb) continue
-    Thread 2 "race" hit Breakpoint 1, work (seen=75250, turn=turn@entry=75250) at examples/race.c:21
+    Thread 2 "race" hit Breakpoint 1, work (seen=76460, turn=turn@entry=76460) at examples/race.c:21
     (gdb) delete
     (gdb) watch total
     (gdb) reverse-continue
     Thread 2 "race" hit Hardware watchpoint 2: total
-    Old value = 75250
-    New value = 90017
+    Old value = 76460
+    New value = 91228
     30			total = work(seen, turn);
     (gdb) reverse-continue
     [Switching to thread 3 (Thread 23.25)]
     Thread 3 "race" hit Hardware watchpoint 2: total
-    Old value = 90017
-    New value = 90016
+    Old value = 91228
+    New value = 91227
 
-(Going back, the old value is the one after the write.) Thread 2 writes 75250
-over 90017: it had read the total, was preempted in `work`, and thread 3 added
+(Going back, the old value is the one after the write.) Thread 2 writes 76460
+over 91228: it had read the total, was preempted in `work`, and thread 3 added
 14768 meanwhile. All of it takes gdb a few seconds, the boot included.
 
 It shows one program of the run, the first that init started unless `--pid`

@@ -1,0 +1,59 @@
+virtio-mmio: take an interrupt without asking the device why
+
+The handler reads the device's interrupt status and writes it back, two VM
+exits for every disk request on top of the one that submits it. The seedvm
+disk never changes its configuration, so the answer is always that there are
+used buffers, and its interrupt is an edge that nothing has to take back.
+
+The handler has a name of its own, by which `seedvm doctor` knows the patch.
+
+--- a/drivers/virtio/virtio_mmio.c
++++ b/drivers/virtio/virtio_mmio.c
+@@ -297,29 +297,21 @@
+ }
+ 
+ /* Notify all virtqueues on an interrupt. */
+-static irqreturn_t vm_interrupt(int irq, void *opaque)
++static irqreturn_t seedvm_vm_interrupt(int irq, void *opaque)
+ {
+ 	struct virtio_mmio_device *vm_dev = opaque;
+ 	struct virtio_mmio_vq_info *info;
+-	unsigned long status;
+ 	unsigned long flags;
+ 	irqreturn_t ret = IRQ_NONE;
+ 
+-	/* Read and acknowledge interrupts */
+-	status = readl(vm_dev->base + VIRTIO_MMIO_INTERRUPT_STATUS);
+-	writel(status, vm_dev->base + VIRTIO_MMIO_INTERRUPT_ACK);
+-
+-	if (unlikely(status & VIRTIO_MMIO_INT_CONFIG)) {
+-		virtio_config_changed(&vm_dev->vdev);
+-		ret = IRQ_HANDLED;
+-	}
+-
+-	if (likely(status & VIRTIO_MMIO_INT_VRING)) {
+-		spin_lock_irqsave(&vm_dev->lock, flags);
+-		list_for_each_entry(info, &vm_dev->virtqueues, node)
+-			ret |= vring_interrupt(irq, info->vq);
+-		spin_unlock_irqrestore(&vm_dev->lock, flags);
+-	}
++	/*
++	 * seedvm: the disk interrupts for used buffers and for nothing else, so
++	 * there is no status to read or acknowledge. Each would be a VM exit.
++	 */
++	spin_lock_irqsave(&vm_dev->lock, flags);
++	list_for_each_entry(info, &vm_dev->virtqueues, node)
++		ret |= vring_interrupt(irq, info->vq);
++	spin_unlock_irqrestore(&vm_dev->lock, flags);
+ 
+ 	return ret;
+ }
+@@ -499,7 +491,7 @@
+ 	if (irq < 0)
+ 		return irq;
+ 
+-	err = request_irq(irq, vm_interrupt, IRQF_SHARED,
++	err = request_irq(irq, seedvm_vm_interrupt, IRQF_SHARED,
+ 			dev_name(&vdev->dev), vm_dev);
+ 	if (err)
+ 		return err;
