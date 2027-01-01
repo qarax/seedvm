@@ -9,6 +9,12 @@
 //! has let the guest past T, and there is no way back: the run starts over
 //! with WIDE_MARGIN, and is the same run up to there and beyond.
 //!
+//! Most of the way from the alarm to T goes by leaps, from one conditional
+//! branch to the next (leap.rs). What follows is about the single-steps: the
+//! last of the way, what no leap can cross, and all of it in a run that
+//! started over, when the run is explained or debugged, and while an interrupt
+//! waits.
+//!
 //! The kick is race-free: SIGIO is blocked in the VMM and unblocked only
 //! inside KVM_RUN (KVM_SET_SIGNAL_MASK), so an overflow that lands while the
 //! VMM is outside KVM_RUN stays pending and makes the next KVM_RUN return at
@@ -60,6 +66,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_sys_util::ioctl::ioctl_with_ref;
 use vmm_sys_util::ioctl_iow_nr;
 
+use crate::leap::{self, Leap};
 use crate::symbols;
 
 /// Branches between the alarm's overflow and the target, unless a run asks for
@@ -71,9 +78,58 @@ use crate::symbols;
 /// own).
 pub const MARGIN: u64 = 64;
 
-/// The margin of a run that starts over, and the largest there is. A landing
-/// past the target ends the run then.
+/// The margin of a run that starts over, and the largest there is.
 pub const WIDE_MARGIN: u64 = 128;
+
+/// How a run comes to its exact stops. None of it shows in the guest.
+#[derive(Clone, Copy, Debug)]
+pub enum Pace {
+    /// Alarms this close to the stops, and leaps from there (leap.rs). Either
+    /// can miss a stop, and the run starts over then.
+    Quick { margin: u64 },
+    /// The widest margin, and single-steps alone. To miss a stop is an error.
+    Careful,
+}
+
+impl Pace {
+    pub fn margin(self) -> u64 {
+        match self {
+            Pace::Quick { margin } => margin,
+            Pace::Careful => WIDE_MARGIN,
+        }
+    }
+}
+
+/// How the guest came past a stop, or may have. Nothing can take it back, but
+/// it is the guest it should be, only too far on.
+#[derive(Debug)]
+pub enum Missed {
+    /// The alarm came too late: the guest ran freely up to the stop or past it.
+    Late { stop: u64, branches: u64, margin: u64, rip: u64 },
+    /// The guest left the way that was decoded for a leap: it changed the code
+    /// there as it went.
+    Astray { leap: Leap, from: u64, branches: u64, rip: u64 },
+}
+
+impl std::fmt::Display for Missed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Missed::Late { stop, branches, margin, rip } => write!(
+                f,
+                "missed the stop at branch {stop}: the guest is at branch {branches} (alarm at {}, margin {margin}, \
+                 running freely), rip {rip:#x}",
+                stop - margin
+            ),
+            Missed::Astray { leap, from, branches, rip } => write!(
+                f,
+                "a leap from branch {from} to {:x?} went astray: the guest is at branch {branches}, rip {rip:#x}",
+                leap.ends
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Missed {}
 
 pub const TF: u64 = 1 << 8;
 pub const RF: u64 = 1 << 16;
@@ -378,6 +434,7 @@ impl Paging {
 #[derive(Default, Debug)]
 pub struct Stats {
     pub steps: u64,
+    pub leaps: u64,
     pub rearms: u64,
     pub entries: u64,
     pub scrubbed: u64,
@@ -404,6 +461,8 @@ pub struct Stepper {
     /// The special registers as last read, while nothing since can have
     /// loaded them.
     paging: Option<Paging>,
+    /// The leap the guest is on, and its branch count at the start.
+    leap: Option<(Leap, u64)>,
     pub stats: Stats,
 }
 
@@ -424,9 +483,11 @@ impl Stepper {
             pushf_next: None,
             sysret_r11: false,
             paging: None,
+            leap: None,
             stats: Stats::default(),
         }
     }
+
     pub fn active(&self) -> bool {
         self.active
     }
@@ -502,6 +563,7 @@ impl Stepper {
     pub fn stop(&mut self, vcpu: &VcpuFd) -> Result<()> {
         self.set_debug(vcpu, false)?;
         self.active = false;
+        self.leap = None;
         self.pushf_next = None;
         if self.sysret_r11 {
             bail!("stepping ended with TF still in R11 for a SYSRET");
@@ -521,12 +583,60 @@ impl Stepper {
         Self::check_guest_debug_state(vcpu, &regs)
     }
 
+    /// The entry points that a leap has breakpoints on, by their place in
+    /// `ENTRY_POINTS`: those an exception can take the guest to. It ends before
+    /// a SYSCALL or an INT3.
+    const LEAP_ENTRIES: [usize; 2] = [1, 2];
+
+    /// Sets out on a leap from here, if there is one: whether the next KVM_RUN
+    /// takes the guest to its end, and not one step. Nothing may want to see
+    /// the instructions on the way, and no interrupt may be waiting.
+    pub fn leap(&mut self, vcpu: &VcpuFd, memory: &GuestMemoryMmap, regs: &kvm_regs, branches: u64) -> Result<bool> {
+        let Paging { cr3, long_mode, .. } = self.paging(vcpu)?;
+        if !long_mode {
+            return Ok(false);
+        }
+        let entries = Self::LEAP_ENTRIES.map(|i| self.breakpoints[i]);
+        let alone = |bytes: &[u8]| match classify_one(bytes) {
+            One::Plain(Next { flags, loads_paging }) => loads_paging || flags == FlagsUse::Sysret,
+            // It would hold back a breakpoint on the next instruction.
+            One::MovSs(_) => true,
+        };
+        let Some(leap) = leap::plan(regs, &entries, |va, buf| read_virt(memory, cr3, va, buf), alone) else {
+            return Ok(false);
+        };
+        let mut debug = kvm_guest_debug { control: KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_HW_BP, ..Default::default() };
+        let [(a, _), (b, _)] = leap.ends;
+        debug.arch.debugreg[..4].copy_from_slice(&[a, b, entries[0], entries[1]]);
+        debug.arch.debugreg[7] = 0x400 | 0x55;
+        vcpu.set_guest_debug(&debug).context("KVM_SET_GUEST_DEBUG")?;
+        self.leap = Some((leap, branches));
+        // That took TF away. And an exit the VMM handled is completed on the
+        // way, before any step.
+        self.rearm = true;
+        self.completes_exit = false;
+        self.pushf_next = None;
+        self.armed_now = false;
+        Ok(true)
+    }
+
+    /// Whether the last KVM_RUN was a leap whose end has not been seen to.
+    pub fn leaping(&self) -> bool {
+        self.leap.is_some()
+    }
+
+    /// That leap as one gone astray, which left the guest here.
+    pub fn astray(&self, rip: u64, branches: u64) -> Option<Missed> {
+        self.leap.map(|(leap, from)| Missed::Astray { leap, from, branches, rip })
+    }
+
     /// Before each stepping KVM_RUN: note a PUSHF about to run, and arm the
     /// trap flag at the current RIP when it may be gone. (KVM sets TF only
     /// when told to, at the RIP it is told about; IRET, POPF and SYSRET load
     /// RFLAGS without it, and event delivery clears it.)
     /// Returns the program the step belongs to, if it is one's.
     pub fn before_step(&mut self, vcpu: &VcpuFd, memory: &GuestMemoryMmap, regs: &kvm_regs) -> Result<Option<User>> {
+        self.leap = None;
         let paging = self.paging(vcpu)?;
         if !paging.long_mode {
             bail!("stepping outside 64-bit mode (CS {:#x}) is not supported", paging.cs);
@@ -560,21 +670,37 @@ impl Stepper {
     }
 
     /// Handles a KVM_EXIT_DEBUG while stepping: a step completed (DR6.BS),
-    /// the guest reached an entry point (DR6.Bn), or both. Returns the
-    /// registers as the guest now has them.
+    /// the guest reached an entry point or a leap's end (DR6.Bn), or both.
+    /// Returns the registers as the guest now has them.
     pub fn after_debug_exit(
         &mut self,
         vcpu: &VcpuFd,
         memory: &GuestMemoryMmap,
         dr6: u64,
         regs: &kvm_regs,
+        branches: u64,
     ) -> Result<kvm_regs> {
         if self.recent.len() == 24 {
             self.recent.pop_front();
         }
         self.recent.push_back((regs.rip, dr6, self.armed_now));
         let stepped = dr6 & DR6_BS != 0;
-        let entry = (0..4).find(|i| dr6 & (1 << i) != 0 && regs.rip == self.breakpoints[*i]);
+        let entry = match self.leap.take() {
+            None => (0..4).find(|i| dr6 & (1 << i) != 0 && regs.rip == self.breakpoints[*i]),
+            Some((leap, from)) => {
+                self.stats.leaps += 1;
+                let end = leap.ends.iter().find(|(at, _)| *at == regs.rip);
+                // An exception on the way comes before the branch.
+                let retired = end.map_or(0, |(_, retired)| *retired);
+                if branches - from != retired {
+                    return Err(Missed::Astray { leap, from, branches, rip: regs.rip }.into());
+                }
+                if end.is_some() {
+                    return Ok(*regs);
+                }
+                Self::LEAP_ENTRIES.into_iter().find(|i| regs.rip == self.breakpoints[*i])
+            }
+        };
         if !stepped && entry.is_none() {
             bail!("unexpected debug exit: dr6 {dr6:#x} at rip {:#x}", regs.rip);
         }

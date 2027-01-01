@@ -33,6 +33,7 @@ use kvm_bindings::kvm_regs;
 
 use crate::exact::User;
 use crate::introspect::{Place, Task, Thread, View};
+use crate::leap;
 use crate::report::Json;
 
 /// Stepping starts this many branches before the pause: what the held thread
@@ -61,29 +62,12 @@ struct Access {
 }
 
 fn register(reg: Register, regs: &kvm_regs, user: &User) -> Option<u64> {
-    Some(match reg.full_register() {
-        Register::RAX => regs.rax,
-        Register::RBX => regs.rbx,
-        Register::RCX => regs.rcx,
-        Register::RDX => regs.rdx,
-        Register::RSI => regs.rsi,
-        Register::RDI => regs.rdi,
-        Register::RSP => regs.rsp,
-        Register::RBP => regs.rbp,
-        Register::R8 => regs.r8,
-        Register::R9 => regs.r9,
-        Register::R10 => regs.r10,
-        Register::R11 => regs.r11,
-        Register::R12 => regs.r12,
-        Register::R13 => regs.r13,
-        Register::R14 => regs.r14,
-        Register::R15 => regs.r15,
-        Register::ES | Register::CS | Register::SS | Register::DS => 0,
-        Register::FS => user.fs_base,
-        Register::GS => user.gs_base,
-        // A vector of indexes (a gather): not followed.
-        _ => return None,
-    })
+    match reg {
+        Register::FS => Some(user.fs_base),
+        Register::GS => Some(user.gs_base),
+        // (A vector of indexes, as a gather has, is not followed.)
+        reg => leap::general(reg, regs),
+    }
 }
 
 /// The accesses `instruction` is about to make. A repeated string instruction
