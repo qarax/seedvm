@@ -51,6 +51,28 @@ pub struct Outputs {
     pub stderr: Box<dyn Write>,
 }
 
+/// An output that has had the first `left` bytes of what comes, and leaves
+/// them out.
+pub struct Skip {
+    pub out: Box<dyn Write>,
+    pub left: u64,
+}
+
+impl Write for Skip {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return self.out.write(buf);
+        }
+        let skipped = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        self.left -= skipped as u64;
+        Ok(skipped)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 /// One output, counting what the guest has written to it.
 struct Sink {
     out: Box<dyn Write>,
@@ -175,6 +197,11 @@ impl Machine {
             sink.out.flush().context("writing the guest's output")?;
         }
         self.disk_log().map_or(Ok(()), DiskLog::finish)
+    }
+
+    /// Where its output goes, for another run to write there.
+    pub fn into_outputs(self) -> Outputs {
+        Outputs { console: self.console.out, stdout: self.stdout.out, stderr: self.stderr.out }
     }
 
     /// The disk's log, if the run keeps one.
@@ -383,5 +410,35 @@ impl Machine {
             _ => bail!("unhandled port write: {}-byte out of {:x?} to {port:#x}", data.len(), data),
         }
         Ok(Effect::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Shared(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_run_that_starts_over_prints_nothing_twice() {
+        let printed = Rc::new(RefCell::new(b"one tw".to_vec()));
+        let mut again = Sink::new(Box::new(Skip { out: Box::new(Shared(printed.clone())), left: 6 }), 0);
+        for bytes in ["on", "e two", "", " three"] {
+            again.write(bytes.as_bytes()).unwrap();
+        }
+        assert_eq!(*printed.borrow(), b"one two three");
+        assert_eq!(again.written, 13);
     }
 }

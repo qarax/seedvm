@@ -11,7 +11,10 @@
 - **Nothing happens at a host-chosen moment.** Guest-visible events fire only
   at exits the guest itself causes, or at an exact branch count. To stop at an
   exact count, the counter interrupts the guest slightly early and the VMM
-  single-steps the rest of the way (`vmm/src/exact.rs`).
+  single-steps the rest of the way (`vmm/src/exact.rs`). The interrupt comes
+  some branches late, now and then more than were allowed for. Then the guest
+  is past the stop, and the run starts over, allowing for more: it is
+  deterministic, so it comes back the same way.
 - **Timers may fire a little late.** Once a timer's deadline has passed, it
   fires at the next exit the guest causes; only if the guest runs on without
   one for the timer slack does the VMM stop it exactly there. Exits come at
@@ -141,7 +144,7 @@ hours.
 - Debugging inside the guest (ptrace single-step, hardware watchpoints) is not
   supported and stops the VMM with an error (`seedvm gdb` debugs it from
   outside). So does 32-bit guest code.
-- Each exact stop costs 5 to 8 ms of host time, and about 50 ms in a VM. A
+- Each exact stop costs 2 to 4 ms of host time, and about 30 ms in a VM. A
   guest that computes for long stretches without exits (CPU-bound code) turns
   most timer deadlines into stops, which makes it markedly slower than one
   that makes exits often.

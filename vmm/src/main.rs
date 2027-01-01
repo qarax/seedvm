@@ -51,14 +51,14 @@ const USAGE: &str = "usage:
             [--nodes N] [--timer-slack DURATION] [--max-virtual-time DURATION] [--max-idle-time DURATION]
             [--stalls SEED:GAP:MAX] [--pauses SEED:GAP:MAX] [--partitions SEED:GAP:MAX]
             [--faults-until BRANCH] [--explain BRANCH]
-            [--probe-gap BRANCHES] [--snapshot-at BRANCH,...]... [--snapshots DIR]
+            [--probe-gap BRANCHES] [--margin BRANCHES] [--snapshot-at BRANCH,...]... [--snapshots DIR]
             [--log FILE] [--memory-dump FILE] [--end-hashes] [--result FILE] [--console FILE] [--stdout FILE]
             [--stderr FILE] [--append ARGS] [--env KEY=VALUE]... [--workdir DIR] [--disk-log FILE]
             [--after-cut CUT] [-- COMMAND [ARGS...]]
   seedvm resume [--kernel VMLINUX] --snapshot DIR [--disk IMAGE | --image IMAGE] [--cpu N]
             [--max-virtual-time DURATION] [--max-idle-time DURATION]
             [--stalls SEED:GAP:MAX] [--pauses SEED:GAP:MAX] [--partitions SEED:GAP:MAX]
-            [--faults-until BRANCH] [--explain BRANCH]
+            [--faults-until BRANCH] [--explain BRANCH] [--margin BRANCHES]
             [--snapshot-at BRANCH,...]... [--snapshots DIR] [--log FILE] [--memory-dump FILE] [--end-hashes]
             [--result FILE] [--console FILE] [--stdout FILE] [--stderr FILE]
   seedvm explore (--seeds SEEDS | --stall-seeds SEEDS --stall-gap BRANCHES --stall-max DURATION |
@@ -180,6 +180,7 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
         kernel: PathBuf::new(),
         disk: None,
         cpu: vmm::current_cpu()?,
+        margin: exact::MARGIN,
         log: None,
         memory_dump: None,
         snapshot_at: Vec::new(),
@@ -206,6 +207,12 @@ fn parse_run(resume: bool, mut args: impl Iterator<Item = String>) -> Result<(vm
             (_, "--image") => image = Some(PathBuf::from(value()?)),
             (false, "--memory") => memory = parse_memory(&value()?)?,
             (_, "--cpu") => run.cpu = value()?.parse().context("--cpu")?,
+            (_, "--margin") => {
+                run.margin = value()?.parse().context("--margin")?;
+                if !(1..=exact::WIDE_MARGIN).contains(&run.margin) {
+                    bail!("--margin is from 1 to {} branches", exact::WIDE_MARGIN);
+                }
+            }
             (_, "--log") => run.log = Some(PathBuf::from(value()?)),
             (_, "--memory-dump") => run.memory_dump = Some(PathBuf::from(value()?)),
             (_, "--snapshots") => run.snapshots = Some(PathBuf::from(value()?)),

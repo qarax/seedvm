@@ -27,8 +27,8 @@
 #   F. Probes are invisible: seed 1 without probes, and with three times as
 #      many, must match A in everything but the probe stops (the trace without
 #      probes, serial output, branch count and memory).
-#   G. Early boot single-stepped: a boot (scale 0) with a stop every MARGIN
-#      (128) branches up to its first console output, long after trap_init
+#   G. Early boot single-stepped: a boot (scale 0) with a margin of 128 and a
+#      stop as often, up to its first console output, long after trap_init
 #      has replaced the early IDT, so every instruction of early boot is
 #      stepped (exceptions through the early IDT's stubs included, like the
 #      #GP the VMM injects for the guest's read of IA32_APIC_BASE), must
@@ -36,6 +36,9 @@
 #   H. A stop one branch after every read of a device's memory (KVM completes
 #      such an instruction itself, in the middle of the stepping): a boot
 #      (scale 0) with a blank disk must match the same boot without them.
+#   I. Alarms that come too late: with a margin far below the skid, a boot
+#      misses a stop and starts over. It must match A, its console output
+#      written once, and have saved the snapshot asked for.
 #
 # Every boot but F's, G's and H's has probe stops every PROBE_GAP branches on
 # average (default 300000, about 500 a boot), so A alone stops the guest at a
@@ -195,7 +198,7 @@ stops=()
 while read -r part; do
 	stops+=(--snapshot-at "$part")
 done < <(seq 128 128 "$console_at" | xargs -n 4096 | tr ' ' ,)
-boot g1 1 --append seedvm.scale=0 "${stops[@]}"
+boot g1 1 --append seedvm.scale=0 --margin 128 "${stops[@]}"
 row g0 >"$out/g.tsv"
 row g1 >>"$out/g.tsv"
 say ""
@@ -225,6 +228,34 @@ same "trace without stops" trace_without_stops "$out/h.tsv"
 same "serial output" serial "$out/h.tsv"
 same "branch count" branches "$out/h.tsv"
 same "memory hash" memory "$out/h.tsv"
+
+# I.
+table_i=$out/i.tsv
+row a1 >"$table_i"
+half=$(($(values branches "$table_i") / 2))
+missed=()
+for margin in 1 8 16; do
+	rm -rf "$out/i-snaps"
+	boot "i$margin" 1 "${workload[@]}" --margin "$margin" --snapshot-at "$half" --snapshots "$out/i-snaps"
+	row "i$margin" >>"$table_i"
+	missed+=("$(jq -r '.stops.missed | if . then "\(.branch) (skid \(.skid))" else "none" end' "$out/i$margin.json")")
+	if [ "$(ls "$out/i-snaps")" != "$half" ]; then
+		say "  margin $margin: the snapshot at branch $half is missing"
+		failed=1
+	fi
+done
+rm -rf "$out/i-snaps"
+say ""
+say "I. margins of 1, 8 and 16 branches, each run starting over at the first stop its alarm comes too late for"
+say "  missed at branches: $(printf '%s, ' "${missed[@]}" | sed 's/, $//')"
+if [[ " ${missed[*]} " == *" none "* ]]; then
+	say "  a run missed no stop, so nothing was tested"
+	failed=1
+fi
+same "trace without stops" trace_without_stops "$table_i"
+same "serial output" serial "$table_i"
+same "branch count" branches "$table_i"
+same "memory hash" memory "$table_i"
 
 say ""
 if [ "$failed" -eq 0 ]; then
