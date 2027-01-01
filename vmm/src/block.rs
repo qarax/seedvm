@@ -3,9 +3,10 @@
 //! has written.
 //!
 //! Requests complete synchronously inside the exit that notifies the queue:
-//! no ioeventfd, no threads. The interrupt goes to the PIC as an edge when
-//! the device's interrupt status goes from clear to set; the driver takes
-//! every completed request from the used ring when it handles it.
+//! no ioeventfd, no threads. Each notification that completes any goes to the
+//! PIC as an edge; the driver takes every completed request from the used ring
+//! when it handles it. It never asks why it was interrupted (kernel patch
+//! 0014), so the device has no interrupt status.
 //!
 //! The base image is opened read-only and never written, so any number of
 //! runs share it. Its index (`seedvm index`) holds a hash of each 64 KiB
@@ -51,8 +52,6 @@ const QUEUE_NUM_MAX: u64 = 0x034;
 const QUEUE_NUM: u64 = 0x038;
 const QUEUE_READY: u64 = 0x044;
 const QUEUE_NOTIFY: u64 = 0x050;
-const INTERRUPT_STATUS: u64 = 0x060;
-const INTERRUPT_ACK: u64 = 0x064;
 const STATUS: u64 = 0x070;
 const QUEUE_DESC_LOW: u64 = 0x080;
 const QUEUE_DESC_HIGH: u64 = 0x084;
@@ -64,7 +63,6 @@ const CONFIG_GENERATION: u64 = 0x0fc;
 const CONFIG: u64 = 0x100;
 
 const STATUS_FEATURES_OK: u32 = 8;
-const INTERRUPT_USED_BUFFER: u32 = 1;
 
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
@@ -410,7 +408,6 @@ pub struct VirtioBlk {
     driver_features: u64,
     queue_sel: u32,
     queue: Queue,
-    interrupt_status: u32,
 }
 
 fn word(offset: u64, data: &[u8]) -> Result<u32> {
@@ -430,7 +427,6 @@ impl VirtioBlk {
             driver_features: 0,
             queue_sel: 0,
             queue: Queue::new(QUEUE_SIZE).expect("a power-of-two queue size"),
-            interrupt_status: 0,
         }
     }
 
@@ -438,7 +434,6 @@ impl VirtioBlk {
         self.status = 0;
         self.driver_features = 0;
         self.queue.reset();
-        self.interrupt_status = 0;
     }
 
     /// virtio_blk_config: capacity in sectors, size_max (unused), seg_max.
@@ -474,7 +469,6 @@ impl VirtioBlk {
             QUEUE_READY if self.queue_sel == 0 => u32::from(self.queue.ready()),
             // Queues other than 0 do not exist.
             QUEUE_NUM_MAX | QUEUE_READY => 0,
-            INTERRUPT_STATUS => self.interrupt_status,
             STATUS => self.status,
             CONFIG_GENERATION => 0,
             _ => bail!("virtio-mmio: read of register {offset:#x}"),
@@ -521,7 +515,6 @@ impl VirtioBlk {
             QUEUE_DEVICE_LOW => self.queue.set_used_ring_address(Some(value), None),
             QUEUE_DEVICE_HIGH => self.queue.set_used_ring_address(None, Some(value)),
             QUEUE_NOTIFY => return self.notify(value, memory),
-            INTERRUPT_ACK => self.interrupt_status &= !value,
             STATUS if value == 0 => self.reset(),
             STATUS => {
                 if value & STATUS_FEATURES_OK != 0 && self.status & STATUS_FEATURES_OK == 0 {
@@ -540,7 +533,8 @@ impl VirtioBlk {
         Ok(false)
     }
 
-    /// Carries out every request the driver has made available.
+    /// Carries out every request the driver has made available; returns
+    /// whether there was any.
     fn notify(&mut self, queue: u32, memory: &GuestMemoryMmap) -> Result<bool> {
         if queue != 0 || !self.queue.ready() || !self.queue.is_valid(memory) {
             bail!("virtio-blk: notify for queue {queue}, which is not ready and valid");
@@ -553,11 +547,7 @@ impl VirtioBlk {
             self.queue.add_used(memory, head, written).map_err(|e| anyhow::anyhow!("virtio-blk: used ring: {e:?}"))?;
             completed = true;
         }
-        let raise = completed && self.interrupt_status & INTERRUPT_USED_BUFFER == 0;
-        if completed {
-            self.interrupt_status |= INTERRUPT_USED_BUFFER;
-        }
-        Ok(raise)
+        Ok(completed)
     }
 
     /// One request: header, data, status. Returns the bytes written to the
@@ -614,9 +604,7 @@ impl VirtioBlk {
 
     /// The transport's and the queue's registers (the overlay travels apart).
     pub fn encode(&self, e: &mut Enc) {
-        for v in
-            [self.status, self.device_features_sel, self.driver_features_sel, self.queue_sel, self.interrupt_status]
-        {
+        for v in [self.status, self.device_features_sel, self.driver_features_sel, self.queue_sel] {
             e.u32(v);
         }
         e.u64(self.driver_features);
@@ -632,8 +620,7 @@ impl VirtioBlk {
     }
 
     pub fn decode(d: &mut Dec, disk: Disk) -> Result<Self> {
-        let [status, device_features_sel, driver_features_sel, queue_sel, interrupt_status] =
-            [d.u32()?, d.u32()?, d.u32()?, d.u32()?, d.u32()?];
+        let [status, device_features_sel, driver_features_sel, queue_sel] = [d.u32()?, d.u32()?, d.u32()?, d.u32()?];
         let driver_features = d.u64()?;
         let mut half = || -> Result<u16> { Ok(u16::try_from(d.u32()?)?) };
         let (max_size, next_avail, next_used, size) = (half()?, half()?, half()?, half()?);
@@ -649,16 +636,7 @@ impl VirtioBlk {
             used_ring: d.u64()?,
         };
         let queue = Queue::try_from(state).map_err(|e| anyhow::anyhow!("restoring the virtio queue: {e:?}"))?;
-        Ok(VirtioBlk {
-            disk,
-            status,
-            device_features_sel,
-            driver_features_sel,
-            driver_features,
-            queue_sel,
-            queue,
-            interrupt_status,
-        })
+        Ok(VirtioBlk { disk, status, device_features_sel, driver_features_sel, driver_features, queue_sel, queue })
     }
 }
 

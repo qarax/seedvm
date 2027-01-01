@@ -1,0 +1,18 @@
+x86: let the MP table be configured out without ACPI
+
+X86_MPPARSE has a prompt only with ACPI, and is on without. Looking for the
+table maps and unmaps the first and the last KiB of low memory and the 64 KiB
+below 1 MiB again for every 16 bytes of them, each time all that is left, and
+flushes the TLB a page at a time: some 10 ms of every boot, to find no table.
+
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -498,7 +498,7 @@
+ 	  If you don't know what to do here, say N.
+ 
+ config X86_MPPARSE
+-	bool "Enable MPS table" if ACPI
++	bool "Enable MPS table"
+ 	default y
+ 	depends on X86_LOCAL_APIC
+ 	help

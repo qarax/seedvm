@@ -64,7 +64,7 @@
 ## Guest kernel
 
 Linux 6.16.9 with a minimal single-CPU configuration (`kernel/seedvm.config`,
-which also says why each option is there) and thirteen patches:
+which also says why each option is there) and fifteen patches:
 
 | Patch | What it does |
 |---|---|
@@ -75,12 +75,14 @@ which also says why each option is there) and thirteen patches:
 | 0005 | User-space timestamp-counter reads return virtual time. |
 | 0006 | A console that hands the VMM a whole buffer per exit, instead of a serial port's two exits per byte. |
 | 0007 | The interrupt controller acknowledges interrupts by itself (auto-EOI), so an interrupt costs no exits for it. |
-| 0008 | Block devices keep no I/O statistics, which read the clock for every request. |
+| 0008 | Block devices keep no I/O statistics, which read the clock for every request and every flush. |
 | 0009 | The init reads the command to run from the VMM and hands back its exit status. |
 | 0010 | The command's standard output and error go to the VMM a buffer per exit, apart from the console. |
 | 0011 | The VMM can hold one thread for a while, and finds in a table where the kernel keeps what it needs to name it, and to show a program to a debugger. |
 | 0012 | Every frame that goes from one node of a run to another asks the VMM whether it passes. |
 | 0013 | A page that a write fault makes writable is flushed from the TLB, so the write never faults a second time, which it otherwise may at the CPU's whim. |
+| 0014 | The disk's interrupt handler does not ask the device why it came, which took two exits for every request. |
+| 0015 | The search for an MP table, which took 10 ms of every boot, can be configured out. |
 
 The build fails if the kernel image still contains a timestamp-counter read, or
 if an exception entry path could escape the VMM's single-stepping.
