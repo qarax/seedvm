@@ -142,12 +142,12 @@ exact stops in 0.6 virtual seconds):
 | | On the machine | In a VM on it |
 |---|---|---|
 | A guest exit | about 6 µs | about 45 µs |
-| An exact stop (530 single-steps) | 3.4 ms | 29 ms |
-| The whole run | 1.1 s | 6.1 s |
+| An exact stop (60 leaps and 9 single-steps) | 0.6 ms | 4.3 ms |
+| The whole run | 0.9 s | 5.9 s |
 
-So what costs time in a VM is exits and, above all, stops: a guest that
-computes for long stretches without exits stops at most of its timer
-deadlines (see [Limitations](internals.md#limitations)), and `--timer-slack` trades how
+So what costs time in a VM is exits, and a stop costs as much as a hundred
+of them: a guest that computes for long stretches without exits stops at most
+of its timer deadlines (see [Limitations](internals.md#limitations)), and `--timer-slack` trades how
 late a timer may fire for how many of them stop it.
 
 Runs do not slow each other: `explore` gives each a CPU of its own, and four

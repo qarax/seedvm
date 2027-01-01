@@ -27,12 +27,14 @@
 #   F. Probes are invisible: seed 1 without probes, and with three times as
 #      many, must match A in everything but the probe stops (the trace without
 #      probes, serial output, branch count and memory).
-#   G. Early boot single-stepped: a boot (scale 0) with a margin of 128 and a
-#      stop as often, up to its first console output, long after trap_init
-#      has replaced the early IDT, so every instruction of early boot is
-#      stepped (exceptions through the early IDT's stubs included, like the
-#      #GP the VMM injects for the guest's read of IA32_APIC_BASE), must
-#      match the same boot without those stops.
+#   G. Early boot, never running freely: a boot (scale 0) with a margin of 128
+#      and a stop as often, for half as long again as it takes to its first
+#      console output. That is long after trap_init has replaced the early IDT
+#      (so exceptions go through the early IDT's stubs, like the #GP the VMM
+#      injects for the guest's read of IA32_APIC_BASE), and after the kernel
+#      has patched its own code, where a leap goes astray (vmm/src/leap.rs).
+#      So the way there is gone in leaps, and then all of it again in
+#      single-steps. It must match the same boot without those stops.
 #   H. A stop one branch after every read of a device's memory (KVM completes
 #      such an instruction itself, in the middle of the stepping): a boot
 #      (scale 0) with a blank disk must match the same boot without them.
@@ -83,6 +85,7 @@ spread "wall time (ms)" wall.total_ms "$table_a"
 say "  probe stops: $(total stops.probes "$table_a") in total, timer stops: $(($(total stops.count "$table_a") - $(total stops.probes "$table_a")))"
 say "  alarm landings: $(total stops.landings "$table_a"), skid max $(values stops.skid_max "$table_a" | sort -n | tail -1) branches"
 say "  skid histogram (0, 1, 2-3, 4-7, ...): $(histogram stops.skid_hist "$table_a")"
+spread "leaps per stop" stops.leaps_per_stop "$table_a"
 spread "single-steps per stop" stops.steps_per_stop "$table_a"
 spread "microseconds per stop" stops.us_per_stop "$table_a"
 say "  entry breakpoints hit: $(total stops.entry_stops "$table_a"), TF scrubbed from frames and R11: $(total stops.tf_scrubbed "$table_a"), PUSHF images fixed: $(total stops.pushf_fixed "$table_a")"
@@ -197,12 +200,18 @@ rm -f "$out/g0.log"
 stops=()
 while read -r part; do
 	stops+=(--snapshot-at "$part")
-done < <(seq 128 128 "$console_at" | xargs -n 4096 | tr ' ' ,)
+done < <(seq 128 128 "$((console_at * 3 / 2))" | xargs -n 4096 | tr ' ' ,)
 boot g1 1 --append seedvm.scale=0 --margin 128 "${stops[@]}"
 row g0 >"$out/g.tsv"
 row g1 >>"$out/g.tsv"
 say ""
-say "G. early boot single-stepped: a stop every 128 branches up to the first console output (branch $console_at)"
+say "G. early boot, never running freely: a stop every 128 branches up to half as far again as the first console output (branch $console_at)"
+astray=$(jq -r '.stops.missed | select(.cause == "leap gone astray") | .branch' "$out/g1.json")
+say "  a leap went astray at branch: ${astray:-none}, and the run started over in single-steps"
+if [ -z "$astray" ]; then
+	say "  the kernel's patching of itself was not in reach, so leaps going astray were not tested"
+	failed=1
+fi
 say "  faulting MSR accesses (each a #GP the VMM injects) at branches: $(awk -F'\t' '$3 == "RdMsr" || $3 == "WrMsr" { printf "%s (%s %s) ", $1, $3, $4 }' "$out/g0.exits")"
 say "  stops: $(values stops.count "$out/g.tsv" | tr '\n' ' '), single-steps: $(values stops.steps "$out/g.tsv" | tail -1), entry breakpoints hit: $(values stops.entry_stops "$out/g.tsv" | tail -1)"
 same "trace without stops" trace_without_stops "$out/g.tsv"

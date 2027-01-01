@@ -16,6 +16,7 @@ mod ext4;
 mod gdb;
 mod image;
 mod introspect;
+mod leap;
 mod machine;
 mod memdiff;
 mod msr;

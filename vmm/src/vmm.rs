@@ -36,7 +36,7 @@ use crate::counters::{Counts, GuestCounters};
 use crate::cpuid;
 use crate::disklog::Header;
 use crate::doctor;
-use crate::exact::{self, Stepper, Trap, WIDE_MARGIN, translate};
+use crate::exact::{self, Missed, Pace, Stepper, Trap, translate};
 use crate::explain::Explain;
 use crate::introspect::{self, Held, View};
 use crate::machine::{self, Effect, Machine, Outputs, Skip};
@@ -509,37 +509,6 @@ impl StopStats {
     }
 }
 
-/// An alarm that came too late: the guest ran freely up to a stop or past it.
-/// Nothing can take it back, but the run can start over (`run`).
-#[derive(Debug)]
-struct Missed {
-    stop: u64,
-    /// Where the guest was when it left KVM_RUN.
-    branches: u64,
-    margin: u64,
-    rip: u64,
-}
-
-impl Missed {
-    fn alarm(&self) -> u64 {
-        self.stop - self.margin
-    }
-}
-
-impl std::fmt::Display for Missed {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let Missed { stop, branches, margin, rip } = self;
-        let alarm = self.alarm();
-        write!(
-            f,
-            "missed the stop at branch {stop}: the guest is at branch {branches} (alarm at {alarm}, margin {margin}, \
-             running freely), rip {rip:#x}"
-        )
-    }
-}
-
-impl std::error::Error for Missed {}
-
 /// An attempt at the run that `missed` a stop, and was dropped for another.
 struct Attempt {
     missed: Missed,
@@ -548,12 +517,19 @@ struct Attempt {
 
 impl Attempt {
     fn to_json(&self) -> Json {
-        Json::Obj(vec![
-            ("branch", Json::Num(self.missed.stop)),
-            ("margin", Json::Num(self.missed.margin)),
-            ("skid", Json::Num(self.missed.branches - self.missed.alarm())),
-            ("ms", Json::Num(self.took.as_millis() as u64)),
-        ])
+        let mut fields = match self.missed {
+            Missed::Late { stop, margin, branches, .. } => vec![
+                ("cause", Json::str("late alarm")),
+                ("branch", Json::Num(stop)),
+                ("margin", Json::Num(margin)),
+                ("skid", Json::Num(branches - (stop - margin))),
+            ],
+            Missed::Astray { from, .. } => {
+                vec![("cause", Json::str("leap gone astray")), ("branch", Json::Num(from))]
+            }
+        };
+        fields.push(("ms", Json::Num(self.took.as_millis() as u64)));
+        Json::Obj(fields)
     }
 }
 
@@ -747,9 +723,9 @@ fn open_disk(path: Option<&Path>, wall: &mut WallTime) -> Result<Option<(Disk, b
     Ok(disk)
 }
 
-/// Runs the guest to its end. If an alarm comes too late for the margin asked
-/// for, the run starts over with the widest: it is deterministic, so it comes
-/// by the same way to where it was, and this time stops there.
+/// Runs the guest to its end. If it misses a stop, the run starts over,
+/// carefully: it is deterministic, so it comes by the same way to where it
+/// was, and this time stops there.
 pub fn run(args: &RunArgs) -> Result<Finished> {
     let file = |path: &PathBuf| -> Result<Box<dyn Write>> {
         Ok(Box::new(std::io::BufWriter::new(
@@ -761,11 +737,11 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
         stdout: args.stdout.as_ref().map_or_else(|| Ok(Box::new(std::io::stdout()) as Box<dyn Write>), file)?,
         stderr: args.stderr.as_ref().map_or_else(|| Ok(Box::new(std::io::stderr()) as Box<dyn Write>), file)?,
     };
-    let mut running = start(args, outputs, args.margin)?;
+    let mut running = start(args, outputs, Pace::Quick { margin: args.margin })?;
     let end = match running.go(args, None) {
-        Err(e) if args.margin < WIDE_MARGIN && e.is::<Missed>() => {
+        Err(e) if e.is::<Missed>() => {
             let missed = Attempt { missed: e.downcast()?, took: running.wall.started().elapsed() };
-            running = start(args, running.abandon()?, WIDE_MARGIN)?;
+            running = start(args, running.abandon()?, Pace::Careful)?;
             running.missed = Some(missed);
             running.go(args, None)?
         }
@@ -778,8 +754,8 @@ pub fn run(args: &RunArgs) -> Result<Finished> {
 }
 
 /// The guest as `args` start it, about to run. What it prints goes to
-/// `outputs`, and its alarms come `margin` branches before its stops.
-pub fn start(args: &RunArgs, outputs: Outputs, margin: u64) -> Result<Running> {
+/// `outputs`, and it comes to its stops at `pace`.
+pub fn start(args: &RunArgs, outputs: Outputs, pace: Pace) -> Result<Running> {
     let mut wall = WallTime::new();
     let kernel = std::fs::read(&args.kernel).with_context(|| format!("reading {}", args.kernel.display()))?;
     let (vm, mut world) = match &args.start {
@@ -882,7 +858,7 @@ pub fn start(args: &RunArgs, outputs: Outputs, margin: u64) -> Result<Running> {
     // Pinned only now: loading a snapshot hashes its memory on several cores.
     pin_to_cpu(args.cpu)?;
     let explain = args.explain.map(Explain::new);
-    Running::new(vm, world, introspect::Kernel::new(&kernel)?, args.cpu, margin, explain, wall)
+    Running::new(vm, world, introspect::Kernel::new(&kernel)?, args.cpu, pace, explain, wall)
 }
 
 /// Whether an interrupt was injected that the guest has not taken yet.
@@ -966,7 +942,7 @@ pub struct Running {
     timers: TimerStats,
     frames: Frames,
     host_exits: u64,
-    margin: u64,
+    pace: Pace,
     /// The attempt before this one, if that missed a stop.
     missed: Option<Attempt>,
     /// The snapshots saved: each one's directory, and how the result tells of
@@ -985,7 +961,7 @@ impl Running {
         world: World,
         kernel: introspect::Kernel,
         cpu: usize,
-        margin: u64,
+        pace: Pace,
         explain: Option<Explain>,
         mut wall: WallTime,
     ) -> Result<Self> {
@@ -1006,7 +982,7 @@ impl Running {
             timers: TimerStats::default(),
             frames: Frames::default(),
             host_exits: 0,
-            margin,
+            pace,
             missed: None,
             saved: Vec::new(),
             outputs_from: world.machine.output_bytes(),
@@ -1141,7 +1117,7 @@ impl Running {
             let stepping = watching
                 || following
                 || machine.pause.coming()
-                || target.is_some_and(|t| t - counts.branches <= self.margin);
+                || target.is_some_and(|t| t - counts.branches <= self.pace.margin());
             // The instruction at RIP is the next thing to happen, unless an
             // interrupt comes before it.
             if let Some(follow) = &mut follow
@@ -1164,14 +1140,24 @@ impl Running {
                     stepper.start(vcpu, &self.regs)?;
                     self.traps.clear();
                 }
-                let user = stepper.before_step(vcpu, memory, &self.regs)?;
-                if watching && let Some(explain) = &mut self.explain {
-                    explain.step(counts.branches);
-                    if !self.injecting
-                        && let Some(user) = user
-                        && let Some(view) = kernel.view(memory, user.cr3)
-                    {
-                        explain.observe(&view, &self.regs, &user);
+                // Only the stop matters, and no instruction on the way there?
+                // (The last branch is stepped to: leap.rs.)
+                let leaps = matches!(self.pace, Pace::Quick { .. })
+                    && target.is_some_and(|t| t - counts.branches > 1)
+                    && !watching
+                    && follow.is_none()
+                    && !machine.pause.coming()
+                    && !machine.pic.has_request();
+                if !(leaps && stepper.leap(vcpu, memory, &self.regs, counts.branches)?) {
+                    let user = stepper.before_step(vcpu, memory, &self.regs)?;
+                    if watching && let Some(explain) = &mut self.explain {
+                        explain.step(counts.branches);
+                        if !self.injecting
+                            && let Some(user) = user
+                            && let Some(view) = kernel.view(memory, user.cr3)
+                        {
+                            explain.observe(&view, &self.regs, &user);
+                        }
                     }
                 }
             } else {
@@ -1197,7 +1183,7 @@ impl Running {
                     vcpu.set_regs(&self.regs).context("KVM_SET_REGS")?;
                 }
                 match target {
-                    Some(t) => counters.arm(t - self.margin, counts.branches)?,
+                    Some(t) => counters.arm(t - self.pace.margin(), counts.branches)?,
                     None => counters.disarm()?,
                 }
             }
@@ -1277,13 +1263,21 @@ impl Running {
 
             if let Some(t) = target {
                 // Running freely, the guest must stop short of the target: a late
-                // alarm is no fault of the run's. Stepping, it may reach it but
-                // never pass it, and if it does the stepper is wrong.
-                if !stepping && counts.branches >= t {
-                    let (branches, margin, rip) = (counts.branches, self.margin, self.regs.rip);
-                    return Err(Missed { stop: t, branches, margin, rip }.into());
+                // alarm is no fault of the run's. Nor is a leap that never ended,
+                // and only a debug exit ends one. Stepping, the guest may reach
+                // the target but never pass it, and if it does the stepper is
+                // wrong.
+                let (branches, margin, rip) = (counts.branches, self.pace.margin(), self.regs.rip);
+                if !stepping && branches >= t {
+                    return Err(Missed::Late { stop: t, branches, margin, rip }.into());
                 }
-                if counts.branches > t {
+                if branches >= t
+                    && !matches!(exit, Exit::Debug(_))
+                    && let Some(astray) = stepper.astray(rip, branches)
+                {
+                    return Err(astray.into());
+                }
+                if branches > t && !stepper.leaping() {
                     bail!(
                         "missed the stop at branch {t}: the guest is at branch {} (stepping), rip {:#x}\n\
                          last debug exits: {}",
@@ -1320,7 +1314,7 @@ impl Running {
                 }
                 Exit::Debug(dr6) => {
                     self.place = Place::Fresh;
-                    self.regs = stepper.after_debug_exit(vcpu, memory, dr6, &self.regs)?;
+                    self.regs = stepper.after_debug_exit(vcpu, memory, dr6, &self.regs, counts.branches)?;
                     let landed = machine.pause.step(introspect::in_user(self.regs.rip));
                     if landed || target == Some(counts.branches) {
                         Event::Stop
@@ -1639,13 +1633,15 @@ impl Running {
                     ("pauses", Json::Num(stats.count(Fault::Pause))),
                     ("partitions", Json::Num(stats.count(Fault::Partition))),
                     ("snapshots", Json::Num(stats.snapshots)),
-                    ("margin", Json::Num(self.margin)),
+                    ("margin", Json::Num(self.pace.margin())),
                     ("missed", Json::opt(self.missed.as_ref(), Attempt::to_json)),
                     ("landings", Json::Num(stats.landings)),
                     ("skid_max", Json::Num(stats.skids.iter().copied().max().unwrap_or(0))),
                     ("skid_hist", Json::Arr(stats.skid_histogram().into_iter().map(Json::Num).collect())),
                     ("steps", Json::Num(s.steps)),
                     ("steps_per_stop", per_stop(s.steps)),
+                    ("leaps", Json::Num(s.leaps)),
+                    ("leaps_per_stop", per_stop(s.leaps)),
                     ("us_per_stop", per_stop(wall.stops().as_micros() as u64)),
                     ("rearms", Json::Num(s.rearms)),
                     ("entry_stops", Json::Num(s.entries)),
